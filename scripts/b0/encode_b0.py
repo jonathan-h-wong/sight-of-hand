@@ -17,6 +17,11 @@ Filters (spec 2.2-2.4; the penetration and approach selection was done by build_
   d within [--d-min, --d-max] (defaults: the 0.5 / 99.5 percentiles of train) | some modal pixel of the hand or object.
 
     python encode_b0.py --split train --out /workspace/b0 [--limit N] [--roundtrip 64 --overlays 16]
+
+C1 crops (--crop hand|obj; sight_of_hand.b0.crop): one part only (MANO hand, or the grasped object) in its own padded
+bounding cube, the virtual camera rotated to the part centre and the frame resampled into it (--crop-px square,
+alpha = the same modal hand + object mask). The same frame filters as B0, so the keys match. Adds crop_geo.parquet
+(per key: R, centre distance r, L_n, camera_angle_x, cube side in mm) and the crop record in view00_scale.json.
 """
 import argparse
 import io
@@ -38,6 +43,7 @@ import pandas as pd
 from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from sight_of_hand.b0 import crop as C  # noqa: E402
 from sight_of_hand.b0 import geometry as G  # noqa: E402
 
 BUCKET = "xray-hands"
@@ -172,10 +178,16 @@ def splat(uv, S, r=1):
 _W = {}
 
 
-def _winit(data, res_list, rc):
+def _winit(data, res_list, rc, crop=None):
     import torch
     torch.set_num_threads(1)
-    _W.update(meshes=Meshes(data), res=res_list, rc=Path(rc))
+    _W.update(meshes=Meshes(data), res=res_list, rc=Path(rc), crop=crop)
+
+
+def full_rgba(jpg, lab):
+    img = np.asarray(Image.open(io.BytesIO(jpg)).convert("RGB"))
+    a = ((np.asarray(Image.open(io.BytesIO(lab))) > 0) * 255).astype(np.uint8)
+    return np.concatenate([img, a[..., None]], -1)
 
 
 def prep(job):
@@ -187,14 +199,23 @@ def prep(job):
     try:
         z = np.load(io.BytesIO(f["npz"]))
         V, F, part, hand, obj = _W["meshes"].soup(z)
-        d, L = float(row["d"]), float(row["L_n"])
-        g = G.cam_to_grid(V, d, L)
-        if not G.contained(g, 1.0 / 1024):
-            return key, None, f"outside cube {np.abs(g).max():.4f}"
         rc = _W["rc"] / key
         rc.mkdir(parents=True, exist_ok=True)
-        Image.fromarray(rgba(f["jpg"], f["png"], pd.Series(row)), "RGBA").save(rc / "view00.png")
-        cax = float(row["camera_angle_x"])
+        cr = _W["crop"]
+        if cr:  # one part in its own cube; the image resampled into the part's virtual camera
+            V, F = hand if cr["part"] == "hand" else obj
+            geo = C.part_crop(V, cr["pad"], cr["px"])
+            d, L, cax = geo["r"], geo["L_n"], geo["camera_angle_x"]
+            g = C.cam_to_grid(V, geo)
+            im = C.crop_image(full_rgba(f["jpg"], f["png"]), z["K"].astype(np.float64), geo)
+        else:
+            d, L, cax = float(row["d"]), float(row["L_n"]), float(row["camera_angle_x"])
+            geo = {"R": np.eye(3), "r": d, "L_n": L}
+            g = G.cam_to_grid(V, d, L)
+            im = rgba(f["jpg"], f["png"], pd.Series(row))
+        if not G.contained(g, 1.0 / 1024):
+            return key, None, f"outside cube {np.abs(g).max():.4f}"
+        Image.fromarray(im, "RGBA").save(rc / "view00.png")
         (rc / "transforms.json").write_text(json.dumps({
             "camera_angle_x": cax, "mesh_scale": 1.0 / L,
             "frames": [{"file_path": "view00.png", "camera_angle_x": cax,
@@ -206,7 +227,8 @@ def prep(job):
             tm[f"dg{r}"] = time.time() - t1
         tm["n_faces"] = int(len(F))
         tm["n_vox_1024"] = int(len(grids[max(grids)][0]))
-        return key, {"grids": grids, "V": V, "g": g, "hand": hand, "obj": obj, "K": z["K"], "tm": tm}, None
+        return key, {"grids": grids, "V": V, "g": g, "hand": hand, "obj": obj, "K": z["K"], "tm": tm,
+                     "geo": geo, "dLc": (d, L, cax)}, None
     except Exception as e:  # recorded, not fatal
         return key, None, repr(e)[:300]
 
@@ -225,7 +247,11 @@ def main():
     ap.add_argument("--roundtrip", type=int, default=0, help="P1: decode this many samples, score vs GT soup")
     ap.add_argument("--overlays", type=int, default=0, help="P2: write this many alignment overlays")
     ap.add_argument("--workers", type=int, default=16)
+    ap.add_argument("--crop", choices=["none", "hand", "obj"], default="none", help="C1: one part in its own cube")
+    ap.add_argument("--crop-pad", type=float, default=1.1)
+    ap.add_argument("--crop-px", type=int, default=512)
     a = ap.parse_args()
+    crop = None if a.crop == "none" else {"part": a.crop, "pad": a.crop_pad, "px": a.crop_px}
 
     import boto3
     import torch
@@ -248,12 +274,13 @@ def main():
     rows = keep.set_index("key")
     from multiprocessing import get_context
     # spawn, not fork: the parent has already imported torch / the CUDA extensions, and forked children can deadlock
-    pool = get_context("spawn").Pool(a.workers, initializer=_winit, initargs=(a.data, res_list, str(rc)))
+    pool = get_context("spawn").Pool(a.workers, initializer=_winit, initargs=(a.data, res_list, str(rc), crop))
     enc = models.from_pretrained(SHAPE_ENC).eval().cuda()
     ss_enc = models.from_pretrained(SS_ENC).eval().cuda()
     dec = models.from_pretrained(SHAPE_DEC).eval().cuda() if a.roundtrip else None
     rt_keys = set(keep.key.sample(min(a.roundtrip, len(keep)), random_state=1)) if a.roundtrip else set()
     ov_keys = set(list(rt_keys)[:a.overlays])
+    crop_recs = []
     rt_rows, recs, t0, n, errs = [], {"rc": [], "ss": [], **{r: [] for r in res_list}}, time.time(), 0, []
     (out / "p2").mkdir(exist_ok=True)
     saver = ThreadPoolExecutor(8)
@@ -285,10 +312,13 @@ def main():
             print(f"[skip] {key}: {err}", flush=True)
             continue
         row = rows.loc[key]
-        d, L = float(row.d), float(row.L_n)
+        (d, L, cax), geo = P["dLc"], P["geo"]
         g = P["g"]
         t_gpu = time.time()
-        scale = {"total_scale": 1.0 / L, "L_n": L, "d": d, "D_n": G.D_N, "camera_angle_x": float(row.camera_angle_x)}
+        scale = {"total_scale": 1.0 / L, "L_n": L, "d": d, "D_n": G.D_N, "camera_angle_x": cax}
+        if crop:
+            scale.update(C.to_record(geo), crop_part=crop["part"], wrist_d=float(row.d))
+            crop_recs.append({"key": key, **C.to_record(geo)})
         lat = {}
         for r in res_list:
             vi, dv, it = (torch.from_numpy(x) for x in P["grids"][r])
@@ -324,6 +354,7 @@ def main():
             (hv, hf), (ov, of) = P["hand"], P["obj"]
             gt_h, _ = surface(hv, hf, 20000, 0)
             gt_o, _ = surface(ov, of, 20000, 1)
+            gt_p = gt_h if crop and crop["part"] == "hand" else gt_o
             r_row = {"key": key, "d": d, "L_n": L, "kind": row.kind, "grasp_obj": row.grasp_obj,
                      "bbox_gt": [g.min(0).round(4).tolist(), g.max(0).round(4).tolist()]}
             from scipy.spatial import cKDTree
@@ -335,22 +366,24 @@ def main():
                 dv_ = mo.vertices.float().cpu().numpy()
                 df_ = mo.faces.long().cpu().numpy()
                 r_row[f"bbox_dec_{r}"] = [dv_.min(0).round(4).tolist(), dv_.max(0).round(4).tolist()]
-                pc, _ = surface(G.grid_to_cam(dv_, d, L), df_, 40000, 2)
+                pc, _ = surface(G.grid_to_cam(dv_, d, L) @ geo["R"], df_, 40000, 2)
                 dh, do = cKDTree(gt_h).query(pc)[0], cKDTree(gt_o).query(pc)[0]
                 ph, po = pc[dh <= do], pc[dh > do]
-                for nm, pr, gt in (("soup", pc, np.r_[gt_h, gt_o]), ("hand", ph, gt_h), ("obj", po, gt_o)):
+                parts = ((("part", pc, gt_p),) if crop else
+                         (("soup", pc, np.r_[gt_h, gt_o]), ("hand", ph, gt_h), ("obj", po, gt_o)))
+                for nm, pr, gt in parts:
                     if len(pr):
                         for kk, vv in fscores(pr * 1000, gt * 1000).items():
                             r_row[f"{nm}_{kk}_{r}"] = vv
                 r_row[f"tokens_{r}"] = int(lat[r][0].feats.shape[0])
                 if key in ov_keys and r == max(res_list):
                     # P2: decoded vertices through ProjGrid's fixed front camera vs GT soup through the real K
-                    Sx = int(row.S)
+                    Sx = int(geo["N"]) if crop else int(row.S)
                     w = torch.tensor(dv_ @ G.R_PROJ.T * L, dtype=torch.float32)[None]
                     T = torch.tensor(G.front_transform_matrix(G.D_N))[None]
-                    uv = project_points_to_image_batch(w, T, torch.tensor([float(row.camera_angle_x)]), Sx)[0][0].numpy()
+                    uv = project_points_to_image_batch(w, T, torch.tensor([cax]), Sx)[0][0].numpy()
                     V, K = P["V"], P["K"]
-                    uv_gt = (V @ K.T)[:, :2] / V[:, 2:3] + [row.pad_x, row.pad_y]
+                    uv_gt = C.project(V, geo) if crop else (V @ K.T)[:, :2] / V[:, 2:3] + [row.pad_x, row.pad_y]
                     sd, sg = splat(uv, Sx, 2), splat(uv_gt, Sx, 2)
                     r_row["p2_iou"] = float((sd & sg).sum() / max((sd | sg).sum(), 1))
                     vis = np.asarray(Image.open(rc / key / "view00.png").convert("RGB")).copy()
@@ -375,7 +408,10 @@ def main():
             pd.DataFrame(recs[r]).to_csv(out / "shape_latents" / SHAPE_NAME.format(res=r) / "metadata.csv", index=False)
     if recs["ss"]:
         pd.DataFrame(recs["ss"]).to_csv(out / "ss_latents" / SS_NAME / "metadata.csv", index=False)
-    summ = {"split": a.split, "filters": fstats, "encoded": n, "skipped": len(errs), "skip_examples": errs[:20], "seconds": time.time() - t0}
+    if crop_recs:
+        cg = pd.DataFrame(crop_recs)
+        cg.to_parquet(out / "crop_geo.parquet")
+    summ = {"split": a.split, "crop": crop, "filters": fstats, "encoded": n, "skipped": len(errs), "skip_examples": errs[:20], "seconds": time.time() - t0}
     for r in res_list:
         if recs[r]:
             t = pd.DataFrame(recs[r]).shape_latent_tokens
@@ -383,6 +419,9 @@ def main():
     if recs["ss"]:
         t = pd.DataFrame(recs["ss"]).ss_cells_64
         summ["ss_cells_64"] = {f"p{p}": float(np.percentile(t, p)) for p in (1, 50, 99, 100)}
+    if crop_recs:
+        summ["crop_side_mm"] = {f"p{p}": float(np.percentile(cg.crop_side_mm, p)) for p in (1, 10, 50, 90, 99)}
+        summ["crop_vox32_mm"] = {f"p{p}": float(np.percentile(cg.crop_side_mm / 32, p)) for p in (10, 50, 90)}
     if rt_rows:
         rt = pd.DataFrame(rt_rows)
         rt.to_json(out / "p1_roundtrip.json", orient="records", indent=1)
