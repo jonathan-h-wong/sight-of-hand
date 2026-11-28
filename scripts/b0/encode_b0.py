@@ -178,10 +178,10 @@ def splat(uv, S, r=1):
 _W = {}
 
 
-def _winit(data, res_list, rc, crop=None):
+def _winit(data, res_list, rc, crop=None, ss_dg=False):
     import torch
     torch.set_num_threads(1)
-    _W.update(meshes=Meshes(data), res=res_list, rc=Path(rc), crop=crop)
+    _W.update(meshes=Meshes(data), res=res_list, rc=Path(rc), crop=crop, ss_dg=ss_dg)
 
 
 def full_rgba(jpg, lab):
@@ -194,7 +194,7 @@ def prep(job):
     """CPU side of one sample (pool worker): soup -> grid -> dual grids; RGBA image + transforms.json on disk."""
     import torch
     import o_voxel
-    key, f, row = job
+    key, f, row, chk = job
     t_start = time.time()
     try:
         z = np.load(io.BytesIO(f["npz"]))
@@ -226,9 +226,16 @@ def prep(job):
             grids[r] = tuple(t.numpy() for t in dual_grid(o_voxel, torch, g, F, r))
             tm[f"dg{r}"] = time.time() - t1
         tm["n_faces"] = int(len(F))
-        tm["n_vox_1024"] = int(len(grids[max(grids)][0]))
+        c64 = None
+        if _W["ss_dg"]:  # stage 1 target straight from the 1024 dual grid: its cells at 64^3 (no 1024 encode)
+            t1 = time.time()
+            dg = dual_grid(o_voxel, torch, g, F, 1024)
+            c64 = np.unique(dg[0].numpy() // 16, axis=0).astype(np.uint8)
+            tm["dg1024_cells"] = time.time() - t1
+            if chk:  # keep the full grid: the parent checks these cells against the 1024 encoder's coordinates
+                grids["chk1024"] = tuple(t.numpy() for t in dg)
         return key, {"grids": grids, "V": V, "g": g, "hand": hand, "obj": obj, "K": z["K"], "tm": tm,
-                     "geo": geo, "dLc": (d, L, cax)}, None
+                     "geo": geo, "dLc": (d, L, cax), "c64": c64}, None
     except Exception as e:  # recorded, not fatal
         return key, None, repr(e)[:300]
 
@@ -250,6 +257,10 @@ def main():
     ap.add_argument("--crop", choices=["none", "hand", "obj"], default="none", help="C1: one part in its own cube")
     ap.add_argument("--crop-pad", type=float, default=1.1)
     ap.add_argument("--crop-px", type=int, default=512)
+    ap.add_argument("--ss-from-dg", action="store_true",
+                    help="stage 1 target = the 1024 dual grid's 64^3 cells, without encoding 1024 latents (checked "
+                         "against the encoder on the first 20 samples)")
+    ap.add_argument("--shard", default="0/1", help="i/n: encode every n-th kept sample starting at i")
     a = ap.parse_args()
     crop = None if a.crop == "none" else {"part": a.crop, "pad": a.crop_pad, "px": a.crop_px}
 
@@ -270,17 +281,19 @@ def main():
     keep, fstats = apply_filters(idx, a.split, a)
     if a.limit:
         keep = keep.sample(min(a.limit, len(keep)), random_state=0) if a.split != "train" else keep.head(a.limit)
-    print(json.dumps(fstats), flush=True)
+    si, sn = map(int, a.shard.split("/"))
+    keep = keep.iloc[si::sn]
+    print(json.dumps(fstats), f"shard {a.shard}: {len(keep)}", flush=True)
     rows = keep.set_index("key")
     from multiprocessing import get_context
     # spawn, not fork: the parent has already imported torch / the CUDA extensions, and forked children can deadlock
-    pool = get_context("spawn").Pool(a.workers, initializer=_winit, initargs=(a.data, res_list, str(rc), crop))
+    pool = get_context("spawn").Pool(a.workers, initializer=_winit, initargs=(a.data, res_list, str(rc), crop, a.ss_from_dg))
     enc = models.from_pretrained(SHAPE_ENC).eval().cuda()
     ss_enc = models.from_pretrained(SS_ENC).eval().cuda()
     dec = models.from_pretrained(SHAPE_DEC).eval().cuda() if a.roundtrip else None
     rt_keys = set(keep.key.sample(min(a.roundtrip, len(keep)), random_state=1)) if a.roundtrip else set()
     ov_keys = set(list(rt_keys)[:a.overlays])
-    crop_recs = []
+    crop_recs, chk_rows = [], []
     rt_rows, recs, t0, n, errs = [], {"rc": [], "ss": [], **{r: [] for r in res_list}}, time.time(), 0, []
     (out / "p2").mkdir(exist_ok=True)
     saver = ThreadPoolExecutor(8)
@@ -293,6 +306,8 @@ def main():
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(obj))
 
+    cnt = [0]
+
     def jobs():
         for sh in sorted(rows.shard.unique()):
             body = io.BytesIO(s3_get(s3, f"{a.prefix}/shards/{sh}"))
@@ -304,7 +319,8 @@ def main():
                         mem.setdefault(k, {})[ext] = tf.extractfile(m).read()
             print(f"shard {sh}: {len(mem)} samples queued, {time.time() - t0:.0f}s", flush=True)
             for key, f in mem.items():
-                yield key, f, rows.loc[key].to_dict()
+                cnt[0] += 1
+                yield key, f, rows.loc[key].to_dict(), cnt[0] <= 20
 
     for key, P, err in pool.imap_unordered(prep, jobs(), chunksize=4):
         if P is None:
@@ -340,8 +356,19 @@ def main():
                             "shape_latent_tokens": int(len(pack["coords"])), "dual_grid_voxels": int(nv)})
         recs["rc"].append({"sha256": key, "cond_rendered": True})
         # stage 1 target: the 1024 latent cells (64^3) -> ss VAE
+        c64 = None
         if 1024 in lat:
             c64 = lat[1024][0].coords[:, 1:].long()
+        elif P["c64"] is not None:
+            c64 = torch.from_numpy(P["c64"].astype(np.int64)).cuda()
+            if "chk1024" in P["grids"]:
+                vi, dv, it = (torch.from_numpy(x) for x in P["grids"].pop("chk1024"))
+                ce = enc(*to_sparse(sp, torch, vi, dv, it)).coords[:, 1:].cpu().numpy()
+                A, B = {tuple(x) for x in ce.tolist()}, {tuple(x) for x in P["c64"].tolist()}
+                chk_rows.append(len(A ^ B))
+                print(json.dumps({"ss_dg_check": key, "enc_cells": len(A), "dg_cells": len(B), "sym_diff": len(A ^ B)}),
+                      flush=True)
+        if c64 is not None:
             ss = torch.zeros(1, 1, 64, 64, 64, device="cuda")
             ss[0, 0, c64[:, 0], c64[:, 1], c64[:, 2]] = 1
             zs = ss_enc(ss, sample_posterior=False)
@@ -411,7 +438,7 @@ def main():
     if crop_recs:
         cg = pd.DataFrame(crop_recs)
         cg.to_parquet(out / "crop_geo.parquet")
-    summ = {"split": a.split, "crop": crop, "filters": fstats, "encoded": n, "skipped": len(errs), "skip_examples": errs[:20], "seconds": time.time() - t0}
+    summ = {"split": a.split, "shard": a.shard, "crop": crop, "ss_dg_check_sym_diff": chk_rows, "filters": fstats, "encoded": n, "skipped": len(errs), "skip_examples": errs[:20], "seconds": time.time() - t0}
     for r in res_list:
         if recs[r]:
             t = pd.DataFrame(recs[r]).shape_latent_tokens

@@ -25,14 +25,18 @@ P
 )
 echo "cpu quota: $Q (nproc $(nproc))"
 W=${WORKERS:-$(( Q > 4 ? Q - 2 : 2 ))}
+# SHARD=i/n: encode every n-th sample; tar <split>_<i>.tar with metadata.csv renamed metadata.shard<i>.csv
+# (train.sh merges them after extracting every <split>*.tar).
+SFX=""; SA=""; [ -n "${SHARD:-}" ] && { SFX="_${SHARD%/*}"; SA="--shard $SHARD"; }
 for split in ${SPLITS:-val train}; do
-  extra=""; [ $split = val ] && extra="--roundtrip 64 --overlays 16"
-  python3 /root/code/scripts/b0/encode_b0.py --split $split --out /workspace/b0 --data /workspace/data --workers $W $extra $CA
-  cp /workspace/b0/$split/encode_summary.json $OUT/encode_summary_$split.json
-  [ -f /workspace/b0/$split/crop_geo.parquet ] && aws s3 cp --quiet /workspace/b0/$split/crop_geo.parquet $E/crop_geo_$split.parquet
+  extra=""; [ $split = val ] && [ -z "$SFX" ] && extra="--roundtrip 64 --overlays 16"
+  python3 /root/code/scripts/b0/encode_b0.py --split $split --out /workspace/b0 --data /workspace/data --workers $W $extra $CA $SA
+  cp /workspace/b0/$split/encode_summary.json $OUT/encode_summary_$split$SFX.json
+  [ -f /workspace/b0/$split/crop_geo.parquet ] && aws s3 cp --quiet /workspace/b0/$split/crop_geo.parquet $E/crop_geo_$split$SFX.parquet
   [ -f /workspace/b0/$split/p1_roundtrip.json ] && cp /workspace/b0/$split/p1_roundtrip.json $OUT/ && cp -r /workspace/b0/$split/p2 $OUT/p2
-  tar -cf /workspace/$split.tar -C /workspace/b0 $split
-  aws s3 cp --quiet /workspace/$split.tar $E/$split.tar
-  aws s3 cp --quiet $OUT/encode_summary_$split.json $E/encode_summary_$split.json
-  rm /workspace/$split.tar
+  [ -n "$SFX" ] && find /workspace/b0/$split -name metadata.csv -execdir mv {} metadata.shard${SFX#_}.csv \;
+  tar -cf /workspace/$split$SFX.tar -C /workspace/b0 $split
+  aws s3 cp --quiet /workspace/$split$SFX.tar $E/$split$SFX.tar
+  aws s3 cp --quiet $OUT/encode_summary_$split$SFX.json $E/encode_summary_$split$SFX.json
+  rm /workspace/$split$SFX.tar
 done
