@@ -34,3 +34,6 @@ aws s3 sync --quiet $J/out/$STAGE $OUT/$STAGE || true
 python3 /root/code/scripts/b0/train_b0.py --stage $STAGE --data /workspace/b0 --out $OUT/$STAGE --steps ${STEPS:-8000} \
   --resume --wandb --run-name ${RUN_NAME:-b0_$STAGE_aug} ${TRAIN_ARGS:-}
 ls -la $OUT/$STAGE
+# W&B catch-up: upload any run in this stage's wandb/ dir not already synced (a dropped connection or an offline run);
+# --sync-all skips synced runs, and a failure here never fails the job
+(cd $OUT/$STAGE && [ -d wandb ] && timeout 1800 wandb sync --sync-all) || echo "wandb catch-up sync failed (non-fatal)"

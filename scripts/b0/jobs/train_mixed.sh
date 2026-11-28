@@ -38,3 +38,6 @@ python3 /root/code/scripts/b0/train_b0.py --stage shape512 --data /workspace/b0 
   --batch 16 --batch-split 2 --resume --wandb --run-name ${RUN_NAME:-b0_shape512_mixed} \
   --pred-coords /workspace/pred --pred-frac ${PRED_FRAC:-0.5} --extra-target ${EXTRA:-mean} ${TRAIN_EXTRA:-}
 ls -la $OUT/shape512
+# W&B catch-up: upload any run in this stage's wandb/ dir not already synced (a dropped connection or an offline run);
+# --sync-all skips synced runs, and a failure here never fails the job
+(cd $OUT/$STAGE && [ -d wandb ] && timeout 1800 wandb sync --sync-all) || echo "wandb catch-up sync failed (non-fatal)"
