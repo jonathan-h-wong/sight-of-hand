@@ -14,6 +14,9 @@ Metrics (camera mm, GT surfaces 20K points per part):
   b0grid  ss occupancy of both parts mapped into the B0 cube's 64^3 grid (cell centres -> camera -> B0 grid), union,
           IoU vs B0's GT cells: the B0 ss/iou on the same grid
 Rows: (key, part in hand|obj|soup, mode) in rows.parquet.
+--offaxis: the C1 "unwarped" variant (sight_of_hand.b0.offaxis): same cube and latents, but the image is B0's padded
+original frame (--val-b0 renders_cond) with its camera_angle_x, and ProjGrid gets the real camera's off-axis pose.
+--parts: evaluate only these parts (soup rows need both).
 
     python eval_crop.py --val-hand /workspace/ch/val --val-obj /workspace/co/val --val-b0 /workspace/b0/val \\
         --lora-ss-hand h_ss.pt --lora-512-hand h_512.pt --lora-ss-obj o_ss.pt --lora-512-obj o_512.pt --out out/
@@ -41,10 +44,14 @@ from eval_b0 import BUCKET, TAUS_MM, build_pipeline, fs, load_sample_raw, pick_e
 LAT = "shape_latents/shape_enc_next_dc_f16c32_fp16_{res}_view"
 
 
-def crop_input(val, key):
-    im = np.asarray(Image.open(Path(val) / "renders_cond" / key / "view00.png")).astype(np.float32)
+def crop_input(val, key, img_root=None):
+    """image (RGB x alpha on black) + crop geometry; img_root: take the image from another encoding (B0 frames)"""
+    im = np.asarray(Image.open(Path(img_root or val) / "renders_cond" / key / "view00.png")).astype(np.float32)
     rgb = im[..., :3] * (im[..., 3:] / 255.0)
     geo = C.from_record(json.loads((Path(val) / LAT.format(res=512) / key / "view00_scale.json").read_text()))
+    if img_root:
+        geo["image_camera_angle_x"] = float(json.loads((Path(img_root) / "renders_cond" / key / "transforms.json")
+                                                       .read_text())["camera_angle_x"])
     return Image.fromarray(rgb.astype(np.uint8)), geo
 
 
@@ -71,8 +78,10 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--row", default="c1")
     for p in ("hand", "obj"):
-        ap.add_argument(f"--lora-ss-{p}", required=True)
-        ap.add_argument(f"--lora-512-{p}", required=True)
+        ap.add_argument(f"--lora-ss-{p}")
+        ap.add_argument(f"--lora-512-{p}")
+    ap.add_argument("--parts", default="hand,obj")
+    ap.add_argument("--offaxis", action="store_true")
     ap.add_argument("--rank", type=int, default=32)
     ap.add_argument("--alpha", type=float, default=32)
     ap.add_argument("--modes", default="ss,gt512,cascade512")
@@ -97,18 +106,22 @@ def main():
     idx = pd.read_parquet(io.BytesIO(s3.get_object(Bucket=BUCKET, Key=f"{a.prefix}/index.parquet")["Body"].read()))
     kept, _ = apply_filters(idx, "val", a)
     enc = lambda v, k: (v / LAT.format(res=1024) / k).exists()  # noqa: E731
-    kept = kept[[enc(Path(a.val_b0), k) and enc(vals["hand"], k) and enc(vals["obj"], k) for k in kept.key]]
+    kept = kept[[enc(Path(a.val_b0), k) and all(enc(vals[p], k) for p in a.parts.split(",")) for k in kept.key]]
     vidx, sets = pick_eval_set(idx, set(kept.key), a)
     keys = list(sets)
     si, sn = map(int, a.shard.split("/"))
     keys = keys[si::sn]
     print(f"eval set: {pd.Series(sets).value_counts().to_dict()}; this shard {len(keys)}", flush=True)
     meshes = Meshes(a.data)
-    a.lora_ss, a.lora_512, a.lora_1024 = a.lora_ss_hand, a.lora_512_hand, None
+    parts = a.parts.split(",")
+    a.lora_ss, a.lora_512, a.lora_1024 = getattr(a, f"lora_ss_{parts[0]}"), getattr(a, f"lora_512_{parts[0]}"), None
     pipe = build_pipeline(a)  # LoRA injected; per-part weights swapped below
+    if a.offaxis:
+        from sight_of_hand.b0 import offaxis as O
+        O.install()
     sds = {p: {"sparse_structure_flow_model": torch.load(getattr(a, f"lora_ss_{p}"), map_location="cuda"),
                "shape_slat_flow_model_512": torch.load(getattr(a, f"lora_512_{p}"), map_location="cuda")}
-           for p in ("hand", "obj")}
+           for p in parts}
     modes = a.modes.split(",")
     rows, t0, done = [], time.time(), 0
     for sh, ks in vidx.loc[keys].groupby("shard").apply(lambda g: list(g.index)).to_dict().items():
@@ -127,11 +140,14 @@ def main():
             pred_mesh = {m: {} for m in modes}
             b0pred = np.zeros((64,) * 3, bool)
             save = a.save_every and done % a.save_every == 0
-            for part in ("hand", "obj"):
+            for part in parts:
                 for mk, sd in sds[part].items():
                     lora.load_lora(pipe.models[mk], sd)
-                image, geo = crop_input(vals[part], key)
-                cam = dict(camera_angle_x=geo["camera_angle_x"], distance=G.D_N, mesh_scale=geo["mesh_scale"])
+                image, geo = crop_input(vals[part], key, a.val_b0 if a.offaxis else None)
+                cax = geo["image_camera_angle_x"] if a.offaxis else geo["camera_angle_x"]
+                cam = dict(camera_angle_x=cax, distance=G.D_N, mesh_scale=geo["mesh_scale"])
+                if a.offaxis:
+                    O.set_pose(O.c2w(geo["R"]))
                 torch.manual_seed(a.seed)
                 cond_ss = pipe.get_proj_cond_ss([image], **cam)
                 for mode in modes:
@@ -184,7 +200,9 @@ def main():
                         print(f"[error] {key} {part} {mode}: {e}", flush=True)
                     r["seconds"] = time.time() - tt
                     rows.append(r)
-            for mode in modes:
+            if a.offaxis:
+                O.clear_pose()
+            for mode in (modes if len(parts) == 2 else []):
                 if mode == "ss":
                     i = (b0pred & b0gt).sum()
                     rows.append({**base, "part": "soup", "mode": "ss", "b0grid/iou": i / max((b0pred | b0gt).sum(), 1),

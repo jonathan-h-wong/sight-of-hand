@@ -71,3 +71,29 @@ def test_projgrid_matches_crop_camera(px):  # noqa: F811
     uv = px["project_points_to_image_batch"](w[None], T, torch.tensor([geo["camera_angle_x"]]), res)[0][0].numpy()
     pin = (C.project(V, geo) + 0.5) * res / geo["N"] - 0.5
     assert np.abs(uv - pin).max() < 1.0, np.abs(uv - pin).max()
+
+
+@pytest.mark.parametrize("centre", [(0.0, 0.0, 0.8), (0.2, -0.12, 0.7), (-0.3, 0.18, 1.0)])
+def test_offaxis_pose_projects_into_the_original_frame(px, centre):  # noqa: F811
+    """C1 cube points through ProjGrid with the off-axis pose (sight_of_hand.b0.offaxis.c2w) and the padded frame's
+    camera_angle_x land on the real pinhole pixel of the padded frame."""
+    from sight_of_hand.b0 import offaxis as O
+    rng = np.random.default_rng(5)
+    V = _part(rng, centre)
+    geo = C.part_crop(V)
+    g = C.cam_to_grid(V, geo)
+    H_, W_ = 480, 640
+    S, ox, oy = G.pad_params(K, H_, W_)
+    cax = G.camera_angle_x(S, K[0, 0])
+    w = torch.tensor(2 * g @ G.R_PROJ.T, dtype=torch.float32) / geo["mesh_scale"] / 2
+    T = torch.tensor(O.c2w(geo["R"]), dtype=torch.float32)[None]
+    res = 518
+    uv = px["project_points_to_image_batch"](w[None], T, torch.tensor([cax]), res)[0][0].numpy()
+    pin = (V @ K.T)[:, :2] / V[:, 2:3] + [ox, oy]
+    pin = (pin + 0.5) * res / S - 0.5
+    assert np.abs(uv - pin).max() < 1.0 * res / S + 1e-3, np.abs(uv - pin).max()
+
+
+def test_offaxis_identity_is_front_camera():
+    from sight_of_hand.b0 import offaxis as O
+    assert np.allclose(O.c2w(np.eye(3)), G.front_transform_matrix(1.0))
