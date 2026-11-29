@@ -365,6 +365,10 @@ def main():
     ap.add_argument("--wandb-project", default="sight-of-hand-b0")
     ap.add_argument("--run-name")
     ap.add_argument("--resume", action="store_true")
+    ap.add_argument("--amodal-cond", type=int, default=0,
+                    help="amodal mask branch: C_mask channels (4) of renders_cond/<key>/view00_mask.png through "
+                         "ProjGrid into a zero-init mask linear per block (sight_of_hand.b0.amodal_cond)")
+    ap.add_argument("--amodal-gt-prob", type=float, default=0.1, help="share of samples given the GT mask instead")
     ap.add_argument("--offaxis", action="store_true",
                     help="C1 unwarped variant: honour per-frame off-axis camera poses (sight_of_hand.b0.offaxis)")
     a = ap.parse_args()
@@ -373,6 +377,10 @@ def main():
     sys.path.insert(0, px)
     from easydict import EasyDict as edict
     from pixal3d import datasets, models, trainers
+    if a.amodal_cond:
+        from sight_of_hand.b0 import amodal_cond
+        amodal_cond.install(train_aug=True, gt_prob=a.amodal_gt_prob)
+        print(f"amodal mask branch: {a.amodal_cond} channels, GT-mask share {a.amodal_gt_prob}", flush=True)
     if a.offaxis:
         from sight_of_hand.b0 import offaxis
         offaxis.install()
@@ -414,6 +422,8 @@ def main():
     model = getattr(models, mcfg["name"])(**mcfg["args"]).cuda()
     load_released(model, STAGES[a.stage]["weights"])
     names = lora.inject(model, a.rank, a.alpha)
+    if a.amodal_cond:
+        print(f"mask linears: {amodal_cond.add_mask_linears(model, a.amodal_cond)} blocks", flush=True)
     if a.init_lora:
         lora.load_lora(model, torch.load(a.init_lora, map_location="cuda"))
         print(f"LoRA initialised from {a.init_lora}", flush=True)
