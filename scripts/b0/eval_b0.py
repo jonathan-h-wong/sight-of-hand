@@ -147,6 +147,10 @@ def build_pipeline(a):
             sd = torch.load(path, map_location="cuda")
             m = pipe.models[key]
             lora.inject(m, a.rank, a.alpha)
+            if getattr(a, "amodal_cond", 0) and key == "sparse_structure_flow_model":  # stage 1 mask branch
+                from sight_of_hand.b0 import amodal_cond
+                amodal_cond.install()
+                amodal_cond.add_mask_linears(m, a.amodal_cond)
             lora.load_lora(m, sd)  # kept unmerged: the pipeline models are bf16 and W + BA would round away
             m.to("cuda")
             print(f"LoRA loaded (unmerged) into {key} from {path}", flush=True)
