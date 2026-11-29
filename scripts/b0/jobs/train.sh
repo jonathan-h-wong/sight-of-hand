@@ -1,5 +1,6 @@
 # One LoRA stage on the train encoding. Env: STAGE (ss64|shape512|shape1024), STEPS, TRAIN_ARGS (extra flags),
-# ENC (encoded root; default the B0 cube, e.g. .../encoded_crop_hand for C1).
+# ENC (encoded root; default the B0 cube, e.g. .../encoded_crop_hand for C1), AMODAL_PART (hand|obj: extract that part's
+# amodal mask maps; pass --amodal-cond 4 in TRAIN_ARGS).
 # Resumes from the LoRA checkpoints already synced to this job's S3 out/ (a restarted pod picks up where it stopped).
 set -ex
 E=${ENC:-s3://xray-hands/train/b0_dexycb_s0_v1/encoded}
@@ -16,6 +17,11 @@ for d in sorted({os.path.dirname(f) for f in glob.glob("/workspace/b0/train/**/m
     pd.concat([pd.read_csv(f) for f in fs]).to_csv(f"{d}/metadata.csv", index=False)
     print(d, len(fs), "shards ->", len(pd.read_csv(f"{d}/metadata.csv")), "rows")
 P
+if [ -n "${AMODAL_PART:-}" ]; then  # amodal mask maps (gen_amodal_masks.sh) over this part's crop encoding
+  M=s3://xray-hands/train/b0_dexycb_s0_v1/amodal_masks_v1
+  for t in $(aws s3 ls $M/ | awk '{print $4}' | grep "^${AMODAL_PART}_train"); do aws s3 cp --quiet $M/$t - | tar -xf - -C /workspace/b0; done
+  echo "mask maps: $(find /workspace/b0/train/renders_cond -name view00_mask.png | wc -l)"
+fi
 aws s3 sync --quiet $J/out/$STAGE $OUT/$STAGE || true
 cd $PX
 python3 /root/code/scripts/b0/train_b0.py --stage $STAGE --data /workspace/b0 --out $OUT/$STAGE --steps ${STEPS:-20000} \

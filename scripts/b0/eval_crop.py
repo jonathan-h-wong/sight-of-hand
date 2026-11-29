@@ -82,6 +82,9 @@ def main():
         ap.add_argument(f"--lora-512-{p}")
     ap.add_argument("--parts", default="hand,obj")
     ap.add_argument("--offaxis", action="store_true")
+    ap.add_argument("--amodal-cond", type=int, default=0, help="stage 1 LoRAs carry the amodal mask branch (C_mask)")
+    ap.add_argument("--mask-source", default="pred", choices=["pred", "gt", "none"],
+                    help="renders_cond/<key>/view00_mask.png (pred) or view00_mask_gt.png (gt); none = zeros")
     ap.add_argument("--rank", type=int, default=32)
     ap.add_argument("--alpha", type=float, default=32)
     ap.add_argument("--modes", default="ss,gt512,cascade512")
@@ -149,7 +152,14 @@ def main():
                 if a.offaxis:
                     O.set_pose(O.c2w(geo["R"]))
                 torch.manual_seed(a.seed)
+                if a.amodal_cond:  # stage 1 only: the mask rides on proj for this call, then is cleared
+                    from sight_of_hand.b0 import amodal_cond as AC
+                    mp = vals[part] / "renders_cond" / key / ("view00_mask_gt.png" if a.mask_source == "gt" else "view00_mask.png")
+                    m = AC.load_mask_png(mp, torch) if (a.mask_source != "none" and mp.exists()) else torch.zeros(a.amodal_cond, 512, 512)
+                    AC.set_mask(m[None].cuda())
                 cond_ss = pipe.get_proj_cond_ss([image], **cam)
+                if a.amodal_cond:
+                    AC.clear_mask()
                 for mode in modes:
                     r = {**base, "part": part, "mode": mode, "crop_side_mm": geo["side_mm"]}
                     tt = time.time()
