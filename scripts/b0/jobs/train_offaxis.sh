@@ -44,4 +44,4 @@ python3 /root/code/scripts/b0/train_b0.py --stage $STAGE --data /workspace/ua --
   --resume --wandb --run-name ${RUN_NAME:-c1u_${PART}_$STAGE} --offaxis ${TRAIN_ARGS:-} $BS
 ls -la $OUT/$STAGE
 # W&B catch-up (see train.sh)
-(cd $OUT/$STAGE && [ -d wandb ] && timeout 1800 wandb sync --sync-all) || echo "wandb catch-up sync failed (non-fatal)"
+(cd $OUT/$STAGE && [ -d wandb ] && timeout 1800 wandb sync --yes) || echo "wandb catch-up sync failed (non-fatal)"

@@ -8,6 +8,6 @@ for js in $JOBS; do
     [ -n "$st" ] && [ "$d" != "$st" ] && continue
     aws s3 ls $W/$j/out/$d/wandb/ > /dev/null 2>&1 || continue
     mkdir -p /workspace/ws/$j/$d && aws s3 sync --quiet $W/$j/out/$d/wandb /workspace/ws/$j/$d/wandb
-    (cd /workspace/ws/$j/$d && timeout 1800 wandb sync --sync-all) || echo "$j/$d: sync failed"
+    (cd /workspace/ws/$j/$d && timeout 1800 wandb sync --yes) || echo "$j/$d: sync failed"
   done
 done

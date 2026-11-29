@@ -36,4 +36,4 @@ python3 /root/code/scripts/b0/train_b0.py --stage $STAGE --data /workspace/b0 --
 ls -la $OUT/$STAGE
 # W&B catch-up: upload any run in this stage's wandb/ dir not already synced (a dropped connection or an offline run);
 # --sync-all skips synced runs, and a failure here never fails the job
-(cd $OUT/$STAGE && [ -d wandb ] && timeout 1800 wandb sync --sync-all) || echo "wandb catch-up sync failed (non-fatal)"
+(cd $OUT/$STAGE && [ -d wandb ] && timeout 1800 wandb sync --yes) || echo "wandb catch-up sync failed (non-fatal)"
