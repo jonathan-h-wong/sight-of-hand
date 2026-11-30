@@ -10,6 +10,7 @@ J=s3://xray-hands/work/b0/jobs/$JOB
 R=/workspace/run; mkdir -p $R/status /workspace/out && cd $R
 export OUT=/workspace/out
 log() { echo "[$(date -u +%FT%TZ)] $*" | tee -a $R/status/pod.log; }
+push() { aws s3 sync --quiet $R/status $J/status; aws s3 sync --quiet $OUT $J/out; }
 die() {
   log "$1"; echo "$1" > $R/status/STATE; push
   if command -v runpodctl > /dev/null; then runpodctl remove pod "$RUNPOD_POD_ID"
