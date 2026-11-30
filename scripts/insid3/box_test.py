@@ -142,7 +142,8 @@ def main():
             df = pd.DataFrame(rows)
             df.to_parquet(out / "rows.parquet")
             print(f"{i + 1}/{len(qs)} queries, {time.time() - t0:.0f}s; mean box IoU (cc) "
-                  + json.dumps(df.groupby(["part", "shots"]).box_iou_cc.mean().round(3).to_dict(), default=str), flush=True)
+                  + json.dumps({f"{p}/k{k}": v for (p, k), v in df.groupby(["part", "shots"]).box_iou_cc.mean().round(3).items()}),
+                  flush=True)
     df = pd.DataFrame(rows)
     df.to_parquet(out / "rows.parquet")
     g = df.groupby(["part", "shots"])
