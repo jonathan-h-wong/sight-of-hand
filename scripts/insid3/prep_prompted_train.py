@@ -53,6 +53,7 @@ def main():
     ap.add_argument("--split", default="train")
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--workers", type=int, default=32)
+    ap.add_argument("--shard", default="0/1", help="i/n: this part's frame shards (round-robin over the sorted tar shards)")
     a = ap.parse_args()
     import boto3
     s3 = boto3.client("s3")
@@ -68,6 +69,9 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     print(f"{a.split}: {len(v)} frames, {v['shard'].nunique()} shards", flush=True)
 
+    si, sn = map(int, a.shard.split("/"))
+    v = v[v["shard"].isin(sorted(v["shard"].unique())[si::sn])]
+    print(f"part {a.shard}: {len(v)} frames", flush=True)
     jobs = [(sh, v[v["shard"] == sh], str(out)) for sh in sorted(v["shard"].unique())]
     with ProcessPoolExecutor(a.workers) as ex:  # processes: unpacking and PNG encoding are GIL-bound
         for sh, n in ex.map(shard, *zip(*jobs)):

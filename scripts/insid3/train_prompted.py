@@ -1,6 +1,7 @@
 """Train / evaluate the prompted full-image amodal head (sight_of_hand.amodal_net.prompted), GPU.
 
-Training (corrupted GT visible masks as prompts, doc spec): frames from prep_prompted_train.py. Per sample: random
+Training prompts: real INSID3 masks (default; <key>_ins.png from insid3_train_masks.py) or corrupted GT visible
+masks (--prompts synthetic). Frames from prep_prompted_train.py. Per sample: random
 zoom crop (x1-1.6, mostly around the hand+object), h-flip, colour jitter; the frame -> 1024x768; prompts = visible
 masks corrupted to look like INSID3 (dilate / erode, dropped chunks, forearm-like smear of the hand, stray blobs,
 occasionally empty); targets = the 4 GT masks at 1/4 resolution. Loss: BCE + Dice.
@@ -80,10 +81,12 @@ def corrupt(m, is_hand, rng):
 
 # ---------------------------------------------------------------- data
 class TrainSet:
-    def __init__(self, root, seed=0):
+    def __init__(self, root, prompts="insid3", seed=0):
         self.root = Path(root)
-        self.keys = list(pd.read_parquet(self.root / "index.parquet").key)
-        self.seed = seed
+        idx = pd.concat([pd.read_parquet(f) for f in sorted(self.root.glob("index*.parquet"))]).drop_duplicates("key")
+        if prompts == "insid3":  # frames INSID3 ran on (the reference frames are skipped there)
+            idx = idx[[(self.root / f"{k}_ins.png").exists() for k in idx.key]]
+        self.keys, self.prompts, self.seed = list(idx.key), prompts, seed
 
     def __len__(self):
         return len(self.keys)
@@ -94,6 +97,9 @@ class TrainSet:
         k = self.keys[i]
         img = cv2.cvtColor(cv2.imread(str(self.root / f"{k}.jpg")), cv2.COLOR_BGR2RGB)
         m = (np.asarray(Image.open(self.root / f"{k}.png")) > 127).astype(np.uint8)  # H,W,4
+        if self.prompts == "insid3":  # real INSID3 masks ride along as channels 4, 5 through the crop and flip
+            ins = (np.asarray(Image.open(self.root / f"{k}_ins.png"))[..., :2] > 127).astype(np.uint8)
+            m = np.concatenate([m, ins], -1)
         H, W = img.shape[:2]
         s = rng.uniform(1.0, 1.6) if rng.random() < 0.7 else 1.0
         cw, ch = int(W / s), int(H / s)
@@ -113,7 +119,10 @@ class TrainSet:
         g = img.mean(-1, keepdims=True)
         img = np.clip(g + (img - g) * rng.uniform(0.7, 1.3), 0, 255)  # saturation
         m = np.ascontiguousarray(m)
-        pr = np.stack([corrupt(m[..., 2].copy(), True, rng), corrupt(m[..., 3].copy(), False, rng)], -1)
+        if self.prompts == "insid3":
+            pr, m = m[..., 4:6], m[..., :4]
+        else:
+            pr = np.stack([corrupt(m[..., 2].copy(), True, rng), corrupt(m[..., 3].copy(), False, rng)], -1)
         x = cv2.resize(img, (W_IN, H_IN), interpolation=cv2.INTER_LINEAR) / 255.0
         p = np.clip(cv2.resize(pr.astype(np.float32), (W_OUT, H_OUT), interpolation=cv2.INTER_AREA), 0, 1)
         t = np.clip(cv2.resize(m.astype(np.float32), (W_OUT, H_OUT), interpolation=cv2.INTER_AREA), 0, 1)
@@ -154,20 +163,23 @@ def evaluate(model, items, batch=16):
             for it, pr in zip(chunk, prob):
                 q = it["q"]
                 for c, part in ((0, "hand"), (1, "obj")):
-                    b = box_of(big_components(pr[c] > 0.5))
                     g = it["gt_am"][part]
                     if g is None:
                         continue
-                    rows.append({"key": q.key, "prompt": src, "part": part, "occ_bin": q.occ_bin,
-                                 "iou": box_iou(b, g), "cov10": cover(b, g) >= 0.95,
-                                 "cov12": cover(pad_box(b, 1.2), g) >= 0.95, "empty": b is None,
-                                 "ins_iou": box_iou(box_of(it["ins"][part]), g)})
+                    r = {"key": q.key, "prompt": src, "part": part, "occ_bin": q.occ_bin,
+                         "ins_iou": box_iou(box_of(it["ins"][part]), g)}
+                    for th, sfx in ((0.5, ""), (0.3, "_t03")):  # box threshold on the amodal probability
+                        b = box_of(big_components(pr[c] > th))
+                        r.update({f"iou{sfx}": box_iou(b, g), f"empty{sfx}": b is None, f"box{sfx}": b,
+                                  **{f"cov{int(f * 10)}{sfx}": cover(pad_box(b, f), g) >= 0.95 for f in (1.0, 1.2, 1.5, 2.0)}})
+                    rows.append(r)
     model.head.train()
     return pd.DataFrame(rows)
 
 
 def summarize(df):
-    s = df.groupby(["prompt", "part"])[["iou", "cov10", "cov12", "ins_iou", "empty"]].mean().round(3)
+    s = df.groupby(["prompt", "part"])[["iou", "cov10", "cov12", "cov15", "cov20", "iou_t03", "cov12_t03", "cov15_t03",
+                                         "ins_iou", "empty"]].mean().round(3)
     b = df.groupby(["prompt", "part", "occ_bin"])[["iou", "cov12"]].mean().round(3).unstack("occ_bin")
     b = b.reindex(columns=[(m, o) for m in ("iou", "cov12") for o in OCC if (m, o) in b.columns])
     return s, b
@@ -192,6 +204,8 @@ def main():
     ap.add_argument("--bench", default="", help="comma-separated batch sizes: time each, print the best, exit")
     ap.add_argument("--bench-steps", type=int, default=25)
     ap.add_argument("--eval-only", default="")
+    ap.add_argument("--prompts", default="insid3", choices=["insid3", "synthetic"],
+                    help="training prompts: real INSID3 masks (<key>_ins.png) or corrupted GT visible masks")
     ap.add_argument("--wandb", action="store_true")
     ap.add_argument("--run-name", default="prompted_amodal")
     a = ap.parse_args()
@@ -213,7 +227,7 @@ def main():
             print(t.to_string(), flush=True)
         return
 
-    ds = TrainSet(a.train)
+    ds = TrainSet(a.train, a.prompts)
     print(f"train frames: {len(ds)}", flush=True)
 
     def loader(bs):
@@ -300,7 +314,7 @@ def main():
             print(f"== eval @ {step}\n{s.to_string()}\n{b.to_string()}", flush=True)
             if wb:
                 wb.log({f"eval/{pr}/{pa}/{m}": float(s.loc[(pr, pa), m]) for (pr, pa) in s.index
-                        for m in ("iou", "cov10", "cov12")}, step=step)
+                        for m in ("iou", "cov10", "cov12", "cov15", "cov20")}, step=step)
     if wb:
         wb.finish()
     (out / "done.json").write_text(json.dumps({"steps": step, "minutes": (time.time() - t0) / 60}))
