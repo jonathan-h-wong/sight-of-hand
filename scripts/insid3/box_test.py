@@ -78,7 +78,7 @@ def main():
     if a.limit:
         qs = qs.head(a.limit)
     shots = [int(s) for s in a.shots.split(",")]
-    print(f"{len(qs)} queries, shots {shots}, image size {a.image_size}, device {torch.cuda.get_device_name() if a.device == "cuda" else a.device}", flush=True)
+    print(f"{len(qs)} queries, shots {shots}, image size {a.image_size}, device {torch.cuda.get_device_name() if a.device == 'cuda' else a.device}", flush=True)
     load = lambda p: Image.open(p).convert("RGB")  # noqa: E731
     mask = lambda p: np.asarray(Image.open(p)) > 127  # noqa: E731
     ref_cache = {}
