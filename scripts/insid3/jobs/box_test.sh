@@ -1,7 +1,9 @@
-# INSID3 box test on a light GPU pod (scripts/runpod/light_gpu_bootstrap.sh, a PyTorch image). Env: SHOTS (default
+# INSID3 box test on a light GPU pod (scripts/runpod/light_gpu_bootstrap.sh on the default CUDA image; PyTorch
+# installed here). Env: SHOTS (default
 # 1,5), IMAGE_SIZE (1024), DATA (S3 tar from prep_box_test.py), ARGS (extra box_test.py flags).
 set -ex
 W=/workspace
+python3 -c 'import torch' 2>/dev/null || pip install -q torch==2.7.1 torchvision==0.22.1 --index-url https://download.pytorch.org/whl/cu126
 pip install -q einops scikit-learn pycocotools torchmetrics termcolor matplotlib pandas pyarrow scipy
 git clone -q --depth 1 https://github.com/visinf/insid3 $W/insid3
 git clone -q --depth 1 https://github.com/facebookresearch/dinov3 $W/dinov3
