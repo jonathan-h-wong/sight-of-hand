@@ -10,7 +10,7 @@ import argparse
 import io
 import sys
 import tarfile
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -23,6 +23,28 @@ from sight_of_hand.amodal.raycast import unpack  # noqa: E402
 
 BUCKET = "xray-hands"
 PREFIX = "train/b0_dexycb_s0_v1"
+
+
+def shard(sh, g, out):
+    """One frame shard: its JPEGs from the tar, and the 4 masks of each of its frames (one npz per sequence/camera)."""
+    import boto3
+    s3 = boto3.client("s3")
+    out = Path(out)
+    want = set(g.key)
+    body = io.BytesIO(s3.get_object(Bucket=BUCKET, Key=f"{PREFIX}/shards/{sh}")["Body"].read())
+    with tarfile.open(fileobj=body) as tf:
+        for m in tf:
+            k, ext = m.name.rsplit(".", 1)
+            if k in want and ext == "jpg":
+                (out / f"{k}.jpg").write_bytes(tf.extractfile(m).read())
+    for _, gg in g.groupby(["seq", "serial"]):
+        r0 = gg.iloc[0]
+        z = store.read_npz("dexycb", {"shard": r0["mshard"], "offset": r0["offset"], "size": r0["size"]}, s3)
+        arr = {n: z[n] for n in store.NAMES}  # each NpzFile access decompresses: once per group
+        for _, r in gg.iterrows():
+            m = np.stack([unpack(arr[n][int(r["row"])], int(r["W"])) for n in store.NAMES], -1)  # H,W,4
+            Image.fromarray((m * 255).astype(np.uint8), "RGBA").save(out / f"{r['key']}.png")
+    return sh, len(g)
 
 
 def main():
@@ -46,29 +68,9 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     print(f"{a.split}: {len(v)} frames, {v['shard'].nunique()} shards", flush=True)
 
-    def masks_for_group(g):
-        r0 = g.iloc[0]
-        z = store.read_npz("dexycb", {"shard": r0["mshard"], "offset": r0["offset"], "size": r0["size"]},
-                           boto3.client("s3"))
-        for _, r in g.iterrows():
-            m = np.stack([unpack(z[n][int(r["row"])], int(r["W"])) for n in store.NAMES], -1)  # H,W,4
-            Image.fromarray((m * 255).astype(np.uint8), "RGBA").save(out / f"{r['key']}.png")
-
-    def shard(sh):
-        g = v[v["shard"] == sh]
-        want = set(g.key)
-        body = io.BytesIO(boto3.client("s3").get_object(Bucket=BUCKET, Key=f"{PREFIX}/shards/{sh}")["Body"].read())
-        with tarfile.open(fileobj=body) as tf:
-            for m in tf:
-                k, ext = m.name.rsplit(".", 1)
-                if k in want and ext == "jpg":
-                    (out / f"{k}.jpg").write_bytes(tf.extractfile(m).read())
-        for _, gg in g.groupby(["seq", "serial"]):
-            masks_for_group(gg)
-        return sh, len(g)
-
-    with ThreadPoolExecutor(a.workers) as ex:
-        for sh, n in ex.map(shard, sorted(v["shard"].unique())):
+    jobs = [(sh, v[v["shard"] == sh], str(out)) for sh in sorted(v["shard"].unique())]
+    with ProcessPoolExecutor(a.workers) as ex:  # processes: unpacking and PNG encoding are GIL-bound
+        for sh, n in ex.map(shard, *zip(*jobs)):
             print(f"shard {sh}: {n}", flush=True)
     ok = [k for k in v.key if (out / f"{k}.jpg").exists() and (out / f"{k}.png").exists()]
     v[v.key.isin(ok)][["key", "seq", "serial", "frame", "grasp_obj", "side", "hand_visible_frac",
