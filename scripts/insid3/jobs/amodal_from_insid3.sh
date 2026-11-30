@@ -7,6 +7,8 @@ pip install -q "https://github.com/LDYang694/Storages/releases/download/20260430
 pip install -q transformers==4.57.3 einops scipy pandas pyarrow pillow
 git clone -q https://github.com/valeoai/NAF $W/NAF && git -C $W/NAF checkout -q 37f2dfc180f2de53d98bd601109c0da0dd6b0f43  # pinned
 export NAF_DIR=$W/NAF
+# NAF weights from the bucket (the GitHub release download is flaky); torch.hub then finds them in its cache
+mkdir -p /root/.cache/torch/hub/checkpoints && aws s3 cp --quiet s3://xray-hands/work/insid3/weights/naf_release.pth /root/.cache/torch/hub/checkpoints/naf_release.pth
 mkdir -p $W/data && aws s3 cp --quiet s3://xray-hands/work/insid3/box_test_v1/data.tar - | tar -xf - -C $W/data
 aws s3 sync --quiet s3://xray-hands/work/b0/jobs/${RUN:-insid3_box_v1}/out/s1024/masks $W/insid3_masks
 aws s3 cp --quiet ${HEAD:-s3://xray-hands/work/amodal_net/runs/T512_1124_2241/best.pt} $W/amodal_head.pt
