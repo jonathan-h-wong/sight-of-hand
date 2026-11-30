@@ -1,5 +1,5 @@
 # INSID3 detections -> amodal mask model (scripts/insid3/amodal_from_insid3.py) on a light GPU pod
-# (scripts/runpod/light_gpu_bootstrap.sh). Env: RUN (the INSID3 box test job), SHOTS (5), HEAD (amodal_net checkpoint).
+# (scripts/runpod/light_gpu_bootstrap.sh); needs an sm80/sm90 GPU (A100/H100: the NATTEN wheel has no sm86 kernels). Env: RUN (the INSID3 box test job), SHOTS (5), HEAD (amodal_net checkpoint).
 set -ex
 W=/workspace
 pip install -q torch==2.6.0 torchvision==0.21.0 --index-url https://download.pytorch.org/whl/cu124
