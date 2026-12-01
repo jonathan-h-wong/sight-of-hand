@@ -273,14 +273,20 @@ def ss_occ_data(hand_dir):
 def ss_occ_losses(trainer_cls, occ):
     """training_losses of the proj dense trainer (stage 1) + the decoded-occupancy loss: x0_hat = x_t - t v_hat through
     the frozen conv3d decoder -> 64^3 logits; BCE (hand cells up-weighted by occ['hand_w']) + Dice against the GT
-    occupancy, per sample weighted by (1 - t)^2, coefficient ramped to occ['lam'] over occ['ramp'] steps."""
+    occupancy, per sample weighted by (1 - t)^2, coefficient ramped to occ['lam'] over occ['ramp'] steps. The GT
+    occupancy is the 1024 latent's cells (ss_occ_data) or, without them, the decoder's occupancy of the GT latent."""
     import numpy as np
     import torch.nn.functional as F
     from easydict import EasyDict as edict
 
     def training_losses(self, x_0, cond=None, **kwargs):
-        occ64 = kwargs.pop("occ64").float()
-        hand64 = kwargs.pop("hand64").float()
+        if "occ64" in kwargs:
+            occ64 = kwargs.pop("occ64").float()
+            hand64 = kwargs.pop("hand64").float()
+        else:  # --occ-target decoded: the frozen decoder on the GT latent (C1 crop encodings keep no 64^3 cells)
+            with torch.no_grad():
+                occ64 = (occ["decoder"](x_0.float()) > 0).float()
+            hand64 = torch.zeros_like(occ64)
         noise = torch.randn_like(x_0)
         t = self.sample_t(x_0.shape[0]).to(x_0.device).float()
         x_t = self.diffuse(x_0, t, noise=noise)
@@ -358,6 +364,8 @@ def main():
     ap.add_argument("--hand-vox", help="dir of gen_hand_vox.py outputs (hand cells, for hand up-weighting)")
     ap.add_argument("--occ-loss", type=float, default=0.0, help="decoded-occupancy loss coefficient (after ramp)")
     ap.add_argument("--occ-ramp", type=int, default=2000, help="steps over which the coefficient ramps from 0")
+    ap.add_argument("--occ-target", choices=["coords", "decoded"], default="coords",
+                    help="stage 1 occupancy target: the 1024 latent's 64^3 cells, or the frozen decoder on the GT latent")
     ap.add_argument("--occ-hand-w", type=float, default=5.0, help="hand cell / token weight in the occupancy BCE")
     ap.add_argument("--init-lora", help="LoRA state dict to start from (fresh optimizer and EMA)")
     ap.add_argument("--subset", help="text file of sample keys to keep (P4 overfit)")
@@ -397,10 +405,11 @@ def main():
         mixed_coords(a.pred_coords, a.pred_frac, a.extra_target, a.swap_frac, a.swap_prob, a.dilate_prob, a.hand_vox)
         cfg["b0"]["mixed"] = {"pred_coords": a.pred_coords, "pred_frac": a.pred_frac, "extra_target": a.extra_target,
                               "swap_frac": a.swap_frac, "swap_prob": a.swap_prob, "dilate_prob": a.dilate_prob}
-    if a.stage == "ss64" and a.occ_loss > 0:
+    if a.stage == "ss64" and a.occ_loss > 0 and a.occ_target == "coords":
         ss_occ_data(a.hand_vox)
     if a.occ_loss > 0:
-        cfg["b0"]["occ_loss"] = {"lam": a.occ_loss, "ramp": a.occ_ramp, "hand_w": a.occ_hand_w, "hand_vox": a.hand_vox}
+        cfg["b0"]["occ_loss"] = {"lam": a.occ_loss, "ramp": a.occ_ramp, "hand_w": a.occ_hand_w, "hand_vox": a.hand_vox,
+                                 "target": a.occ_target}
     json.dump(cfg, open(Path(a.out) / "config.json", "w"), indent=1)
     ds = getattr(datasets, cfg["dataset"]["name"])(json.dumps(roots), **cfg["dataset"]["args"])
     if a.subset:
