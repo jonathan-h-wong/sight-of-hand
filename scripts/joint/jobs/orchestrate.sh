@@ -25,6 +25,7 @@ submit() {  # name script gpu-list deadline disk [KEY=VAL...] ; light=1 for the 
 }
 LIGHTGPUS="NVIDIA RTX A5000|NVIDIA RTX A4500|NVIDIA RTX 4000 Ada Generation|NVIDIA RTX 6000 Ada Generation|NVIDIA L40S"
 BIGGPUS="$BIG|NVIDIA A100 80GB PCIe|NVIDIA H100 80GB HBM3"
+H100="NVIDIA H100 80GB HBM3|NVIDIA H200"  # the prebuilt NATTEN wheel (stage 2's NAF upsampler) has sm90 kernels only
 C1W=$W
 while true; do
   # 1. prep
@@ -44,7 +45,7 @@ while true; do
     submit c1box_ss64 scripts/b0/jobs/train.sh "$BIGGPUS" 43200 300 STAGE=ss64 STEPS=10000 ENC=$E NSHARDS=3 \
       RUN_NAME=c1box_obj_ss64 "TRAIN_ARGS=--save-every 1000 --workers 12 --init-lora /workspace/init.pt" \
       INIT_LORA=$C1W/train_c1_obj_ss64/out/ss64/lora_final_ema0.999.pt
-    submit c1box_512 scripts/b0/jobs/train.sh "$BIGGPUS" 43200 300 STAGE=shape512 STEPS=3000 ENC=$E NSHARDS=3 \
+    submit c1box_512 scripts/b0/jobs/train.sh "$H100" 43200 300 STAGE=shape512 STEPS=3000 ENC=$E NSHARDS=3 \
       RUN_NAME=c1box_obj_shape512 "TRAIN_ARGS=--batch 16 --batch-split 4 --save-every 1000 --workers 12 --init-lora /workspace/init.pt" \
       INIT_LORA=$C1W/train_c1_obj_shape512/out/shape512/lora_final_ema0.999.pt
   fi
@@ -57,17 +58,17 @@ while true; do
   # 5. evals
   if done_ c1box_ss64 && done_ c1box_512; then
     for i in 0 1 2; do
-      submit jeval_a_$i scripts/joint/jobs/eval_joint.sh "$BIGGPUS" 10800 200 ROW=a \
+      submit jeval_a_$i scripts/joint/jobs/eval_joint.sh "$H100" 10800 200 ROW=a \
         LORA_SS=$W/c1box_ss64/out/ss64/lora_final_ema0.999.pt LORA_512=$W/c1box_512/out/shape512/lora_final_ema0.999.pt \
         "EVAL_ARGS=--shard $i/3"
     done
   fi
   if done_ joint_v1 && done_ c1box_512; then
     for i in 0 1 2; do
-      submit jeval_d_$i scripts/joint/jobs/eval_joint.sh "$BIGGPUS" 10800 200 ROW=d LORA_SS=$CK \
+      submit jeval_d_$i scripts/joint/jobs/eval_joint.sh "$H100" 10800 200 ROW=d LORA_SS=$CK \
         LORA_512=$W/c1box_512/out/shape512/lora_final_ema0.999.pt JOINT=$W/joint_v1/out/joint/joint_final_ema0.999.pt \
         "EVAL_ARGS=--shard $i/3"
-      submit jeval_dx_$i scripts/joint/jobs/eval_joint.sh "$BIGGPUS" 10800 200 ROW=d_noexch LORA_SS=$CK \
+      submit jeval_dx_$i scripts/joint/jobs/eval_joint.sh "$H100" 10800 200 ROW=d_noexch LORA_SS=$CK \
         LORA_512=$W/c1box_512/out/shape512/lora_final_ema0.999.pt JOINT=$W/joint_v1/out/joint/joint_final_ema0.999.pt \
         "EVAL_ARGS=--shard $i/3 --no-exchange"
     done

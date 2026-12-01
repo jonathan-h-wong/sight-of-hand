@@ -28,6 +28,9 @@ def add_hand_linears(model, c=C_HAND):
     return n
 
 
+_DBG = {"done": False}
+
+
 def install():
     from pixal3d.modules.attention import proj_attention as pa
     if getattr(pa.ProjectAttention, "_joint_hand", False):
@@ -38,6 +41,10 @@ def install():
         lin = self.proj_linear
         cin = lin.in_features
         out = self.cross_attn_block(x, g)
+        if not _DBG["done"] and hasattr(self, "hand_lora_A"):
+            _DBG["done"] = True
+            print(f"[dit_patch] proj {tuple(p.shape)} dtype {p.dtype}, proj_linear in {cin}, hand used {p.shape[-1] > cin}",
+                  flush=True)
         if p.shape[-1] > cin:
             if hasattr(self, "hand_lora_A"):
                 out = out + F.linear(p[..., cin:cin + C_HAND], self.hand_lora_A.to(p.dtype)).to(out.dtype)
