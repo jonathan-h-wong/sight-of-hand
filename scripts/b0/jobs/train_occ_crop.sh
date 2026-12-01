@@ -23,7 +23,7 @@ P
 aws s3 sync --quiet $J/out/$STAGE $OUT/$STAGE || true
 cd $PX
 python3 /root/code/scripts/b0/ss_target_check.py --val /workspace/val/val --n 200 | tee $OUT/target_check.json
-python3 -c "import json,sys; r=json.load(open('$OUT/target_check.json')); sys.exit(0 if r['iou_mean'] >= ${TARGET_MIN:-0.95} else 1)"
+python3 -c "import json,sys; r=json.loads(open('$OUT/target_check.json').read().strip().splitlines()[-1]); sys.exit(0 if r['iou_mean'] >= ${TARGET_MIN:-0.95} else 1)"
 BS=""
 if [ -n "${BENCH_SPLITS:-}" ] && [ -z "$(ls $OUT/$STAGE/ckpts 2>/dev/null | head -1)" ]; then  # not on a resume
   best=""; bestt=""
