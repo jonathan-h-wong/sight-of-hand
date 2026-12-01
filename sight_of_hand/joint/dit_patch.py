@@ -47,7 +47,11 @@ def install():
                   flush=True)
         if p.shape[-1] > cin:
             if hasattr(self, "hand_lora_A"):
-                out = out + F.linear(p[..., cin:cin + C_HAND], self.hand_lora_A.to(p.dtype)).to(out.dtype)
+                # explicit cast to the autocast dtype (as the LoRA factors): F.linear under autocast would reuse a
+                # cached cast of this leaf, and a cast cached during the no-grad pass 1 has no graph (no gradient)
+                from sight_of_hand.b0.lora import _autocast_dtype
+                dt = _autocast_dtype(p)
+                out = out + F.linear(p[..., cin:cin + C_HAND].to(dt), self.hand_lora_A.to(dt)).to(out.dtype)
             p = p[..., :cin]
         return out + lin(p)
 

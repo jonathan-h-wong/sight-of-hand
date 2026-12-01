@@ -45,13 +45,20 @@ from eval_b0 import BUCKET, TAUS_MM, build_pipeline, fs, load_sample_raw  # noqa
 LAT = "shape_latents/shape_enc_next_dc_f16c32_fp16_{res}_view"
 
 
-def penetration(hv, V, F):
-    """Max depth (mm) and share of the hand vertices inside a mesh (trimesh: signed distance > 0 inside)."""
+def penetration(hv, V, F, n=60000):
+    """Max depth (mm) and share of the hand vertices inside a mesh: nearest of n area-weighted surface samples, inside
+    when the offset points against that face's normal (exact signed distance is too costly on decoded meshes)."""
     import trimesh
+    from scipy.spatial import cKDTree
     if len(F) == 0:
         return np.nan, np.nan
-    sd = trimesh.proximity.signed_distance(trimesh.Trimesh(V, F, process=False), hv)
-    return float(max(sd.max(), 0.0) * 1000), float((sd > 0).mean())
+    m = trimesh.Trimesh(V, F, process=False)
+    pts, fi = trimesh.sample.sample_surface(m, n, seed=0)
+    nrm = np.asarray(m.face_normals)[fi]
+    d, ix = cKDTree(pts).query(hv)
+    sd = ((hv - pts[ix]) * nrm[ix]).sum(-1)
+    inside = (sd < 0) & (d < 0.02)
+    return float(max(d[inside].max() if inside.any() else 0.0, 0.0) * 1000), float(inside.mean())
 
 
 def main():
