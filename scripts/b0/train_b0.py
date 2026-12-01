@@ -365,12 +365,19 @@ def main():
     ap.add_argument("--wandb-project", default="sight-of-hand-b0")
     ap.add_argument("--run-name")
     ap.add_argument("--resume", action="store_true")
+    ap.add_argument("--offaxis", action="store_true",
+                    help="C1 unwarped variant: honour per-frame off-axis camera poses (sight_of_hand.b0.offaxis)")
     a = ap.parse_args()
 
     px = os.environ.get("PX", ".")
     sys.path.insert(0, px)
     from easydict import EasyDict as edict
     from pixal3d import datasets, models, trainers
+    if a.offaxis:
+        from sight_of_hand.b0 import offaxis
+        offaxis.install()
+        print("off-axis camera poses enabled (ProjGrid -> ProjGridMV.forward; dataset returns transform_matrix)",
+              flush=True)
 
     cfg = build_cfg(a, px)
     os.makedirs(a.out, exist_ok=True)
