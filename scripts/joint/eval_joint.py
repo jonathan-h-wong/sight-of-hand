@@ -45,20 +45,22 @@ from eval_b0 import BUCKET, TAUS_MM, build_pipeline, fs, load_sample_raw  # noqa
 LAT = "shape_latents/shape_enc_next_dc_f16c32_fp16_{res}_view"
 
 
-def penetration(hv, V, F, n=60000):
-    """Max depth (mm) and share of the hand vertices inside a mesh: nearest of n area-weighted surface samples, inside
-    when the offset points against that face's normal (exact signed distance is too costly on decoded meshes)."""
+def penetration(hv, V, F):
+    """Max depth (mm) and share of the hand vertices inside a mesh: inside by ray parity (trimesh contains), depth =
+    distance to the nearest of 60K surface samples. (A nearest-normal sign flags concave regions as inside: it gave
+    13 mm for GT hands, which DexYCB's filter holds to <= 2 mm; trimesh's exact signed distance runs out of memory on
+    decoded meshes.)"""
     import trimesh
     from scipy.spatial import cKDTree
     if len(F) == 0:
         return np.nan, np.nan
     m = trimesh.Trimesh(V, F, process=False)
-    pts, fi = trimesh.sample.sample_surface(m, n, seed=0)
-    nrm = np.asarray(m.face_normals)[fi]
-    d, ix = cKDTree(pts).query(hv)
-    sd = ((hv - pts[ix]) * nrm[ix]).sum(-1)
-    inside = (sd < 0) & (d < 0.02)
-    return float(max(d[inside].max() if inside.any() else 0.0, 0.0) * 1000), float(inside.mean())
+    inside = np.asarray(m.contains(hv), bool)
+    if not inside.any():
+        return 0.0, 0.0
+    pts = trimesh.sample.sample_surface(m, 60000, seed=0)[0]
+    d = cKDTree(pts).query(hv[inside])[0]
+    return float(d.max() * 1000), float(inside.mean())
 
 
 def main():
