@@ -137,5 +137,5 @@ def preprocess(crops_uint8):
 @torch.no_grad()
 def backbone_tokens(bb, crops_uint8):
     """-> (B,192,1280) image tokens (B, 1280, 16, 12 -> token-first, row-major as HaMeR's head)."""
-    f = bb(preprocess(crops_uint8))
+    f = bb(preprocess(crops_uint8).to(next(bb.parameters()).dtype))
     return f.flatten(2).transpose(1, 2)
