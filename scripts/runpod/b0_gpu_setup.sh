@@ -13,11 +13,16 @@ export TORCH_CUDA_ARCH_LIST="8.0;9.0" MAX_JOBS=${MAX_JOBS:-6}
 apt-get -qq install -y git libgl1 libglib2.0-0 unzip > /dev/null 2>&1 || true
 python3 -m pip install -q --upgrade pip "setuptools>=69" wheel  # old setuptools names no-isolation builds UNKNOWN-0.0.0
 pip install -q torch==2.6.0 torchvision==0.21.0 --index-url https://download.pytorch.org/whl/cu124
-pip install -q "https://github.com/LDYang694/Storages/releases/download/20260430/natten-0.21.0+torch2.6cu124-cp310-cp310-linux_x86_64.whl"
+# GitHub-release wheels, mirrored to S3 (a release download once came back truncated); GitHub is the fallback
+gh_wheel() {  # name
+  aws s3 cp --quiet "$WH/$1" "/tmp/$1" 2>/dev/null || curl -sfL --retry 5 -o "/tmp/$1" "https://github.com/LDYang694/Storages/releases/download/20260430/$1"
+  pip install -q "/tmp/$1"
+}
+gh_wheel "natten-0.21.0+torch2.6cu124-cp310-cp310-linux_x86_64.whl"
 pip install -q ninja trimesh scipy rtree easydict pandas pyarrow pyyaml boto3 huggingface_hub hf_transfer zstandard \
   plyfile tqdm opencv-python-headless==4.12.0.88 imageio imageio-ffmpeg kornia timm transformers==4.57.3 \
   safetensors einops wandb pillow lpips "numpy<2.3"
-pip install -q https://github.com/LDYang694/Storages/releases/download/20260430/utils3d-0.0.2-py3-none-any.whl
+gh_wheel utils3d-0.0.2-py3-none-any.whl
 pip install -q "https://github.com/Dao-AILab/flash-attention/releases/download/v2.7.4.post1/flash_attn-2.7.4.post1+cu12torch2.6cxx11abiFALSE-cp310-cp310-linux_x86_64.whl" || true
 mkdir -p /root/ext /root/wheels && cd /root/ext
 if aws s3 ls $WH/sm$ARCH/DONE > /dev/null 2>&1; then
