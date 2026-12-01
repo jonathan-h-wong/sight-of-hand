@@ -122,7 +122,7 @@ def main():
     faces_t = torch.as_tensor(mano.faces, device="cuda")
     meshes = Meshes(a.data)
     rows, t0, done = [], time.time(), 0
-    for sh, ks in idx.loc[keys].groupby("shard").apply(lambda g: list(g.index)).to_dict().items():
+    for sh, ks in idx.loc[keys].reset_index().groupby("shard")["key"].apply(list).to_dict().items():
         raw = load_sample_raw(s3, a.prefix, sh, set(ks))
         for key in ks:
             if key not in raw:
@@ -193,7 +193,8 @@ def main():
             jg = np.r_[mano.J_regressor.cpu().numpy() @ hv_gt, hv_gt[H.TIPS]]
             rh = {**base, "part": "hand", "mode": "mano", "seconds_s1": t_s1,
                   "mpjpe": float(np.linalg.norm(hjc - jg, axis=-1).mean() * 1000),
-                  "pa_mpjpe": float(H.pa_mpjpe(torch.tensor(hjc)[None], torch.tensor(jg)[None])[0] * 1000)}
+                  "pa_mpjpe": float(H.pa_mpjpe(torch.tensor(hjc, dtype=torch.float64)[None],
+                                               torch.tensor(jg, dtype=torch.float64)[None])[0] * 1000)}
             Fh = mano.faces
             rh.update(fs(surface(hvc, Fh, 40000, 2)[0] * 1000, gt["hand"], TAUS_MM))
             rows.append(rh)

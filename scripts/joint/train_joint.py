@@ -169,6 +169,16 @@ def install_losses(trainer_cls, J):
         with torch.no_grad():
             terms["hand_j_mm_pass1"] = (hj1 - jg).norm(dim=-1).mean() * 1000
         terms["loss"] = terms["mse"] + J["lam_hand"] * (l_par + l_j + l_v) + J["lam_pen"] * pen
+        if not J.get("checked"):  # once: name the trainable tensors outside the loss graph (they would get no grad)
+            J["checked"] = True
+            named = [(n_, p_) for n_, p_ in self.models["denoiser"].named_parameters() if p_.requires_grad]
+            gr = torch.autograd.grad(terms["loss"], [p_ for _, p_ in named], retain_graph=True, allow_unused=True)
+            miss = [n_ for (n_, _), g_ in zip(named, gr) if g_ is None]
+            print(f"[grad check] {len(miss)} of {len(named)} trainable tensors outside the loss graph: {miss[:12]}",
+                  flush=True)
+            J["unused"] = [p_ for (n_, p_), g_ in zip(named, gr) if g_ is None]
+        if J.get("unused"):  # keep them in the graph with a zero contribution (Pixal3D's step needs every grad)
+            terms["loss"] = terms["loss"] + 0.0 * sum(p_.sum() for p_ in J["unused"])
         mse_i = np.array([F.mse_loss(pred[i].float(), target[i].float()).item() for i in range(B)])
         hj_i = (j - jg).norm(dim=-1).mean(-1).detach().cpu().numpy() * 1000
         tb = np.digitize(t.cpu().numpy(), np.linspace(0, 1, 11)) - 1
