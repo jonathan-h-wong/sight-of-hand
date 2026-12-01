@@ -42,6 +42,8 @@ def main():
     ap.add_argument("--per-bin", type=int, default=80, help="minimum queries per hand-occlusion bin above 0-10%%")
     ap.add_argument("--n-ref", type=int, default=5)
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--keys", help="text file of val keys: these are the queries (references unchanged), e.g. the C1 "
+                    "eval frames for the joint flow's deployed boxes")
     a = ap.parse_args()
     import boto3
     s3 = boto3.client("s3")
@@ -73,15 +75,21 @@ def main():
     refs = pd.concat(refs).reset_index(drop=True)
     refs["shot"] = refs.groupby("cls").cumcount()
     # queries (val)
+    if a.keys:  # fixed query set; frames lacking a visible hand or object still get queries (INSID3 may return empty)
+        want = set(open(a.keys).read().split())
+        qs = v[(v.split == "val") & v.key.isin(want)].drop_duplicates("key").reset_index(drop=True)
+        print(f"--keys: {len(qs)} of {len(want)} keys found", flush=True)
+    else:
+        qs = []
     va = both[both.split == "val"]
-    qs = []
-    for o, g in va.groupby("grasp_obj"):
+    for o, g in ([] if a.keys else va.groupby("grasp_obj")):
         g = g.iloc[rng.permutation(len(g))]
         g = g.groupby(["seq", "serial"], group_keys=False).head(2)  # spread over sequences and cameras
         qs.append(g.head(a.per_obj))
-    qs = pd.concat(qs)
+    if not a.keys:
+        qs = pd.concat(qs)
     rest = va[~va.key.isin(qs.key)]
-    for b in OCC_LABELS[1:]:  # hand-occlusion strata are thin in a random draw: top each up to --per-bin
+    for b in ([] if a.keys else OCC_LABELS[1:]):  # hand-occlusion strata are thin in a random draw: top each up to --per-bin
         g = rest[rest.occ_bin == b]
         g = g.iloc[rng.permutation(len(g))].groupby(["seq", "serial"], group_keys=False).head(2)
         qs = pd.concat([qs, g.head(max(0, a.per_bin - int((qs.occ_bin == b).sum())))])
