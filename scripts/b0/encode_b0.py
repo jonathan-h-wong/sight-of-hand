@@ -207,7 +207,12 @@ def prep(job):
             if _W.get("geo_table"):  # --crop-geo: a precomputed (box-driven) crop, sight_of_hand.joint.boxcrop
                 if key not in _W["geo_table"]:
                     return key, None, "no crop geometry"
-                geo = C.from_record(_W["geo_table"][key])
+                rec = _W["geo_table"][key]
+                if "box" in rec:  # --crop-boxes: a 2D box -> box crop at the oracle depth (joint.boxcrop, as prep_joint)
+                    from sight_of_hand.joint import boxcrop as BC
+                    geo = BC.box_crop(rec["box"], z["K"].astype(np.float64), BC.part_distance(V), cr["pad"], cr["px"])
+                else:
+                    geo = C.from_record(rec)
             else:
                 geo = C.part_crop(V, cr["pad"], cr["px"])
             d, L, cax = geo["r"], geo["L_n"], geo["camera_angle_x"]
@@ -266,6 +271,8 @@ def main():
                     help="stage 1 target = the 1024 dual grid's 64^3 cells, without encoding 1024 latents (checked "
                          "against the encoder on the first 20 samples)")
     ap.add_argument("--shard", default="0/1", help="i/n: encode every n-th kept sample starting at i")
+    ap.add_argument("--crop-boxes", help="parquet (key, box = x0 y0 x1 y1 frame px): crop each key's part from this 2D box "
+                    "(sight_of_hand.joint.boxcrop.box_crop, pad --crop-pad, oracle depth); keys without one are skipped")
     ap.add_argument("--crop-geo", help="parquet of per-key crop records (crop.to_record columns + key): use these crops "
                     "instead of the GT-vertex cube (joint flow: box-driven crops); keys without one are skipped")
     a = ap.parse_args()
@@ -295,6 +302,11 @@ def main():
         geo_table = {r["key"]: r for r in gt_.to_dict("records")}
         keep = keep[keep.key.isin(geo_table)]
         fstats["crop_geo"] = {"path": a.crop_geo, "keys": len(geo_table), "kept_with_geo": int(len(keep))}
+    if a.crop_boxes:
+        bt = pd.read_parquet(a.crop_boxes)
+        geo_table = {r["key"]: {"box": [float(x) for x in r["box"]]} for r in bt.to_dict("records")}
+        keep = keep[keep.key.isin(geo_table)]
+        fstats["crop_boxes"] = {"path": a.crop_boxes, "keys": len(geo_table), "kept": int(len(keep))}
     keep = keep.iloc[si::sn]
     print(json.dumps(fstats), f"shard {a.shard}: {len(keep)}", flush=True)
     rows = keep.set_index("key")

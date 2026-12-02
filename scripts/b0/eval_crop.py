@@ -93,6 +93,7 @@ def main():
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--save-every", type=int, default=7, help="save meshes for every k-th frame (0 = off)")
     ap.add_argument("--shard", default="0/1")
+    ap.add_argument("--keys", help="text file of keys: evaluate exactly these (instead of the stratified + paired pick)")
     a = ap.parse_args()
     a.n_stress = 0
     import boto3
@@ -108,6 +109,10 @@ def main():
     enc = lambda v, k: (v / LAT.format(res=1024) / k).exists()  # noqa: E731
     kept = kept[[enc(Path(a.val_b0), k) and all(enc(vals[p], k) for p in a.parts.split(",")) for k in kept.key]]
     vidx, sets = pick_eval_set(idx, set(kept.key), a)
+    if a.keys:  # a fixed key list (e.g. the joint-flow eval frames); occ_bin etc. still from vidx
+        want = [k.strip() for k in open(a.keys) if k.strip()]
+        sets = {k: "fixed" for k in want if k in set(kept.key)}
+        print(f"--keys: {len(sets)} of {len(want)} encoded", flush=True)
     keys = list(sets)
     si, sn = map(int, a.shard.split("/"))
     keys = keys[si::sn]
