@@ -159,6 +159,15 @@ def patch_checkpoints(trainer_cls, model):
         return {n: {k: v for k, v in sd.items() if trainable(k)} for n, sd in sds.items()}
 
     trainer_cls._master_params_to_state_dicts = to_sd
+    if hasattr(trainer_cls, "_fill_denoiser_proj_linear_from_image_cond"):  # resume: our checkpoints hold only the
+        orig_fill = trainer_cls._fill_denoiser_proj_linear_from_image_cond     # trainable tensors, so the stock
+                                                                                # proj_linear back-fill must not run
+        def fill(self, denoiser_ckpt, *args, **kw):
+            if denoiser_ckpt and all(trainable(k) for k in denoiser_ckpt):
+                return denoiser_ckpt
+            return orig_fill(self, denoiser_ckpt, *args, **kw)
+
+        trainer_cls._fill_denoiser_proj_linear_from_image_cond = fill
     full = model.load_state_dict
 
     def load(sd, strict=True):
