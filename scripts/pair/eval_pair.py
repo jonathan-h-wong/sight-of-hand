@@ -70,8 +70,13 @@ def penetration(hv, V, F):
     from scipy.spatial import cKDTree
     if len(F) == 0 or len(hv) == 0:
         return np.nan, np.nan
+    lo, hi = V.min(0), V.max(0)
+    near = ((hv >= lo) & (hv <= hi)).all(1)  # only points inside the mesh's bounding box can be inside it
+    if not near.any():
+        return 0.0, 0.0
     m = trimesh.Trimesh(V, F, process=False)
-    inside = np.asarray(m.contains(hv), bool)
+    inside = np.zeros(len(hv), bool)
+    inside[near] = np.asarray(m.contains(hv[near]), bool)
     if not inside.any():
         return 0.0, 0.0
     d = cKDTree(trimesh.sample.sample_surface(m, 60000, seed=0)[0]).query(hv[inside])[0]
@@ -264,6 +269,7 @@ def main():
                 meshes_pred[p] = (V, Fc)
                 rows.append(rc)
             t_s2 = time.time() - tsec
+            tm0 = time.time()
             # cross-part: hand stage 1 cells that land in occupied object cells
             hc = np.argwhere(occ[HAND, 0].cpu().numpy())
             cross = np.nan
@@ -279,8 +285,9 @@ def main():
             if len(Fh) and len(Fo):
                 V, Fs = np.r_[Vh, Vo], np.r_[Fh, Fo + len(Vh)]
                 rs.update(fs(surface(V, Fs, 40000, 2)[0] * 1000, np.r_[gt["hand"], gt["obj"]], TAUS_MM))
-                hs = surface(Vh, Fh, 2000, 4)[0]
+                hs = surface(Vh, Fh, 1000, 4)[0]
                 rs["pen_pred_mm"], rs["pen_pred_frac"] = penetration(hs, Vo, Fo)
+            rs["seconds_metrics"] = time.time() - tm0
             rows.append(rs)
             if a.save_every and done % a.save_every == 0:
                 import trimesh
