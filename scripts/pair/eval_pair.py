@@ -99,6 +99,10 @@ def main():
     ap.add_argument("--no-exchange", action="store_true")
     ap.add_argument("--no-box-gate", action="store_true")
     ap.add_argument("--box-dilate", type=float, default=1.1)
+    ap.add_argument("--thick-k", type=int, default=0, help="stage 1 trained on k-dilated shells: also score ss vs the "
+                    "k-dilated GT cells")
+    ap.add_argument("--erode", type=int, default=0, help="erode stage 1 occupancy this many times (3x3x3) before stage 2 "
+                    "and the thin-GT ss scores (thick-shell models)")
     ap.add_argument("--every", type=int, default=4)
     ap.add_argument("--xrank", type=int, default=128)
     ap.add_argument("--rank", type=int, default=32)
@@ -235,6 +239,9 @@ def main():
             torch.cuda.synchronize()
             t_s1 = time.time() - tsec
             occ = (dec(x.to(ddt)) > 0)
+            occ_raw = occ
+            for _ in range(a.erode):
+                occ = ~(torch.nn.functional.max_pool3d((~occ).float(), 3, 1, 1) > 0)
             meshes_pred, n32 = {}, {}
             tsec = time.time()
             for i, p in enumerate(("hand", "obj")):
@@ -242,7 +249,18 @@ def main():
                 o64 = occ[i, 0].cpu().numpy()
                 gc = gt_cells(gv, gf, geos[p])
                 inter = (o64 & gc).sum()
-                rows.append({**base, "part": p, "mode": "ss", "ss/iou": inter / max((o64 | gc).sum(), 1),
+                extra = {}
+                if a.thick_k:
+                    gk = torch.from_numpy(gc)[None, None].float()
+                    for _ in range(a.thick_k):
+                        gk = torch.nn.functional.max_pool3d(gk, 3, 1, 1)
+                    gk = gk[0, 0].numpy() > 0
+                    orw = occ_raw[i, 0].cpu().numpy()
+                    ik = (orw & gk).sum()
+                    extra = {"thick/iou": ik / max((orw | gk).sum(), 1), "thick/precision": ik / max(orw.sum(), 1),
+                             "thick/recall": ik / max(gk.sum(), 1), "thick/thin_recall": (orw & gc).sum() / max(gc.sum(), 1),
+                             "thick/n_pred": int(orw.sum())}
+                rows.append({**base, **extra, "part": p, "mode": "ss", "ss/iou": inter / max((o64 | gc).sum(), 1),
                              "ss/precision": inter / max(o64.sum(), 1), "ss/recall": inter / max(gc.sum(), 1),
                              "ss/n_pred": int(o64.sum()), "ss/n_gt": int(gc.sum()), "box_overlap": overlap,
                              "exchange_on": float(gate.amax(1)[i] > 0), "inside_frac": float(gate[i].mean()),
@@ -300,7 +318,7 @@ def main():
                 pd.DataFrame(rows).to_parquet(out / "rows.parquet")
     df = pd.DataFrame(rows)
     df.to_parquet(out / "rows.parquet")
-    num = [c for c in df.columns if c.startswith(("f@", "chamfer", "ss/", "pen_", "cross", "seconds"))]
+    num = [c for c in df.columns if c.startswith(("f@", "chamfer", "ss/", "thick/", "pen_", "cross", "seconds"))]
     print(df.groupby(["part", "mode"])[num].mean().round(3).dropna(axis=1, how="all").to_string(), flush=True)
 
 
