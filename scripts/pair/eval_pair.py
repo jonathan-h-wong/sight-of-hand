@@ -103,6 +103,9 @@ def main():
                     "k-dilated GT cells")
     ap.add_argument("--erode", type=int, default=0, help="erode stage 1 occupancy this many times (3x3x3) before stage 2 "
                     "and the thin-GT ss scores (thick-shell models)")
+    ap.add_argument("--joint-probe", help="joint probe checkpoint (scripts/b0/joint_probe.py, warm): right hands get the "
+                    "probe's 21 joints from the hand stage 2 latent, an IK-fitted MANO hand, and probe_mano rows")
+    ap.add_argument("--probe-only", action="store_true", help="right-hand frames only (where the probe applies)")
     ap.add_argument("--every", type=int, default=4)
     ap.add_argument("--xrank", type=int, default=128)
     ap.add_argument("--rank", type=int, default=32)
@@ -132,6 +135,8 @@ def main():
     idx = pd.read_parquet(io.BytesIO(s3.get_object(Bucket=BUCKET, Key=f"{a.prefix}/index.parquet")["Body"].read()))
     idx = idx.set_index("key")
     keys = [k for k in keys if k in meta.index and k in geo_o_tab.index and k in idx.index]
+    if a.probe_only:
+        keys = [k for k in keys if str(meta.loc[k, "side"]) == "right"]
     print(f"{len(keys)} frames in this shard", flush=True)
 
     pipe = build_pipeline(argparse.Namespace(lora_ss=None, lora_512=a.lora_512_hand, lora_1024=None, rank=a.rank,
@@ -161,6 +166,17 @@ def main():
     fdt = next(fm.parameters()).dtype
     ddt = next(dec.parameters()).dtype
     meshes = Meshes(a.data)
+    probe = None
+    if a.joint_probe:
+        import torch.nn as nn
+        from joint_probe import decode as probe_decode, make_model
+        from sight_of_hand.b0.mano_fit import Mano
+        from sight_of_hand.pair.mano_ik import dexycb_to_mano_perm, fit_joints
+        ck = torch.load(a.joint_probe, map_location="cuda", weights_only=False)
+        probe = make_model(torch, nn).cuda().eval()
+        probe.load_state_dict(ck["model"])
+        p_mu, p_sd = np.asarray(ck["mu"], np.float32), np.asarray(ck["sd"], np.float32)
+        mano_r = Mano(Path(a.data) / "mano" / "mano_v1_2" / "models", "right").cuda()
     labels2 = X.pair_labels(1, "cuda")
     labels4 = X.pair_labels(2, "cuda")
     rows, t0, done = [], time.time(), 0
@@ -243,6 +259,7 @@ def main():
             for _ in range(a.erode):
                 occ = ~(torch.nn.functional.max_pool3d((~occ).float(), 3, 1, 1) > 0)
             meshes_pred, n32 = {}, {}
+            hand_slat = None
             tsec = time.time()
             for i, p in enumerate(("hand", "obj")):
                 gv, gf = (hv_gt, hf_gt) if p == "hand" else (ov, of_)
@@ -275,6 +292,8 @@ def main():
                     cl = pipe.get_proj_cond_shape(pipe.image_cond_model_shape_512, [imgs[p]], coords, **cams[p])
                     torch.manual_seed(a.seed)
                     slat = pipe.sample_shape_slat(cl, pipe.models["shape_slat_flow_model_512"], coords)
+                    if p == "hand":
+                        hand_slat = (slat.coords[:, 1:].cpu().numpy().astype(np.int64), slat.feats.float().cpu().numpy())
                     mo = pipe.decode_shape_slat(slat, 512)
                     mesh = mo[0][0] if isinstance(mo, tuple) else mo[0]
                     V = C.grid_to_cam(mesh.vertices.float().cpu().numpy(), geos[p])
@@ -307,6 +326,40 @@ def main():
                 rs["pen_pred_mm"], rs["pen_pred_frac"] = penetration(hs, Vo, Fo)
             rs["seconds_metrics"] = time.time() - tm0
             rows.append(rs)
+            if probe is not None and hand_slat is not None and str(m["side"]) == "right" and len(hand_slat[0]):
+                try:
+                    co, fe = hand_slat
+                    x = torch.from_numpy((fe.astype(np.float32) - p_mu) / p_sd)[None].cuda()
+                    cc = torch.from_numpy(co.astype(np.float32))[None].cuda()
+                    pad = torch.zeros(1, len(co), dtype=torch.bool, device="cuda")
+                    with torch.autocast("cuda", torch.bfloat16):
+                        _, sc, off = probe(x, cc * 2 + 0.5, pad)
+                    Jp = C.grid_to_cam(probe_decode(sc, off, cc, pad, torch)[0].float().cpu().numpy(), geos["hand"])
+                    Jg = z["joints"].astype(np.float64)
+                    from joint_probe import procrustes
+                    rp = {**base, "part": "hand", "mode": "probe_mano",
+                          "probe_mpjpe": float(np.linalg.norm(Jp - Jg, axis=1).mean() * 1000),
+                          "probe_pa_mpjpe": float(np.linalg.norm(procrustes(Jp, Jg) - Jg, axis=1).mean() * 1000)}
+                    perm = dexycb_to_mano_perm(mano_r, hv_gt, Jg)
+                    with torch.enable_grad():
+                        vf, jf, ik = fit_joints(mano_r, Jp[perm][None], n_starts=16, iters=800)
+                    vf = vf[0].astype(np.float64)
+                    rp.update({"ik_rms_mm": float(ik[0] * 1000),
+                               "mpjpe": float(np.linalg.norm(jf[0] - Jg[perm], axis=1).mean() * 1000)})
+                    rp.update(fs(surface(vf, mano_r.faces, 40000, 2)[0] * 1000, gt["hand"], TAUS_MM))
+                    rows.append(rp)
+                    rq = {**base, "part": "soup", "mode": "probe_mano"}
+                    if len(Fo):
+                        V, Fs = np.r_[vf, Vo], np.r_[mano_r.faces, Fo + len(vf)]
+                        rq.update(fs(surface(V, Fs, 40000, 2)[0] * 1000, np.r_[gt["hand"], gt["obj"]], TAUS_MM))
+                        rq["pen_pred_mm"], rq["pen_pred_frac"] = penetration(vf, Vo, Fo)
+                    rq["pen_gt_mm"], rq["pen_gt_frac"] = penetration(vf, ov, of_)
+                    rows.append(rq)
+                    if a.save_every and done % a.save_every == 0:
+                        import trimesh
+                        trimesh.Trimesh(vf, mano_r.faces, process=False).export(out / "meshes" / f"{key}__handmano__{a.row}.ply")
+                except Exception as e:
+                    print(f"[probe error] {key}: {e!r}", flush=True)
             if a.save_every and done % a.save_every == 0:
                 import trimesh
                 for p, (V, Fc) in meshes_pred.items():
@@ -318,7 +371,8 @@ def main():
                 pd.DataFrame(rows).to_parquet(out / "rows.parquet")
     df = pd.DataFrame(rows)
     df.to_parquet(out / "rows.parquet")
-    num = [c for c in df.columns if c.startswith(("f@", "chamfer", "ss/", "thick/", "pen_", "cross", "seconds"))]
+    num = [c for c in df.columns if c.startswith(("f@", "chamfer", "ss/", "thick/", "pen_", "cross", "seconds", "probe_",
+                                                   "mpjpe", "ik_"))]
     print(df.groupby(["part", "mode"])[num].mean().round(3).dropna(axis=1, how="all").to_string(), flush=True)
 
 
