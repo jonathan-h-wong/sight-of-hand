@@ -66,8 +66,9 @@ while true; do
     fi
   fi
   for j in $(ls $M); do s=$(state $j); case "$s" in FAILED*|DEADLINE*) log "$j $s"; exit 1;; esac; done
-  n=0; for p in erode direct direct2; do for i in 0 1 2; do done_ ${TAG}_${p}_$i && n=$((n+1)); done; done
-  [ $n = 9 ] && { log "all thick evals done"; exit 0; }
+  n=0; for j in ${TAG}_erode_0 ${TAG}_erode_1 ${TAG}_erode_2 ${TAG}_direct2_0 ${TAG}_direct2_1 ${TAG}_direct2_2; do
+    done_ $j && n=$((n+1)); done
+  [ $n = 6 ] && { log "all thick evals done"; exit 0; }
   [ -n "${ONCE:-}" ] && exit 0
   sleep 300
 done
