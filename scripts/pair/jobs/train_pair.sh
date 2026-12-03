@@ -34,6 +34,9 @@ A="--hand-data $W/ch --obj-data $W/co --hand-geo $W/geo/ch_crop_geo_*.parquet --
   --meta $W/meta_train.parquet $W/meta_val.parquet --val-hand-data $W/ch --val-obj-data $W/co \
   --init-hand-lora $W/init_hand.pt --init-obj-lora $W/init_obj.pt $AM"
 BS=""
+# resume: reuse the split the first attempt's benchmark chose (the default split of 1 does not fit)
+prev=$(aws s3 cp --quiet $J/out/bench_splits.txt - 2>/dev/null | sed -n 's/^chosen batch-split \([0-9]*\).*/\1/p' | tail -1)
+[ -n "$prev" ] && [ -n "$(ls $OUT/pair/ckpts 2>/dev/null | head -1)" ] && { BS="--batch-split $prev"; echo "resume with $BS"; }
 if [ -n "${BENCH_SPLITS:-}" ] && [ -z "$(ls $OUT/pair/ckpts 2>/dev/null | head -1)" ]; then
   best=""; bestt=""
   for s in $BENCH_SPLITS; do
