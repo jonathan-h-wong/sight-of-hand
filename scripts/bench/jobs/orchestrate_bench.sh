@@ -36,7 +36,7 @@ while true; do
   if [ -e $M/prep_as_val ]; then
     for i in 0 1 2 3; do
       submit bench_${RUN}_$i scripts/pair/jobs/eval_pair.sh "$H100" 14400 150 ROW=$RUN HAND_PAD=1.5 PAIR=$PAIR_CKPT \
-        LORA_512_HAND=$H5 LORA_512_OBJ=$O5 PREP=$L/prep_as_val KEYS=$SPLIT/keys.txt "EVAL_ARGS=--shard $i/4 --save-every 1"
+        LORA_512_HAND=$H5 LORA_512_OBJ=$O5 PREP=$L/prep_as_val KEYS=$SPLIT/keys.txt "EVAL_ARGS=--shard $i/4 --save-every 1 --no-pen"
     done
   fi
   nd=0; for i in 0 1 2 3; do done_ bench_${RUN}_$i && nd=$((nd+1)); done

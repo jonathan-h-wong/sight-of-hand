@@ -118,6 +118,8 @@ def main():
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--shard", default="0/1")
     ap.add_argument("--save-every", type=int, default=7)
+    ap.add_argument("--no-pen", action="store_true", help="skip the predicted-penetration score (trimesh ray parity: "
+                    "minutes per frame on large object meshes; the benchmark scorer measures it instead)")
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
     faulthandler.dump_traceback_later(900, repeat=True)  # setup stuck for 15 min (seen on some hosts) dumps stacks
@@ -330,8 +332,9 @@ def main():
             if len(Fh) and len(Fo):
                 V, Fs = np.r_[Vh, Vo], np.r_[Fh, Fo + len(Vh)]
                 rs.update(fs(surface(V, Fs, 40000, 2)[0] * 1000, np.r_[gt["hand"], gt["obj"]], TAUS_MM))
-                hs = surface(Vh, Fh, 1000, 4)[0]
-                rs["pen_pred_mm"], rs["pen_pred_frac"] = penetration(hs, Vo, Fo)
+                if not a.no_pen:
+                    hs = surface(Vh, Fh, 1000, 4)[0]
+                    rs["pen_pred_mm"], rs["pen_pred_frac"] = penetration(hs, Vo, Fo)
             rs["seconds_metrics"] = time.time() - tm0
             rows.append(rs)
             if probe is not None and hand_slat is not None and str(m["side"]) == "right" and len(hand_slat[0]):
