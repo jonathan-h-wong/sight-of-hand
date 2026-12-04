@@ -42,6 +42,8 @@ def main():
     ap.add_argument("--per-bin", type=int, default=80, help="minimum queries per hand-occlusion bin above 0-10%%")
     ap.add_argument("--n-ref", type=int, default=5)
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--query-split", default="val", help="split the --keys queries come from (test: the DexYCB "
+                    "common benchmark split)")
     ap.add_argument("--keys", help="text file of val keys: these are the queries (references unchanged), e.g. the C1 "
                     "eval frames for the joint flow's deployed boxes")
     a = ap.parse_args()
@@ -77,7 +79,7 @@ def main():
     # queries (val)
     if a.keys:  # fixed query set; frames lacking a visible hand or object still get queries (INSID3 may return empty)
         want = set(open(a.keys).read().split())
-        qs = v[(v.split == "val") & v.key.isin(want)].drop_duplicates("key").reset_index(drop=True)
+        qs = v[(v.split == a.query_split) & v.key.isin(want)].drop_duplicates("key").reset_index(drop=True)
         print(f"--keys: {len(qs)} of {len(want)} keys found", flush=True)
     else:
         qs = []
