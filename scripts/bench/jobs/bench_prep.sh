@@ -14,7 +14,7 @@ aws s3 cp --quiet $KEYS $W/keys.txt
 git clone -q https://github.com/visinf/insid3 $W/insid3 && git -C $W/insid3 checkout -q 0c165a10cf52ab91f335883d06260de86854adbe
 git clone -q https://github.com/facebookresearch/dinov3 $W/dinov3 && git -C $W/dinov3 checkout -q 6876159a11b4df116f30f667f8c9888617df0751
 WF=$W/dinov3_vitl16_pretrain_lvd1689m-8aa4cbdd.pth
-curl -sfL -o $WF https://huggingface.co/xysun917/dinov3-vitl16/resolve/main/$(basename $WF)
+aws s3 cp --quiet s3://xray-hands/work/cache/$(basename $WF) $WF || curl -sfL -o $WF https://huggingface.co/xysun917/dinov3-vitl16/resolve/main/$(basename $WF)
 [ "$(sha256sum $WF | cut -c1-8)" = 8aa4cbdd ] || { echo "DINOv3 weights hash mismatch"; exit 1; }
 mkdir -p $W/bd && aws s3 cp --quiet $BOXDATA - | tar -xf - -C $W/bd
 python3 scripts/insid3/box_test.py --data $W/bd --insid3 $W/insid3 --dinov3 $W/dinov3 --weights $WF --shots 5 \
