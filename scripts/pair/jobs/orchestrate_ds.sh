@@ -3,7 +3,8 @@
 # from S3. Re-run any time; ONCE=1 does one round.
 #   prep_sdf_p15 (targets) -> $RUN (6K, same init / settings as pair_v1, --sdf-weight $SDF_W at block $SDF_BLOCK;
 #   a deadline resubmits the same job, which resumes from its last checkpoint) -> evals on H100, 3 shards each:
-#   pair_ds (exchange on), pair_dsx (off) -> MANO surface fits (pair_v1 vs $RUN, L40S).
+#   pair_ds (exchange on), pair_dsx (off) -> MANO surface fits (pair_v1 vs $RUN, L40S). Also pair_v1c: pair_v1
+#   re-evaluated with the contact-region scores.
 # Env: M (marker dir), RUN (pair_ds1), SDF_W (0.05), SDF_BLOCK (15), DRY=1.
 cd "$(dirname "$0")/../../.."
 W=s3://xray-hands/work/b0/jobs; T=s3://xray-hands/train/b0_dexycb_s0_v1
@@ -32,6 +33,11 @@ H100="NVIDIA H100 80GB HBM3|NVIDIA H200"
 CHEAP="NVIDIA L40S|NVIDIA A100 80GB PCIe|NVIDIA A100-SXM4-80GB"
 [ -e $M/prep_sdf_p15 ] || touch $M/prep_sdf_p15  # submitted by hand
 while true; do
+  # pair_v1 re-eval with the contact-region scores (added after its first evals), same settings as before
+  for i in 0 1 2; do
+    submit pair_v1c_eval_$i scripts/pair/jobs/eval_pair.sh "$H100" 10800 150 ROW=pair_v1c HAND_PAD=1.5 \
+      PAIR=$W/pair_v1/out/pair/pair_final_ema0.999.pt LORA_512_HAND=$H5 LORA_512_OBJ=$O5 "EVAL_ARGS=--shard $i/3"
+  done
   if done_ prep_sdf_p15; then
     s=$(state $RUN)
     if [ -e $M/$RUN ] && [[ "$s" == DEADLINE* ]]; then  # resume: same job name, its checkpoints are on S3
