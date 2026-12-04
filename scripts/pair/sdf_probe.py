@@ -48,21 +48,10 @@ from sight_of_hand.b0 import geometry as G  # noqa: E402
 from sight_of_hand.joint import boxcrop as BC  # noqa: E402
 from sight_of_hand.pair import exchange as X  # noqa: E402
 from sight_of_hand.pair import gated_lora as GL  # noqa: E402
+from sight_of_hand.pair.sdf import signed_dist  # noqa: E402
 
 CLIP = 30.0
 PARTS = ("hand", "obj")
-
-
-def signed_dist(q, V, F, n=60000, seed=5):
-    """Signed distance (m) of points q to a mesh: nearest of n surface samples, sign from that face's normal."""
-    import trimesh
-    from scipy.spatial import cKDTree
-    m = trimesh.Trimesh(V, F, process=False)
-    pts, fi = trimesh.sample.sample_surface(m, n, seed=seed)
-    d, j = cKDTree(pts).query(q)
-    s = np.sign(((q - pts[j]) * m.face_normals[fi[j]]).sum(1))
-    s[s == 0] = 1
-    return d * s
 
 
 def fold_of(key):
