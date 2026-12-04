@@ -27,6 +27,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "scripts" / "b0"))
 sys.path.insert(0, str(ROOT / "scripts" / "pair"))
 from sight_of_hand.b0.mano_fit import Mano, fit_batch  # noqa: E402
+from sight_of_hand.pair.contact import contact_mask, contact_scores  # noqa: E402
 
 
 def surf(V, F, n, seed=0):
@@ -121,7 +122,13 @@ def main():
                        "pa_mpjpe": pa_mpjpe(jp, jg) * 1000}
                 fsamp = surface(fv, m.faces, 40000, 2)[0] * 1000
                 out.update({f"hand/{k}": v for k, v in fs(fsamp, gth, TAUS_MM).items()})
-                out.update({f"raw/{k}": v for k, v in fs(surface(Vh, Fh, 40000, 2)[0] * 1000, gth, TAUS_MM).items()})
+                raws = surface(Vh, Fh, 40000, 2)[0] * 1000
+                out.update({f"raw/{k}": v for k, v in fs(raws, gth, TAUS_MM).items()})
+                ch, co = contact_mask(gth, gto), contact_mask(gto, gth)
+                out.update(contact_scores(fsamp, gth, ch, prefix="contact_hand/"))
+                out.update(contact_scores(raws, gth, ch, prefix="contact_raw/"))
+                if len(Fo):
+                    out.update(contact_scores(surface(Vo, Fo, 40000, 2)[0] * 1000, gto, co, prefix="contact_obj/"))
                 d1 = cKDTree(T * 1000).query(fsamp)[0]
                 d2 = cKDTree(fsamp).query(T * 1000)[0]
                 p_, r_ = (d1 <= 2).mean(), (d2 <= 2).mean()

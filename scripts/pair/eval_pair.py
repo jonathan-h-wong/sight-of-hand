@@ -44,6 +44,7 @@ from sight_of_hand.joint import boxcrop as BC  # noqa: E402
 from sight_of_hand.pair import HAND, OBJ  # noqa: E402
 from sight_of_hand.pair import exchange as X  # noqa: E402
 from sight_of_hand.pair import gated_lora as GL  # noqa: E402
+from sight_of_hand.pair.contact import contact_mask, contact_scores  # noqa: E402
 from encode_b0 import Meshes, full_rgba, surface  # noqa: E402
 from eval_b0 import BUCKET, TAUS_MM, build_pipeline, fs, load_sample_raw  # noqa: E402
 
@@ -189,6 +190,7 @@ def main():
             _, _, _, (hv_gt, hf_gt), (ov, of_) = meshes.soup(z)
             K = z["K"].astype(np.float64)
             gt = {"hand": surface(hv_gt, hf_gt, 20000, 0)[0] * 1000, "obj": surface(ov, of_, 20000, 1)[0] * 1000}
+            cmask = {"hand": contact_mask(gt["hand"], gt["obj"]), "obj": contact_mask(gt["obj"], gt["hand"])}
             row = idx.loc[key]
             m = meta.loc[key]
             base = {"key": key, "grasp_obj": row.grasp_obj, "d": float(row.d), "row": a.row, "side": m["side"],
@@ -299,7 +301,9 @@ def main():
                     V = C.grid_to_cam(mesh.vertices.float().cpu().numpy(), geos[p])
                     Fc = mesh.faces.long().cpu().numpy()
                     if len(Fc):
-                        rc.update(fs(surface(V, Fc, 40000, 2)[0] * 1000, gt[p], TAUS_MM))
+                        ps = surface(V, Fc, 40000, 2)[0] * 1000
+                        rc.update(fs(ps, gt[p], TAUS_MM))
+                        rc.update(contact_scores(ps, gt[p], cmask[p]))
                 except Exception as e:
                     rc["error"] = repr(e)[:300]
                     print(f"[error] {key} {p}: {e}", flush=True)
@@ -346,7 +350,9 @@ def main():
                     vf = vf[0].astype(np.float64)
                     rp.update({"ik_rms_mm": float(ik[0] * 1000),
                                "mpjpe": float(np.linalg.norm(jf[0] - Jg[perm], axis=1).mean() * 1000)})
-                    rp.update(fs(surface(vf, mano_r.faces, 40000, 2)[0] * 1000, gt["hand"], TAUS_MM))
+                    ps = surface(vf, mano_r.faces, 40000, 2)[0] * 1000
+                    rp.update(fs(ps, gt["hand"], TAUS_MM))
+                    rp.update(contact_scores(ps, gt["hand"], cmask["hand"]))
                     rows.append(rp)
                     rq = {**base, "part": "soup", "mode": "probe_mano"}
                     if len(Fo):
@@ -371,7 +377,7 @@ def main():
                 pd.DataFrame(rows).to_parquet(out / "rows.parquet")
     df = pd.DataFrame(rows)
     df.to_parquet(out / "rows.parquet")
-    num = [c for c in df.columns if c.startswith(("f@", "chamfer", "ss/", "thick/", "pen_", "cross", "seconds", "probe_",
+    num = [c for c in df.columns if c.startswith(("f@", "chamfer", "contact/", "ss/", "thick/", "pen_", "cross", "seconds", "probe_",
                                                    "mpjpe", "ik_"))]
     print(df.groupby(["part", "mode"])[num].mean().round(3).dropna(axis=1, how="all").to_string(), flush=True)
 

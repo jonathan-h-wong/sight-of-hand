@@ -218,3 +218,20 @@ def test_sdf_head_bf16_features_without_autocast():
     m._sdf_feat = torch.randn(2, 5, 8).bfloat16()
     y = TP.sdf_predict(m, torch.tensor([0, 1]))
     assert y.dtype == torch.float32 and y.shape == (2, 5)
+
+
+def test_contact_scores():
+    import numpy as np
+    from sight_of_hand.pair.contact import contact_mask, contact_scores
+    rng = np.random.default_rng(0)
+    G = np.c_[rng.uniform(0, 100, (4000, 2)), np.zeros(4000)]  # a plane, mm
+    other = np.c_[rng.uniform(0, 20, (500, 2)), np.full(500, 3.0)]  # a patch 3 mm above one corner
+    m = contact_mask(G, other)
+    assert 0 < m.mean() < 0.2
+    r = contact_scores(G + [0, 0, 0.5], G, m)
+    assert r["contact/f@1"] > 0.95 and r["contact/err_mm"] < 1.0
+    far = G.copy()
+    far[m] += [0, 0, 4.0]  # contact region misplaced by 4 mm, the rest exact
+    r = contact_scores(far, G, m)
+    assert r["contact/recall@2"] < 0.25 and r["contact/f@5"] > 0.9
+    assert np.isnan(contact_scores(G, G, np.zeros(len(G), bool))["contact/f@2"])
