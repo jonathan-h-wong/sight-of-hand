@@ -70,7 +70,7 @@ def fold_of(key):
 
 
 def quad(P):
-    cols = [np.ones(len(P))] + [P[:, i] for i in range(P.shape[1])]
+    cols = [P[:, i] for i in range(P.shape[1])]
     cols += [P[:, i] * P[:, j] for i in range(P.shape[1]) for j in range(i, P.shape[1])]
     return np.stack(cols, 1).astype(np.float32)
 
@@ -78,6 +78,8 @@ def quad(P):
 def ridge_scores(Xf, y, fold, masks, lams, torch):
     """Two-fold ridge. Xf (N,D) float16/32, y (N,), fold (N,) in {0,1}, masks {name: (N,) bool} for subset scores.
     Returns the best lambda's pooled out-of-fold scores."""
+    if len(np.unique(fold)) < 2:  # too few sequences (smoke runs): split tokens at random instead
+        fold = np.random.default_rng(0).integers(0, 2, len(y))
     X_ = torch.as_tensor(np.asarray(Xf, np.float32), device="cuda")
     yt = torch.as_tensor(y, dtype=torch.float64, device="cuda")
     best = None
@@ -86,7 +88,8 @@ def ridge_scores(Xf, y, fold, masks, lams, torch):
         for f in (0, 1):
             tr = torch.as_tensor(fold != f, device="cuda")
             te = ~tr
-            mu, sd = X_[tr].mean(0), X_[tr].std(0) + 1e-6
+            mu, sd = X_[tr].mean(0), X_[tr].std(0)
+            sd = torch.where(sd > 1e-6, sd, torch.ones_like(sd))
             A = ((X_[tr] - mu) / sd).double()
             A = torch.cat([A, torch.ones(len(A), 1, device="cuda", dtype=torch.float64)], 1)
             ym = yt[tr]
