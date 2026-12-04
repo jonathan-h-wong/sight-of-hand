@@ -1,7 +1,7 @@
 #!/bin/bash
 # DexYCB common benchmark split (lcd_v1) chain for the paired model, idempotent: markers in $M, job states from S3.
 #   bench_prep (boxes + crops for the split's test frames) -> prep copied under the val file names eval_pair.sh reads
-#   -> bench_${RUN}_{0..3} (eval_pair.py on H100, every frame's meshes saved) -> bench_${RUN}_mano (MANO fits)
+#   -> bench_${RUN}_<shard> ($SHARDS: eval_pair.py on H100, every frame's meshes saved) -> bench_${RUN}_mano (MANO fits)
 # Also starts HOISDF (sight-of-hand-eval scripts/bench/jobs/hoisdf.sh) once its verified test.zip is in S3.
 # Env: M (marker dir), RUN (pair_v1), PAIR_CKPT (S3, default the run's final EMA), EVAL_REPO (sight-of-hand-eval).
 cd "$(dirname "$0")/../../.."
@@ -26,6 +26,8 @@ submit() {  # name script gpu-list deadline disk [KEY=VAL...]; LIGHT=1 for the l
   log "no capacity for $name; retry next round"; return 1
 }
 H100="NVIDIA H100 80GB HBM3|NVIDIA H200"
+# name:shard of eval_pair.py (keys[i::n]); shard 0/4 = 0/8 + 4/8, split after its pod hung twice in pipeline build
+SHARDS=${SHARDS:-"0a:0/8 0b:4/8 1:1/4 2:2/4 3:3/4"}
 CHEAP="NVIDIA L40S|NVIDIA RTX 6000 Ada Generation|NVIDIA A40|NVIDIA A100 80GB PCIe|NVIDIA GeForce RTX 4090"
 [ -e $M/bench_prep ] || touch $M/bench_prep  # submitted by hand
 while true; do
@@ -34,14 +36,14 @@ while true; do
     touch $M/prep_as_val; log "prep copied as val"
   fi
   if [ -e $M/prep_as_val ]; then
-    for i in 0 1 2 3; do
+    for sp in $SHARDS; do i=${sp%%:*}
       submit bench_${RUN}_$i scripts/pair/jobs/eval_pair.sh "$H100" 14400 150 ROW=$RUN HAND_PAD=1.5 PAIR=$PAIR_CKPT \
-        LORA_512_HAND=$H5 LORA_512_OBJ=$O5 PREP=$L/prep_as_val KEYS=$SPLIT/keys.txt OMP_NUM_THREADS=16 MKL_NUM_THREADS=16 "EVAL_ARGS=--shard $i/4 --save-every 1 --no-pen"
+        LORA_512_HAND=$H5 LORA_512_OBJ=$O5 PREP=$L/prep_as_val KEYS=$SPLIT/keys.txt OMP_NUM_THREADS=16 MKL_NUM_THREADS=16 "EVAL_ARGS=--shard ${sp#*:} --save-every 1 --no-pen"
     done
   fi
-  nd=0; for i in 0 1 2 3; do done_ bench_${RUN}_$i && nd=$((nd+1)); done
-  if [ $nd = 4 ]; then
-    R=""; for i in 0 1 2 3; do R="$R $RUN=bench_${RUN}_$i/out/eval_$RUN"; done
+  nd=0; ns=0; for sp in $SHARDS; do ns=$((ns+1)); done_ bench_${RUN}_${sp%%:*} && nd=$((nd+1)); done
+  if [ $nd = $ns ]; then
+    R=""; for sp in $SHARDS; do R="$R $RUN=bench_${RUN}_${sp%%:*}/out/eval_$RUN"; done
     submit bench_${RUN}_mano scripts/pair/jobs/fit_mano_pair.sh "$CHEAP" 14400 100 "RUNS=$R" PREP=$L/prep_as_val
   fi
   if aws s3 ls s3://xray-hands/raw/hoisdf/test_verified.zip > /dev/null 2>&1 && [ -e $M/hoisdf_zip_ok ]; then
