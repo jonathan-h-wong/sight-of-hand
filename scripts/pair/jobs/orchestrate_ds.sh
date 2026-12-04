@@ -34,9 +34,14 @@ CHEAP="NVIDIA L40S|NVIDIA A100 80GB PCIe|NVIDIA A100-SXM4-80GB"
 [ -e $M/prep_sdf_p15 ] || touch $M/prep_sdf_p15  # submitted by hand
 while true; do
   # pair_v1 re-eval with the contact-region scores (added after its first evals), same settings as before
-  for i in 0 1 2; do
+  for i in 0 2; do
     submit pair_v1c_eval_$i scripts/pair/jobs/eval_pair.sh "$H100" 10800 150 ROW=pair_v1c HAND_PAD=1.5 \
       PAIR=$W/pair_v1/out/pair/pair_final_ema0.999.pt LORA_512_HAND=$H5 LORA_512_OBJ=$O5 "EVAL_ARGS=--shard $i/3"
+  done
+  # shard 1/3 hung twice before its first frame: as halves 1/6 and 4/6 (the same keys), with per-frame traces
+  for h in 1 4; do
+    submit pair_v1c_eval_1_$h scripts/pair/jobs/eval_pair.sh "$H100" 10800 150 ROW=pair_v1c HAND_PAD=1.5 \
+      PAIR=$W/pair_v1/out/pair/pair_final_ema0.999.pt LORA_512_HAND=$H5 LORA_512_OBJ=$O5 "EVAL_ARGS=--shard $h/6"
   done
   if done_ prep_sdf_p15; then
     s=$(state $RUN)

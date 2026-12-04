@@ -24,6 +24,7 @@ Rows (rows.parquet), camera-frame mm, GT surfaces 20K points per part:
         --pair pair_final_ema0.999.pt --lora-512-hand h512.pt --lora-512-obj o512.pt --out out/
 """
 import argparse
+import faulthandler
 import io
 import os
 import sys
@@ -186,6 +187,8 @@ def main():
         for key in ks:
             if key not in raw:
                 continue
+            faulthandler.dump_traceback_later(600, repeat=True)  # a frame stuck for 10 min dumps every stack
+            print(f"[frame] {key}", flush=True)
             z = np.load(io.BytesIO(raw[key]["npz"]))
             _, _, _, (hv_gt, hf_gt), (ov, of_) = meshes.soup(z)
             K = z["K"].astype(np.float64)
@@ -375,6 +378,7 @@ def main():
             if done % 10 == 0:
                 print(f"{done}/{len(keys)}, {time.time() - t0:.0f}s", flush=True)
                 pd.DataFrame(rows).to_parquet(out / "rows.parquet")
+    faulthandler.cancel_dump_traceback_later()
     df = pd.DataFrame(rows)
     df.to_parquet(out / "rows.parquet")
     num = [c for c in df.columns if c.startswith(("f@", "chamfer", "contact/", "ss/", "thick/", "pen_", "cross", "seconds", "probe_",
