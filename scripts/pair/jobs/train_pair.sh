@@ -2,7 +2,7 @@
 # Inputs: the hand and object box-crop encodings (EH, EO: train_<i>.tar for i < NSHARDS, val.tar, crop_geo_*.parquet),
 # the prep job's meta and object crop records (PREP), the two init LoRAs (INIT_HAND, INIT_OBJ: S3), optional amodal
 # token channels (AMODAL: S3 prefix with train.tar / val.tar from prep_amodal.py).
-# BENCH_SPLITS: time each --batch-split first (batch stays 8 pairs). Env: STEPS (6000), RUN_NAME (pair_v1), TRAIN_ARGS.
+# SDF: deep supervision targets (S3 prefix; pass --sdf-weight in TRAIN_ARGS). BENCH_SPLITS: time each --batch-split first (batch stays 8 pairs). Env: STEPS (6000), RUN_NAME (pair_v1), TRAIN_ARGS.
 set -ex
 W=/workspace; P=${PREP:-s3://xray-hands/work/joint/prep_v1}; T=s3://xray-hands/train/b0_dexycb_s0_v1
 EH=${EH:-$T/encoded_box_hand}; EO=${EO:-$T/encoded_box_obj}; J=s3://xray-hands/work/b0/jobs/$JOB; N=${NSHARDS:-3}
@@ -27,6 +27,11 @@ if [ -n "${AMODAL:-}" ]; then
   mkdir -p $W/am
   for s in train val; do aws s3 cp --quiet $AMODAL/$s.tar - | tar -xf - -C $W/am; done
   AM="--amodal-dir $W/am/train --val-amodal-dir $W/am/val"
+fi
+if [ -n "${SDF:-}" ]; then  # deep supervision targets (prep_sdf.py): S3 prefix with train.tar / val.tar
+  mkdir -p $W/sdf
+  for s in train val; do aws s3 cp --quiet $SDF/$s.tar - | tar -xf - -C $W/sdf; done
+  AM="$AM --sdf-dir $W/sdf/train --val-sdf-dir $W/sdf/val"
 fi
 aws s3 sync --quiet $J/out/pair $OUT/pair || true
 cd $PX

@@ -166,3 +166,36 @@ def test_amodal_token_channels():
     p = A.cell_centres_np()
     left = p[:, 0] < -0.1  # grid x < 0 -> camera x < 0 -> u < 100: hand side, object hidden there
     assert ch[left, 0].mean() > 0.9 and ch[~left & (p[:, 0] > 0.1), 0].mean() < 0.1
+
+
+def test_sdf_head_reads_block_output():
+    import sys
+    from pathlib import Path
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts" / "pair"))
+    import train_pair as TP
+
+    class Toy(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model_channels = 8
+            self.blocks = torch.nn.ModuleList([torch.nn.Linear(8, 8) for _ in range(3)])
+
+        def forward(self, x):
+            for b in self.blocks:
+                x = b(x)
+            return x
+
+    m = Toy()
+    TP.install_sdf_head(m, 1)
+    x = torch.randn(4, 5, 8)
+    m(x)
+    ref = m.blocks[1](m.blocks[0](x))
+    assert torch.allclose(m._sdf_feat, ref)
+    labels = torch.tensor([0, 1, 0, 1])
+    y = TP.sdf_predict(m, labels)
+    assert y.shape == (4, 5)
+    exp = m.pair_sdf_head.heads[1](ref[1]).squeeze(-1)
+    assert torch.allclose(y[1], exp)
+    y.sum().backward()
+    assert all(p.grad is not None for p in m.pair_sdf_head.parameters())
+    assert all("pair_" in n for n, _ in m.named_parameters() if "sdf" in n)
