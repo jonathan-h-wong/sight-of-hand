@@ -120,6 +120,7 @@ def main():
     ap.add_argument("--save-every", type=int, default=7)
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
+    faulthandler.dump_traceback_later(900, repeat=True)  # setup stuck for 15 min (seen on some hosts) dumps stacks
     if not a.pair and not (a.lora_ss_hand and a.lora_ss_obj):
         raise SystemExit("--pair, or both --lora-ss-hand and --lora-ss-obj")
     import boto3
