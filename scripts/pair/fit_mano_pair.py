@@ -54,6 +54,8 @@ def main():
     ap.add_argument("--prefix", default="train/b0_dexycb_s0_v1")
     ap.add_argument("--batch", type=int, default=32)
     ap.add_argument("--save-dir")
+    ap.add_argument("--fits-only", action="store_true", help="only fit and save the MANO meshes (--save-dir), no scores: "
+                    "the per-frame penetration scores take minutes on large object meshes; the benchmark scores them")
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
     import boto3
@@ -112,6 +114,11 @@ def main():
             R = fit_batch(m, [j[3] for j in chunk])
             dt = (time.time() - t0) / len(chunk)
             for (key, row, _, T, (Vh, Fh), (Vo, Fo)), r in zip(chunk, R):
+                if a.fits_only:
+                    trimesh.Trimesh(np.asarray(r["verts"], np.float64), m.faces, process=False).export(
+                        sd / f"{key}__hand__{row}_mano.ply")
+                    res.append({"key": key, "row": row, "side": sname, "seconds_fit": dt, "loss": float(r["loss"])})
+                    continue
                 hv, hf, ov, of_ = gt[key]
                 gth = surface(hv, hf, 20000, 0)[0] * 1000
                 gto = surface(ov, of_, 20000, 1)[0] * 1000

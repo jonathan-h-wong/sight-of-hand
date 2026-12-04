@@ -1,5 +1,5 @@
 # MANO fits to the paired evals' predicted hands (scripts/pair/fit_mano_pair.py). Env: RUNS ("row=job/evaldir ..."
-# under s3://xray-hands/work/b0/jobs, several jobs per row allowed), BATCH (32).
+# under s3://xray-hands/work/b0/jobs, several jobs per row allowed), BATCH (32), FIT_ARGS (e.g. --fits-only).
 set -ex
 W=s3://xray-hands/work/b0/jobs; P=${PREP:-s3://xray-hands/work/joint/prep_v1}
 aws s3 cp --quiet $P/meta_val.parquet /workspace/meta_val.parquet
@@ -11,4 +11,4 @@ for r in $RUNS; do
 done
 cd $PX
 python3 /root/code/scripts/pair/fit_mano_pair.py $A --meta /workspace/meta_val.parquet --batch ${BATCH:-32} \
-  --save-dir $OUT/fits --out $OUT/mano_pair.csv
+  --save-dir $OUT/fits --out $OUT/mano_pair.csv ${FIT_ARGS:-}

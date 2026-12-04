@@ -44,7 +44,7 @@ while true; do
   nd=0; ns=0; for sp in $SHARDS; do ns=$((ns+1)); done_ bench_${RUN}_${sp%%:*} && nd=$((nd+1)); done
   if [ $nd = $ns ]; then
     R=""; for sp in $SHARDS; do R="$R $RUN=bench_${RUN}_${sp%%:*}/out/eval_$RUN"; done
-    submit bench_${RUN}_mano scripts/pair/jobs/fit_mano_pair.sh "$CHEAP" 14400 100 "RUNS=$R" PREP=$L/prep_as_val
+    submit bench_${RUN}_mano scripts/pair/jobs/fit_mano_pair.sh "$CHEAP" 14400 100 "RUNS=$R" PREP=$L/prep_as_val FIT_ARGS=--fits-only
   fi
   if aws s3 ls s3://xray-hands/raw/hoisdf/test_verified.zip > /dev/null 2>&1 && [ -e $M/hoisdf_zip_ok ]; then
     LIGHT=1 submit bench_hoisdf $EVAL_REPO/scripts/bench/jobs/hoisdf.sh "$CHEAP" 14400 300 \
