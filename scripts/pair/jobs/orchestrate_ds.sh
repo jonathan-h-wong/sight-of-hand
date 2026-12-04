@@ -38,7 +38,7 @@ while true; do
       n=$(ls $M | grep -c "^${RUN}_resume") ; if [ $n -lt 3 ]; then rm $M/$RUN; touch $M/${RUN}_resume$n; log "$RUN hit its deadline: resubmitting (resume $n)"; fi
     fi
     submit $RUN scripts/pair/jobs/train_pair.sh "$BIGGPUS" 57600 300 EH=$EH INIT_HAND=$HS INIT_OBJ=$OS SDF=$SDF \
-      STEPS=6000 RUN_NAME=$RUN "BENCH_SPLITS=4 8" "TRAIN_ARGS=--workers 12 --sdf-weight $SDF_W --sdf-block $SDF_BLOCK"
+      STEPS=6000 RUN_NAME=$RUN "TRAIN_ARGS=--workers 12 --batch-split 4 --sdf-weight $SDF_W --sdf-block $SDF_BLOCK"
   fi
   if done_ $RUN; then
     for i in 0 1 2; do

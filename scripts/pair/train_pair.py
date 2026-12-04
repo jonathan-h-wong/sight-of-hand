@@ -221,7 +221,10 @@ def sdf_predict(model, labels):
     for d, h in enumerate(model.pair_sdf_head.heads):
         m = labels == d
         if bool(m.any()):
-            out[m] = h(f[m]).squeeze(-1).float()
+            x = f[m]
+            if not torch.is_autocast_enabled():  # held-out runs without autocast: bf16 features, fp32 head
+                x = x.to(h[1].weight.dtype)
+            out[m] = h(x).squeeze(-1).float()
     return out
 
 
