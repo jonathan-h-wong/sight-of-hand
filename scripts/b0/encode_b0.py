@@ -178,10 +178,10 @@ def splat(uv, S, r=1):
 _W = {}
 
 
-def _winit(data, res_list, rc, crop=None, ss_dg=False):
+def _winit(data, res_list, rc, crop=None, ss_dg=False, geo_table=None):
     import torch
     torch.set_num_threads(1)
-    _W.update(meshes=Meshes(data), res=res_list, rc=Path(rc), crop=crop, ss_dg=ss_dg)
+    _W.update(meshes=Meshes(data), res=res_list, rc=Path(rc), crop=crop, ss_dg=ss_dg, geo_table=geo_table)
 
 
 def full_rgba(jpg, lab):
@@ -204,7 +204,17 @@ def prep(job):
         cr = _W["crop"]
         if cr:  # one part in its own cube; the image resampled into the part's virtual camera
             V, F = hand if cr["part"] == "hand" else obj
-            geo = C.part_crop(V, cr["pad"], cr["px"])
+            if _W.get("geo_table"):  # --crop-geo: a precomputed (box-driven) crop, sight_of_hand.joint.boxcrop
+                if key not in _W["geo_table"]:
+                    return key, None, "no crop geometry"
+                rec = _W["geo_table"][key]
+                if "box" in rec:  # --crop-boxes: a 2D box -> box crop at the oracle depth (joint.boxcrop, as prep_joint)
+                    from sight_of_hand.joint import boxcrop as BC
+                    geo = BC.box_crop(rec["box"], z["K"].astype(np.float64), BC.part_distance(V), cr["pad"], cr["px"])
+                else:
+                    geo = C.from_record(rec)
+            else:
+                geo = C.part_crop(V, cr["pad"], cr["px"])
             d, L, cax = geo["r"], geo["L_n"], geo["camera_angle_x"]
             g = C.cam_to_grid(V, geo)
             im = C.crop_image(full_rgba(f["jpg"], f["png"]), z["K"].astype(np.float64), geo)
@@ -261,6 +271,10 @@ def main():
                     help="stage 1 target = the 1024 dual grid's 64^3 cells, without encoding 1024 latents (checked "
                          "against the encoder on the first 20 samples)")
     ap.add_argument("--shard", default="0/1", help="i/n: encode every n-th kept sample starting at i")
+    ap.add_argument("--crop-boxes", help="parquet (key, box = x0 y0 x1 y1 frame px): crop each key's part from this 2D box "
+                    "(sight_of_hand.joint.boxcrop.box_crop, pad --crop-pad, oracle depth); keys without one are skipped")
+    ap.add_argument("--crop-geo", help="parquet of per-key crop records (crop.to_record columns + key): use these crops "
+                    "instead of the GT-vertex cube (joint flow: box-driven crops); keys without one are skipped")
     a = ap.parse_args()
     crop = None if a.crop == "none" else {"part": a.crop, "pad": a.crop_pad, "px": a.crop_px}
 
@@ -282,12 +296,23 @@ def main():
     if a.limit:
         keep = keep.sample(min(a.limit, len(keep)), random_state=0) if a.split != "train" else keep.head(a.limit)
     si, sn = map(int, a.shard.split("/"))
+    geo_table = None
+    if a.crop_geo:
+        gt_ = pd.read_parquet(a.crop_geo)
+        geo_table = {r["key"]: r for r in gt_.to_dict("records")}
+        keep = keep[keep.key.isin(geo_table)]
+        fstats["crop_geo"] = {"path": a.crop_geo, "keys": len(geo_table), "kept_with_geo": int(len(keep))}
+    if a.crop_boxes:
+        bt = pd.read_parquet(a.crop_boxes)
+        geo_table = {r["key"]: {"box": [float(x) for x in r["box"]]} for r in bt.to_dict("records")}
+        keep = keep[keep.key.isin(geo_table)]
+        fstats["crop_boxes"] = {"path": a.crop_boxes, "keys": len(geo_table), "kept": int(len(keep))}
     keep = keep.iloc[si::sn]
     print(json.dumps(fstats), f"shard {a.shard}: {len(keep)}", flush=True)
     rows = keep.set_index("key")
     from multiprocessing import get_context
     # spawn, not fork: the parent has already imported torch / the CUDA extensions, and forked children can deadlock
-    pool = get_context("spawn").Pool(a.workers, initializer=_winit, initargs=(a.data, res_list, str(rc), crop, a.ss_from_dg))
+    pool = get_context("spawn").Pool(a.workers, initializer=_winit, initargs=(a.data, res_list, str(rc), crop, a.ss_from_dg, geo_table))
     enc = models.from_pretrained(SHAPE_ENC).eval().cuda()
     ss_enc = models.from_pretrained(SS_ENC).eval().cuda()
     dec = models.from_pretrained(SHAPE_DEC).eval().cuda() if a.roundtrip else None

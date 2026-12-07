@@ -1,6 +1,7 @@
 # Encode val (with P1 round trip + P2 overlays), then train; each split is tarred to
 # s3://xray-hands/train/b0_dexycb_s0_v1/encoded/<split>.tar as soon as it is done. Run by b0_gpu_bootstrap.sh.
 # C1 crops: CROP=hand|obj writes to .../encoded_crop_<part>/ (ENC overrides the destination).
+# CROP_GEO=<S3 prefix>: per-split crop records obj_geo_<split>.parquet there (joint flow box crops, encode_b0 --crop-geo).
 set -ex
 if [ -n "${CROP:-}" ]; then E=${ENC:-s3://xray-hands/train/b0_dexycb_s0_v1/encoded_crop_$CROP}; CA="--crop $CROP ${CROP_ARGS:-}"; SKIP_P5=1
 else E=${ENC:-s3://xray-hands/train/b0_dexycb_s0_v1/encoded}; CA=""; fi
@@ -30,6 +31,12 @@ W=${WORKERS:-$(( Q > 4 ? Q - 2 : 2 ))}
 SFX=""; SA=""; [ -n "${SHARD:-}" ] && { SFX="_${SHARD%/*}"; SA="--shard $SHARD"; }
 for split in ${SPLITS:-val train}; do
   extra=""; [ $split = val ] && [ -z "$SFX" ] && extra="--roundtrip 64 --overlays 16"
+  if [ -n "${CROP_GEO:-}" ]; then aws s3 cp --quiet $CROP_GEO/obj_geo_$split.parquet /workspace/crop_geo_$split.parquet
+    extra="$extra --crop-geo /workspace/crop_geo_$split.parquet"; fi
+  # CROP_BOXES=<S3 prefix>: 2D boxes boxes_<CROP>_<split>.parquet there (scripts/pair/make_boxes.py, encode_b0 --crop-boxes)
+  if [ -n "${CROP_BOXES:-}" ]; then aws s3 cp --quiet $CROP_BOXES/boxes_${CROP}_$split.parquet /workspace/crop_boxes_$split.parquet
+    extra="$extra --crop-boxes /workspace/crop_boxes_$split.parquet"; fi
+  [ $split = train ] && extra="$extra ${TRAIN_ENC_ARGS:-}"
   python3 /root/code/scripts/b0/encode_b0.py --split $split --out /workspace/b0 --data /workspace/data --workers $W $extra $CA $SA
   cp /workspace/b0/$split/encode_summary.json $OUT/encode_summary_$split$SFX.json
   [ -f /workspace/b0/$split/crop_geo.parquet ] && aws s3 cp --quiet /workspace/b0/$split/crop_geo.parquet $E/crop_geo_$split$SFX.parquet
