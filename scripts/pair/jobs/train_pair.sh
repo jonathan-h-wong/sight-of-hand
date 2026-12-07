@@ -21,7 +21,9 @@ for root in ("/workspace/ch", "/workspace/co"):
         print(d, len(fs), "shards ->", len(pd.read_csv(f"{d}/metadata.csv")), "rows")
 PY
 for f in meta_train.parquet meta_val.parquet obj_geo_train.parquet obj_geo_val.parquet; do aws s3 cp --quiet $P/$f $W/$f; done
-aws s3 cp --quiet $INIT_HAND $W/init_hand.pt; aws s3 cp --quiet $INIT_OBJ $W/init_obj.pt
+INIT=""  # INIT_HAND / INIT_OBJ unset: that slot trains from scratch
+if [ -n "${INIT_HAND:-}" ]; then aws s3 cp --quiet $INIT_HAND $W/init_hand.pt; INIT="$INIT --init-hand-lora $W/init_hand.pt"; fi
+if [ -n "${INIT_OBJ:-}" ]; then aws s3 cp --quiet $INIT_OBJ $W/init_obj.pt; INIT="$INIT --init-obj-lora $W/init_obj.pt"; fi
 AM=""
 if [ -n "${AMODAL:-}" ]; then
   mkdir -p $W/am
@@ -32,7 +34,7 @@ aws s3 sync --quiet $J/out/pair $OUT/pair || true
 cd $PX
 A="--hand-data $W/ch --obj-data $W/co --hand-geo $W/geo/ch_crop_geo_*.parquet --obj-geo $W/obj_geo_train.parquet $W/obj_geo_val.parquet \
   --meta $W/meta_train.parquet $W/meta_val.parquet --val-hand-data $W/ch --val-obj-data $W/co \
-  --init-hand-lora $W/init_hand.pt --init-obj-lora $W/init_obj.pt $AM"
+  $INIT $AM"
 BS=""
 # resume: reuse the split the first attempt's benchmark chose (the default split of 1 does not fit)
 prev=$(aws s3 cp --quiet $J/out/bench_splits.txt - 2>/dev/null | sed -n 's/^chosen batch-split \([0-9]*\).*/\1/p' | tail -1)
