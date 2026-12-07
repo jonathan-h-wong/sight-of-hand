@@ -16,10 +16,6 @@ Optim   AdamW groups: adapters (--lr-adapter) and new parts (--lr-new: exchange,
         adapters at lr 0 for the first N steps.
 Watch   per-part loss by noise bin (bin_i/mse_hand, bin_i/mse_obj); every --val-every steps a held-out velocity MSE on
         --val-* frames at fixed t (0.2, 0.5, 0.8), exchange on and off.
-Deep    --sdf-weight > 0 (deep supervision): a head (LayerNorm + Linear per part, model.pair_sdf_head) reads the
-        residual stream after block --sdf-block and predicts each token's signed distance to the partner's GT surface
-        (--sdf-dir: <key>.npz from prep_sdf.py, mm / 30); loss += w * smooth-L1 weighted by (1 - t) and by
-        1 + --sdf-near-weight on tokens within 20 mm of the partner (not on CFG-dropped pairs). Held-out: val/sdf_mae_*.
 Saves   trainable tensors only (adapters + pair_*); pair_final_{raw,ema<r>}.pt and the two slots as single-part LoRAs.
 
     python train_pair.py --hand-data /workspace/ch --obj-data /workspace/co --hand-geo 'hand_geo_*.parquet' \\
@@ -47,8 +43,7 @@ from sight_of_hand.pair import HAND, OBJ  # noqa: E402
 from sight_of_hand.pair import exchange as X  # noqa: E402
 from sight_of_hand.pair import gated_lora as GL  # noqa: E402
 
-PR = ("label", "R", "r", "L", "box", "amodal", "has_amodal", "sdf", "has_sdf")
-SDF_SCALE = 30.0
+PR = ("label", "R", "r", "L", "box", "amodal", "has_amodal")
 
 
 def trainable(name):
@@ -75,14 +70,13 @@ class PairDataset(torch.utils.data.Dataset):
     """Two Pixal3D view datasets (hand, object) joined by key. Item = (hand pack, object pack), each with pr_* extras;
     collate_fn flattens the pairs (hand first) and stacks."""
 
-    def __init__(self, ds_h, ds_o, geo_h, geo_o, boxes, amodal_dir=None, sdf_dir=None):
+    def __init__(self, ds_h, ds_o, geo_h, geo_o, boxes, amodal_dir=None):
         ih = {x[1]: x for x in ds_h.instances}
         io_ = {x[1]: x for x in ds_o.instances}
         self.keys = sorted(k for k in ih if k in io_ and k in geo_h and k in geo_o and k in boxes)
         self.ds, self.inst = (ds_h, ds_o), (ih, io_)
         self.geo, self.boxes = (geo_h, geo_o), boxes
         self.amodal_dir = Path(amodal_dir) if amodal_dir else None
-        self.sdf_dir = Path(sdf_dir) if sdf_dir else None
         self.stats = {"hand_instances": len(ih), "obj_instances": len(io_), "pairs": len(self.keys)}
 
     def __len__(self):
@@ -96,29 +90,19 @@ class PairDataset(torch.utils.data.Dataset):
                 return [torch.from_numpy(z[n].astype(np.float32) / 255.0) for n in ("hand", "obj")], 1.0
         return [torch.zeros(16 ** 3, 3)] * 2, 0.0
 
-    def _sdf(self, key):
-        if self.sdf_dir is not None:
-            p = self.sdf_dir / f"{key}.npz"
-            if p.exists():
-                z = np.load(p)
-                return [torch.from_numpy(z[n].astype(np.float32) / SDF_SCALE) for n in ("hand", "obj")], 1.0
-        return [torch.zeros(16 ** 3)] * 2, 0.0
-
     def __getitem__(self, i):
         for _ in range(10):
             key = self.keys[i]
             try:
                 packs = []
                 am, has = self._amodal(key)
-                sdf, has_sdf = self._sdf(key)
                 for part, (ds, inst, geo) in enumerate(zip(self.ds, self.inst, self.geo)):
                     root, name, _ = inst[key]
                     p = ds.get_instance(root, name)
                     R, r, L = geo[key]
                     p.update(pr_label=torch.tensor(part), pr_R=torch.from_numpy(R), pr_r=torch.tensor(r),
                              pr_L=torch.tensor(L), pr_box=torch.tensor(self.boxes[key][part], dtype=torch.float32),
-                             pr_amodal=am[part], pr_has_amodal=torch.tensor(has),
-                             pr_sdf=sdf[part], pr_has_sdf=torch.tensor(has_sdf))
+                             pr_amodal=am[part], pr_has_amodal=torch.tensor(has))
                     p.pop("view_idx", None)
                     packs.append(p)
                 return packs
@@ -197,37 +181,6 @@ def patch_checkpoints(trainer_cls, model):
     model.load_state_dict = load
 
 
-class SDFHead(torch.nn.Module):
-    """Deep supervision readout: per direction (index HAND = hand tokens -> distance to the object), LN + Linear."""
-
-    def __init__(self, ch):
-        super().__init__()
-        self.heads = torch.nn.ModuleList([torch.nn.Sequential(torch.nn.LayerNorm(ch), torch.nn.Linear(ch, 1))
-                                          for _ in range(2)])
-
-
-def install_sdf_head(model, block):
-    model.pair_sdf_head = SDFHead(model.model_channels).to(next(model.parameters()).device)
-    model._sdf_feat = None
-
-    def hook(module, args, out):  # registered after the exchange hooks: sees the block's output with its exchange
-        model._sdf_feat = out
-    model.blocks[block].register_forward_hook(hook)
-
-
-def sdf_predict(model, labels):
-    f = model._sdf_feat
-    out = torch.zeros(f.shape[:2], device=f.device, dtype=torch.float32)
-    for d, h in enumerate(model.pair_sdf_head.heads):
-        m = labels == d
-        if bool(m.any()):
-            x = f[m]
-            if not torch.is_autocast_enabled():  # held-out runs without autocast: bf16 features, fp32 head
-                x = x.to(h[1].weight.dtype)
-            out[m] = h(x).squeeze(-1).float()
-    return out
-
-
 def set_pair_inputs(model, pr, drop_pair, a, train=True):
     """Labels, grids and gates for one forward from the batch's pr_* tensors."""
     labels = pr["label"].long()
@@ -274,19 +227,6 @@ def install_losses(trainer_cls, a, model_raw):
         terms["mse_hand"] = err[labels == HAND].mean()
         terms["mse_obj"] = err[labels == OBJ].mean()
         terms["loss"] = terms["mse_hand"] + terms["mse_obj"]
-        if a.sdf_weight > 0:
-            y = pr["sdf"].float()
-            yh = sdf_predict(model_raw, labels)
-            keep = ((pr["has_sdf"] > 0) & ~drop_pair.repeat_interleave(2)).float()
-            near = (y.abs() < 20 / SDF_SCALE).float()
-            w = (1 + a.sdf_near_weight * near) * ((1 - t) * keep)[:, None]
-            ls = F.smooth_l1_loss(yh, y, beta=0.1, reduction="none")
-            terms["sdf"] = (ls * w).sum() / w.sum().clamp_min(1e-6)
-            terms["loss"] = terms["loss"] + a.sdf_weight * terms["sdf"]
-            e_mm = ((yh - y).abs() * SDF_SCALE).detach()
-            terms["sdf_mae_mm"] = (e_mm * keep[:, None]).sum() / (keep.sum() * y.shape[1]).clamp_min(1)
-            nk = near * keep[:, None]
-            terms["sdf_near_mae_mm"] = (e_mm * nk).sum() / nk.sum().clamp_min(1)
         terms["exchange_on"] = (gate.amax(1) > 0).float().mean().detach()
         terms["inside_frac"] = gate.mean().detach()
         if not a._checked:
@@ -343,15 +283,6 @@ def held_out(trainer, a, model_raw, val_ds, ts=(0.2, 0.5, 0.8), n=64):
                 e = (pred.float() - target.float()).pow(2).flatten(1).mean(1)
                 for p, nm in ((HAND, "hand"), (OBJ, "obj")):
                     out.setdefault(f"val/mse_{nm}_t{t0}_{mode}", []).append(e[labels == p].cpu())
-                if a.sdf_weight > 0 and bool((pr["has_sdf"] > 0).any()):
-                    y = pr["sdf"].float()
-                    err = (sdf_predict(model_raw, labels) - y).abs() * SDF_SCALE
-                    ok = pr["has_sdf"] > 0
-                    for p, nm in ((HAND, "hand"), (OBJ, "obj")):
-                        m = ok & (labels == p)
-                        out.setdefault(f"val/sdf_mae_{nm}_t{t0}_{mode}", []).append(err[m].flatten().cpu())
-                        nr = (y[m].abs() < 10 / SDF_SCALE)
-                        out.setdefault(f"val/sdf_near_mae_{nm}_t{t0}_{mode}", []).append(err[m][nr].cpu())
     model_raw.train()
     X.set_exchange(model_raw, None, None, None, enabled=not a.no_exchange)
     return {k: float(torch.cat(v).mean()) for k, v in out.items()}
@@ -379,11 +310,6 @@ def main():
     ap.add_argument("--val-hand-data", help="hand encoding root holding val/ (held-out check)")
     ap.add_argument("--val-obj-data")
     ap.add_argument("--val-amodal-dir")
-    ap.add_argument("--sdf-dir", help="per-key partner signed distances (prep_sdf.py), deep supervision targets")
-    ap.add_argument("--val-sdf-dir")
-    ap.add_argument("--sdf-weight", type=float, default=0.0, help="deep supervision weight (0 = off)")
-    ap.add_argument("--sdf-block", type=int, default=15)
-    ap.add_argument("--sdf-near-weight", type=float, default=4.0)
     ap.add_argument("--init-hand-lora", required=True)
     ap.add_argument("--init-obj-lora", required=True)
     ap.add_argument("--out", required=True)
@@ -432,14 +358,13 @@ def main():
     boxes = boxes_table(a.meta)
     geo_h, geo_o = geo_table(a.hand_geo), geo_table(a.obj_geo)
     ds = PairDataset(build_ds(datasets, cfg, Path(a.hand_data) / "train", TB),
-                     build_ds(datasets, cfg, Path(a.obj_data) / "train", TB), geo_h, geo_o, boxes, a.amodal_dir,
-                     a.sdf_dir)
+                     build_ds(datasets, cfg, Path(a.obj_data) / "train", TB), geo_h, geo_o, boxes, a.amodal_dir)
     print(f"dataset: {ds.stats}", flush=True)
     val_ds = None
     if a.val_hand_data and a.val_obj_data:
         val_ds = PairDataset(build_ds(datasets, cfg, Path(a.val_hand_data) / "val", TB),
                              build_ds(datasets, cfg, Path(a.val_obj_data) / "val", TB), geo_h, geo_o, boxes,
-                             a.val_amodal_dir, a.val_sdf_dir)
+                             a.val_amodal_dir)
         print(f"held-out: {val_ds.stats}", flush=True)
 
     wandb_run = None
@@ -455,11 +380,6 @@ def main():
     no = GL.load_slot(model, torch.load(a.init_obj_lora, map_location="cuda"), "obj")
     GL.add_part_embedding(model)
     xb = X.install(model, every=a.every, rank=a.xrank)
-    if a.sdf_weight > 0:
-        if not a.sdf_dir:
-            raise SystemExit("--sdf-weight needs --sdf-dir")
-        install_sdf_head(model, a.sdf_block)
-        print(f"deep supervision: head after block {a.sdf_block}, weight {a.sdf_weight}", flush=True)
     print(f"slots: hand {nh} tensors from {a.init_hand_lora}, obj {no} from {a.init_obj_lora}; exchange blocks {xb}",
           flush=True)
     for n_, p in model.named_parameters():
