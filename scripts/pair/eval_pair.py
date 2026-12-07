@@ -116,6 +116,8 @@ def main():
     ap.add_argument("--prefix", default="train/b0_dexycb_s0_v1")
     ap.add_argument("--row", default="pair")
     ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--seeds", help="comma list: K noise samples per frame, batched in stage 1 (rows <row>_s<seed>); seed s alone reproduces --seed s")
+    ap.add_argument("--save-pts", type=int, default=0, help="save N hand + 3N object surface samples per sample (out/pts/<key>__<row>.npz, metres)")
     ap.add_argument("--shard", default="0/1")
     ap.add_argument("--save-every", type=int, default=7)
     ap.add_argument("--no-pen", action="store_true", help="skip the predicted-penetration score (trimesh ray parity: "
@@ -182,8 +184,11 @@ def main():
         probe.load_state_dict(ck["model"])
         p_mu, p_sd = np.asarray(ck["mu"], np.float32), np.asarray(ck["sd"], np.float32)
         mano_r = Mano(Path(a.data) / "mano" / "mano_v1_2" / "models", "right").cuda()
-    labels2 = X.pair_labels(1, "cuda")
-    labels4 = X.pair_labels(2, "cuda")
+    seeds = [int(v) for v in a.seeds.split(",")] if a.seeds else [a.seed]
+    nS = len(seeds)
+    (out / "pts").mkdir(exist_ok=True)
+    labels2 = X.pair_labels(nS, "cuda")
+    labels4 = X.pair_labels(2 * nS, "cuda")
     rows, t0, done = [], time.time(), 0
     for sh, ks in idx.loc[keys].reset_index().groupby("shard")["key"].apply(list).to_dict().items():
         raw = load_sample_raw(s3, a.prefix, sh, set(ks))
@@ -232,11 +237,14 @@ def main():
                 if a.hard_amodal:
                     gate = gate * (amodal.amax(-1) > 0.05).float()
                     amodal = None
-            gate4 = torch.cat([gate, torch.zeros_like(gate)])
-            grid4 = torch.cat([grid, grid])
-            am4 = torch.cat([amodal, amodal]) if amodal is not None else None
-            g = torch.Generator(device="cuda").manual_seed(a.seed)
-            x = torch.randn(2, fm.in_channels, *[fm.resolution] * 3, device="cuda", generator=g)
+            rep = lambda v: None if v is None else torch.cat([v] * nS)  # noqa: E731  (seeds batched: pairs adjacent)
+            gridK, gateK, amK = rep(grid), rep(gate), rep(amodal)
+            posK, negK = {k: rep(pos[k]) for k in pos}, {k: rep(neg[k]) for k in neg}
+            gate4 = torch.cat([gateK, torch.zeros_like(gateK)])
+            grid4 = torch.cat([gridK, gridK])
+            am4 = torch.cat([amK, amK]) if amK is not None else None
+            x = torch.cat([torch.randn(2, fm.in_channels, *[fm.resolution] * 3, device="cuda",
+                                       generator=torch.Generator(device="cuda").manual_seed(s)) for s in seeds])
             gi = sp["guidance_interval"]
             torch.cuda.synchronize()
             tsec = time.time()
@@ -245,9 +253,9 @@ def main():
                 if guided:
                     GL.set_parts(fm, labels4)
                     X.set_exchange(fm, labels4, grid4, gate4, am4)
-                    cc = {k: torch.cat([pos[k], neg[k]]) for k in pos}
-                    v4 = fm(torch.cat([x, x]).to(fdt), torch.full((4,), 1000 * t, device="cuda"), cc).float()
-                    v_pos, v_neg = v4[:2], v4[2:]
+                    cc = {k: torch.cat([posK[k], negK[k]]) for k in posK}
+                    v4 = fm(torch.cat([x, x]).to(fdt), torch.full((4 * nS,), 1000 * t, device="cuda"), cc).float()
+                    v_pos, v_neg = v4[:2 * nS], v4[2 * nS:]
                     v = sp["guidance_strength"] * v_pos + (1 - sp["guidance_strength"]) * v_neg
                     gr = sp.get("guidance_rescale", 0.0)
                     if gr > 0:
@@ -257,127 +265,137 @@ def main():
                         v = smp._xstart_to_pred(x, t, gr * x0r + (1 - gr) * x0c)
                 else:
                     GL.set_parts(fm, labels2)
-                    X.set_exchange(fm, labels2, grid, gate, amodal)
-                    v = fm(x.to(fdt), torch.full((2,), 1000 * t, device="cuda"), pos).float()
+                    X.set_exchange(fm, labels2, gridK, gateK, amK)
+                    v = fm(x.to(fdt), torch.full((2 * nS,), 1000 * t, device="cuda"), posK).float()
                 x = x - (t - tp) * v
             torch.cuda.synchronize()
             t_s1 = time.time() - tsec
             occ = (dec(x.to(ddt)) > 0)
-            occ_raw = occ
-            for _ in range(a.erode):
-                occ = ~(torch.nn.functional.max_pool3d((~occ).float(), 3, 1, 1) > 0)
-            meshes_pred, n32 = {}, {}
-            hand_slat = None
-            tsec = time.time()
-            for i, p in enumerate(("hand", "obj")):
-                gv, gf = (hv_gt, hf_gt) if p == "hand" else (ov, of_)
-                o64 = occ[i, 0].cpu().numpy()
-                gc = gt_cells(gv, gf, geos[p])
-                inter = (o64 & gc).sum()
-                extra = {}
-                if a.thick_k:
-                    gk = torch.from_numpy(gc)[None, None].float()
-                    for _ in range(a.thick_k):
-                        gk = torch.nn.functional.max_pool3d(gk, 3, 1, 1)
-                    gk = gk[0, 0].numpy() > 0
-                    orw = occ_raw[i, 0].cpu().numpy()
-                    ik = (orw & gk).sum()
-                    extra = {"thick/iou": ik / max((orw | gk).sum(), 1), "thick/precision": ik / max(orw.sum(), 1),
-                             "thick/recall": ik / max(gk.sum(), 1), "thick/thin_recall": (orw & gc).sum() / max(gc.sum(), 1),
-                             "thick/n_pred": int(orw.sum())}
-                rows.append({**base, **extra, "part": p, "mode": "ss", "ss/iou": inter / max((o64 | gc).sum(), 1),
-                             "ss/precision": inter / max(o64.sum(), 1), "ss/recall": inter / max(gc.sum(), 1),
-                             "ss/n_pred": int(o64.sum()), "ss/n_gt": int(gc.sum()), "box_overlap": overlap,
-                             "exchange_on": float(gate.amax(1)[i] > 0), "inside_frac": float(gate[i].mean()),
-                             "crop_side_mm": float(geos[p]["side_mm"]), "seconds_s1": t_s1})
-                rc = {**base, "part": p, "mode": "cascade512"}
-                V, Fc = np.zeros((0, 3)), np.zeros((0, 3), np.int64)
-                try:
-                    lora.load_lora(pipe.models["shape_slat_flow_model_512"], sd512[p])
-                    d32 = torch.nn.functional.max_pool3d(occ[i:i + 1].float(), 2, 2, 0) > 0.5
-                    coords = torch.argwhere(d32)[:, [0, 2, 3, 4]].int()
-                    rc["n_coords32"] = n32[p] = int(len(coords))
-                    cl = pipe.get_proj_cond_shape(pipe.image_cond_model_shape_512, [imgs[p]], coords, **cams[p])
-                    torch.manual_seed(a.seed)
-                    slat = pipe.sample_shape_slat(cl, pipe.models["shape_slat_flow_model_512"], coords)
-                    if p == "hand":
-                        hand_slat = (slat.coords[:, 1:].cpu().numpy().astype(np.int64), slat.feats.float().cpu().numpy())
-                    mo = pipe.decode_shape_slat(slat, 512)
-                    mesh = mo[0][0] if isinstance(mo, tuple) else mo[0]
-                    V = C.grid_to_cam(mesh.vertices.float().cpu().numpy(), geos[p])
-                    Fc = mesh.faces.long().cpu().numpy()
-                    if len(Fc):
-                        ps = surface(V, Fc, 40000, 2)[0] * 1000
-                        rc.update(fs(ps, gt[p], TAUS_MM))
-                        rc.update(contact_scores(ps, gt[p], cmask[p]))
-                except Exception as e:
-                    rc["error"] = repr(e)[:300]
-                    print(f"[error] {key} {p}: {e}", flush=True)
-                meshes_pred[p] = (V, Fc)
-                rows.append(rc)
-            t_s2 = time.time() - tsec
-            tm0 = time.time()
-            # cross-part: hand stage 1 cells that land in occupied object cells
-            hc = np.argwhere(occ[HAND, 0].cpu().numpy())
-            cross = np.nan
-            if len(hc):
-                pc = C.grid_to_cam((hc + 0.5) / 64 - 0.5, geos["hand"])
-                go = np.floor((C.cam_to_grid(pc, geos["obj"]) + 0.5) * 64).astype(int)
-                ok = ((go >= 0) & (go < 64)).all(1)
-                oo = occ[OBJ, 0].cpu().numpy()
-                cross = float(oo[tuple(go[ok].T)].sum() / len(hc)) if ok.any() else 0.0
-            rs = {**base, "part": "soup", "mode": "cascade512", "cross_cells": cross, "seconds_s1": t_s1,
-                  "seconds_s2": t_s2, "box_overlap": overlap}
-            (Vh, Fh), (Vo, Fo) = meshes_pred["hand"], meshes_pred["obj"]
-            if len(Fh) and len(Fo):
-                V, Fs = np.r_[Vh, Vo], np.r_[Fh, Fo + len(Vh)]
-                rs.update(fs(surface(V, Fs, 40000, 2)[0] * 1000, np.r_[gt["hand"], gt["obj"]], TAUS_MM))
-                if not a.no_pen:
-                    hs = surface(Vh, Fh, 1000, 4)[0]
-                    rs["pen_pred_mm"], rs["pen_pred_frac"] = penetration(hs, Vo, Fo)
-            rs["seconds_metrics"] = time.time() - tm0
-            rows.append(rs)
-            if probe is not None and hand_slat is not None and str(m["side"]) == "right" and len(hand_slat[0]):
-                try:
-                    co, fe = hand_slat
-                    x = torch.from_numpy((fe.astype(np.float32) - p_mu) / p_sd)[None].cuda()
-                    cc = torch.from_numpy(co.astype(np.float32))[None].cuda()
-                    pad = torch.zeros(1, len(co), dtype=torch.bool, device="cuda")
-                    with torch.autocast("cuda", torch.bfloat16):
-                        _, sc, off = probe(x, cc * 2 + 0.5, pad)
-                    Jp = C.grid_to_cam(probe_decode(sc, off, cc, pad, torch)[0].float().cpu().numpy(), geos["hand"])
-                    Jg = z["joints"].astype(np.float64)
-                    from joint_probe import procrustes
-                    rp = {**base, "part": "hand", "mode": "probe_mano",
-                          "probe_mpjpe": float(np.linalg.norm(Jp - Jg, axis=1).mean() * 1000),
-                          "probe_pa_mpjpe": float(np.linalg.norm(procrustes(Jp, Jg) - Jg, axis=1).mean() * 1000)}
-                    perm = dexycb_to_mano_perm(mano_r, hv_gt, Jg)
-                    with torch.enable_grad():
-                        vf, jf, ik = fit_joints(mano_r, Jp[perm][None], n_starts=16, iters=800)
-                    vf = vf[0].astype(np.float64)
-                    rp.update({"ik_rms_mm": float(ik[0] * 1000),
-                               "mpjpe": float(np.linalg.norm(jf[0] - Jg[perm], axis=1).mean() * 1000)})
-                    ps = surface(vf, mano_r.faces, 40000, 2)[0] * 1000
-                    rp.update(fs(ps, gt["hand"], TAUS_MM))
-                    rp.update(contact_scores(ps, gt["hand"], cmask["hand"]))
-                    rows.append(rp)
-                    rq = {**base, "part": "soup", "mode": "probe_mano"}
-                    if len(Fo):
-                        V, Fs = np.r_[vf, Vo], np.r_[mano_r.faces, Fo + len(vf)]
-                        rq.update(fs(surface(V, Fs, 40000, 2)[0] * 1000, np.r_[gt["hand"], gt["obj"]], TAUS_MM))
-                        rq["pen_pred_mm"], rq["pen_pred_frac"] = penetration(vf, Vo, Fo)
-                    rq["pen_gt_mm"], rq["pen_gt_frac"] = penetration(vf, ov, of_)
-                    rows.append(rq)
-                    if a.save_every and done % a.save_every == 0:
-                        import trimesh
-                        trimesh.Trimesh(vf, mano_r.faces, process=False).export(out / "meshes" / f"{key}__handmano__{a.row}.ply")
-                except Exception as e:
-                    print(f"[probe error] {key}: {e!r}", flush=True)
-            if a.save_every and done % a.save_every == 0:
-                import trimesh
-                for p, (V, Fc) in meshes_pred.items():
-                    if len(Fc):
-                        trimesh.Trimesh(V, Fc, process=False).export(out / "meshes" / f"{key}__{p}__{a.row}.ply")
+            occ_all, base0 = occ, base
+            for j, seed in enumerate(seeds):
+                row_name = a.row if len(seeds) == 1 else f"{a.row}_s{seed}"
+                base = {**base0, "row": row_name, "seed": seed}
+                occ = occ_all[2 * j:2 * j + 2]
+                occ_raw = occ
+                for _ in range(a.erode):
+                    occ = ~(torch.nn.functional.max_pool3d((~occ).float(), 3, 1, 1) > 0)
+                meshes_pred, n32 = {}, {}
+                hand_slat = None
+                tsec = time.time()
+                for i, p in enumerate(("hand", "obj")):
+                    gv, gf = (hv_gt, hf_gt) if p == "hand" else (ov, of_)
+                    o64 = occ[i, 0].cpu().numpy()
+                    gc = gt_cells(gv, gf, geos[p])
+                    inter = (o64 & gc).sum()
+                    extra = {}
+                    if a.thick_k:
+                        gk = torch.from_numpy(gc)[None, None].float()
+                        for _ in range(a.thick_k):
+                            gk = torch.nn.functional.max_pool3d(gk, 3, 1, 1)
+                        gk = gk[0, 0].numpy() > 0
+                        orw = occ_raw[i, 0].cpu().numpy()
+                        ik = (orw & gk).sum()
+                        extra = {"thick/iou": ik / max((orw | gk).sum(), 1), "thick/precision": ik / max(orw.sum(), 1),
+                                 "thick/recall": ik / max(gk.sum(), 1), "thick/thin_recall": (orw & gc).sum() / max(gc.sum(), 1),
+                                 "thick/n_pred": int(orw.sum())}
+                    rows.append({**base, **extra, "part": p, "mode": "ss", "ss/iou": inter / max((o64 | gc).sum(), 1),
+                                 "ss/precision": inter / max(o64.sum(), 1), "ss/recall": inter / max(gc.sum(), 1),
+                                 "ss/n_pred": int(o64.sum()), "ss/n_gt": int(gc.sum()), "box_overlap": overlap,
+                                 "exchange_on": float(gate.amax(1)[i] > 0), "inside_frac": float(gate[i].mean()),
+                                 "crop_side_mm": float(geos[p]["side_mm"]), "seconds_s1": t_s1})
+                    rc = {**base, "part": p, "mode": "cascade512"}
+                    V, Fc = np.zeros((0, 3)), np.zeros((0, 3), np.int64)
+                    try:
+                        lora.load_lora(pipe.models["shape_slat_flow_model_512"], sd512[p])
+                        d32 = torch.nn.functional.max_pool3d(occ[i:i + 1].float(), 2, 2, 0) > 0.5
+                        coords = torch.argwhere(d32)[:, [0, 2, 3, 4]].int()
+                        rc["n_coords32"] = n32[p] = int(len(coords))
+                        cl = pipe.get_proj_cond_shape(pipe.image_cond_model_shape_512, [imgs[p]], coords, **cams[p])
+                        torch.manual_seed(seed)
+                        slat = pipe.sample_shape_slat(cl, pipe.models["shape_slat_flow_model_512"], coords)
+                        if p == "hand":
+                            hand_slat = (slat.coords[:, 1:].cpu().numpy().astype(np.int64), slat.feats.float().cpu().numpy())
+                        mo = pipe.decode_shape_slat(slat, 512)
+                        mesh = mo[0][0] if isinstance(mo, tuple) else mo[0]
+                        V = C.grid_to_cam(mesh.vertices.float().cpu().numpy(), geos[p])
+                        Fc = mesh.faces.long().cpu().numpy()
+                        if len(Fc):
+                            ps = surface(V, Fc, 40000, 2)[0] * 1000
+                            rc.update(fs(ps, gt[p], TAUS_MM))
+                            rc.update(contact_scores(ps, gt[p], cmask[p]))
+                    except Exception as e:
+                        rc["error"] = repr(e)[:300]
+                        print(f"[error] {key} {p}: {e}", flush=True)
+                    meshes_pred[p] = (V, Fc)
+                    rows.append(rc)
+                t_s2 = time.time() - tsec
+                tm0 = time.time()
+                # cross-part: hand stage 1 cells that land in occupied object cells
+                hc = np.argwhere(occ[HAND, 0].cpu().numpy())
+                cross = np.nan
+                if len(hc):
+                    pc = C.grid_to_cam((hc + 0.5) / 64 - 0.5, geos["hand"])
+                    go = np.floor((C.cam_to_grid(pc, geos["obj"]) + 0.5) * 64).astype(int)
+                    ok = ((go >= 0) & (go < 64)).all(1)
+                    oo = occ[OBJ, 0].cpu().numpy()
+                    cross = float(oo[tuple(go[ok].T)].sum() / len(hc)) if ok.any() else 0.0
+                rs = {**base, "part": "soup", "mode": "cascade512", "cross_cells": cross, "seconds_s1": t_s1,
+                      "seconds_s2": t_s2, "box_overlap": overlap}
+                (Vh, Fh), (Vo, Fo) = meshes_pred["hand"], meshes_pred["obj"]
+                if len(Fh) and len(Fo):
+                    V, Fs = np.r_[Vh, Vo], np.r_[Fh, Fo + len(Vh)]
+                    rs.update(fs(surface(V, Fs, 40000, 2)[0] * 1000, np.r_[gt["hand"], gt["obj"]], TAUS_MM))
+                    if not a.no_pen:
+                        hs = surface(Vh, Fh, 1000, 4)[0]
+                        rs["pen_pred_mm"], rs["pen_pred_frac"] = penetration(hs, Vo, Fo)
+                rs["seconds_metrics"] = time.time() - tm0
+                rows.append(rs)
+                if probe is not None and hand_slat is not None and str(m["side"]) == "right" and len(hand_slat[0]):
+                    try:
+                        co, fe = hand_slat
+                        x = torch.from_numpy((fe.astype(np.float32) - p_mu) / p_sd)[None].cuda()
+                        cc = torch.from_numpy(co.astype(np.float32))[None].cuda()
+                        pad = torch.zeros(1, len(co), dtype=torch.bool, device="cuda")
+                        with torch.autocast("cuda", torch.bfloat16):
+                            _, sc, off = probe(x, cc * 2 + 0.5, pad)
+                        Jp = C.grid_to_cam(probe_decode(sc, off, cc, pad, torch)[0].float().cpu().numpy(), geos["hand"])
+                        Jg = z["joints"].astype(np.float64)
+                        from joint_probe import procrustes
+                        rp = {**base, "part": "hand", "mode": "probe_mano",
+                              "probe_mpjpe": float(np.linalg.norm(Jp - Jg, axis=1).mean() * 1000),
+                              "probe_pa_mpjpe": float(np.linalg.norm(procrustes(Jp, Jg) - Jg, axis=1).mean() * 1000)}
+                        perm = dexycb_to_mano_perm(mano_r, hv_gt, Jg)
+                        with torch.enable_grad():
+                            vf, jf, ik = fit_joints(mano_r, Jp[perm][None], n_starts=16, iters=800)
+                        vf = vf[0].astype(np.float64)
+                        rp.update({"ik_rms_mm": float(ik[0] * 1000),
+                                   "mpjpe": float(np.linalg.norm(jf[0] - Jg[perm], axis=1).mean() * 1000)})
+                        ps = surface(vf, mano_r.faces, 40000, 2)[0] * 1000
+                        rp.update(fs(ps, gt["hand"], TAUS_MM))
+                        rp.update(contact_scores(ps, gt["hand"], cmask["hand"]))
+                        rows.append(rp)
+                        rq = {**base, "part": "soup", "mode": "probe_mano"}
+                        if len(Fo):
+                            V, Fs = np.r_[vf, Vo], np.r_[mano_r.faces, Fo + len(vf)]
+                            rq.update(fs(surface(V, Fs, 40000, 2)[0] * 1000, np.r_[gt["hand"], gt["obj"]], TAUS_MM))
+                            rq["pen_pred_mm"], rq["pen_pred_frac"] = penetration(vf, Vo, Fo)
+                        rq["pen_gt_mm"], rq["pen_gt_frac"] = penetration(vf, ov, of_)
+                        rows.append(rq)
+                        if a.save_every and done % a.save_every == 0:
+                            import trimesh
+                            trimesh.Trimesh(vf, mano_r.faces, process=False).export(out / "meshes" / f"{key}__handmano__{row_name}.ply")
+                    except Exception as e:
+                        print(f"[probe error] {key}: {e!r}", flush=True)
+                if a.save_every and done % a.save_every == 0:
+                    import trimesh
+                    for p, (V, Fc) in meshes_pred.items():
+                        if len(Fc):
+                            trimesh.Trimesh(V, Fc, process=False).export(out / "meshes" / f"{key}__{p}__{row_name}.ply")
+                if a.save_pts and len(meshes_pred["hand"][1]) and len(meshes_pred["obj"][1]):
+                    (Vh, Fh), (Vo, Fo) = meshes_pred["hand"], meshes_pred["obj"]
+                    np.savez_compressed(out / "pts" / f"{key}__{row_name}.npz",
+                                        hand=surface(Vh, Fh, a.save_pts, 5)[0].astype(np.float32),
+                                        obj=surface(Vo, Fo, 3 * a.save_pts, 6)[0].astype(np.float32))
             done += 1
             if done % 10 == 0:
                 print(f"{done}/{len(keys)}, {time.time() - t0:.0f}s", flush=True)
