@@ -4,10 +4,11 @@
 #   -> bench_${RUN}_<shard> ($SHARDS: eval_pair.py on H100, every frame's meshes saved) -> bench_${RUN}_mano (MANO fits)
 # Also starts HOISDF (sight-of-hand-eval scripts/bench/jobs/hoisdf.sh) once its verified test.zip is in S3.
 # Env: M (marker dir), RUN (pair_v1), PAIR_CKPT (S3, default the run's final EMA), EVAL_REPO (sight-of-hand-eval).
+#   H5 / O5: stage 2 (512) hand / object LoRAs (default hbox15_512 / c1box_512).
 cd "$(dirname "$0")/../../.."
 W=s3://xray-hands/work/b0/jobs; L=s3://xray-hands/work/bench/lcd_v1; SPLIT=s3://xray-hands/eval/dexycb/benchmarks/lcd_v1
 RUN=${RUN:-pair_v1}; PAIR_CKPT=${PAIR_CKPT:-$W/$RUN/out/pair/pair_final_ema0.999.pt}
-H5=$W/hbox15_512/out/shape512/lora_final_ema0.999.pt; O5=$W/c1box_512/out/shape512/lora_final_ema0.999.pt
+H5=${H5:-$W/hbox15_512/out/shape512/lora_final_ema0.999.pt}; O5=${O5:-$W/c1box_512/out/shape512/lora_final_ema0.999.pt}
 EVAL_REPO=${EVAL_REPO:-/home/user/sight-of-hand-eval}
 M=${M:?marker dir}; mkdir -p $M
 state() { aws s3 cp --quiet $W/$1/status/STATE - 2>/dev/null; }
