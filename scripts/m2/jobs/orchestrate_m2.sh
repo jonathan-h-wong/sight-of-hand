@@ -27,6 +27,8 @@ submit() {  # name script gpu-list deadline disk [KEY=VAL...]; LIGHT=1: light bo
     r=$( (if [ -n "${LIGHT:-}" ]; then export BOOT=scripts/runpod/light_gpu_bootstrap.sh; fi
           CLOUD=${CLOUD:-ALL} bash scripts/runpod/b0_submit.sh $name $js "$g" $dl $disk "$@") 2>&1)
     if echo "$r" | grep -q '"costPerHr"'; then
+      # mark it submitted now (the pod overwrites this with RUNNING once it boots), so a slow start is not resubmitted
+      echo SUBMITTED | aws s3 cp --quiet - $W/$name/status/STATE
       log "submitted $name on $g ($(echo "$r" | grep -o '"costPerHr": [0-9.]*'))"; return 0; fi
   done
   log "no capacity for $name ($gpus); retry next round"; return 1
