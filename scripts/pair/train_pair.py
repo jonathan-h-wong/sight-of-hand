@@ -2,7 +2,8 @@
 Pixal3D checkout (PX).
 
 Model   Pixal3D ss64 DiT, released weights frozen; gated LoRA (sight_of_hand.pair.gated_lora) with a hand slot
-        (--init-hand-lora: C1 hand or its box-crop retrain) and an object slot (--init-obj-lora: C1-box); a zero-init
+        (--init-hand-lora: C1 hand or its box-crop retrain) and an object slot (--init-obj-lora: C1-box), or both
+        from scratch (omit them: zero LoRA, use --lr-adapter 1e-3 as for single-part scratch training); a zero-init
         part embedding on the timestep embedding; exchange every --every-th block (sight_of_hand.pair.exchange).
 Data    one pair per frame: the hand box-crop encoding (--hand-data) and the object box-crop encoding (--obj-data),
         joined by key; crop geometry per part (--hand-geo, --obj-geo: crop records), boxes (--meta: box_hand,
@@ -310,8 +311,8 @@ def main():
     ap.add_argument("--val-hand-data", help="hand encoding root holding val/ (held-out check)")
     ap.add_argument("--val-obj-data")
     ap.add_argument("--val-amodal-dir")
-    ap.add_argument("--init-hand-lora", required=True)
-    ap.add_argument("--init-obj-lora", required=True)
+    ap.add_argument("--init-hand-lora", help="single-part LoRA for the hand slot (omit: scratch, zero LoRA)")
+    ap.add_argument("--init-obj-lora", help="single-part LoRA for the object slot (omit: scratch, zero LoRA)")
     ap.add_argument("--out", required=True)
     ap.add_argument("--steps", type=int, default=6000)
     ap.add_argument("--batch", type=int, default=8, help="pairs per step (2x samples)")
@@ -376,11 +377,13 @@ def main():
     model = getattr(models, mcfg["name"])(**mcfg["args"]).cuda()
     TB.load_released(model, TB.STAGES["ss64"]["weights"])
     GL.inject(model, a.rank, a.alpha)
-    nh = GL.load_slot(model, torch.load(a.init_hand_lora, map_location="cuda"), "hand")
-    no = GL.load_slot(model, torch.load(a.init_obj_lora, map_location="cuda"), "obj")
+    # no init LoRA = the slot starts at base Pixal3D (lora_B zero, lora_A Kaiming): training the pair from scratch
+    nh = GL.load_slot(model, torch.load(a.init_hand_lora, map_location="cuda"), "hand") if a.init_hand_lora else 0
+    no = GL.load_slot(model, torch.load(a.init_obj_lora, map_location="cuda"), "obj") if a.init_obj_lora else 0
     GL.add_part_embedding(model)
     xb = X.install(model, every=a.every, rank=a.xrank)
-    print(f"slots: hand {nh} tensors from {a.init_hand_lora}, obj {no} from {a.init_obj_lora}; exchange blocks {xb}",
+    print(f"slots: hand {nh} tensors from {a.init_hand_lora or 'scratch'}, obj {no} from {a.init_obj_lora or 'scratch'}; "
+          f"exchange blocks {xb}",
           flush=True)
     for n_, p in model.named_parameters():
         p.requires_grad = trainable(n_)

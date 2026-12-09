@@ -81,11 +81,14 @@ def apply_filters(idx, split, a):
     d_max = a.d_max if a.d_max is not None else float(np.percentile(tr.d, 99.5))
     x = idx[idx.split == split].copy()
     steps = {"total": len(x)}
-    for name, m in [("contained", x.contained),
-                    ("hand_inside", x.hand_inside_frac >= a.min_inside),
-                    ("obj_inside", x.obj_inside_frac >= a.min_inside),
-                    ("depth_range", (x.d >= d_min) & (x.d <= d_max)),
-                    ("modal_visible", (x.hand_modal_px + x.obj_modal_px) > 0)]:
+    flt = [("contained", x.contained),
+           ("hand_inside", x.hand_inside_frac >= a.min_inside),
+           ("obj_inside", x.obj_inside_frac >= a.min_inside),
+           ("depth_range", (x.d >= d_min) & (x.d <= d_max)),
+           ("modal_visible", (x.hand_modal_px + x.obj_modal_px) > 0)]
+    if getattr(a, "crop_filters_only", False):  # per-part crops: the B0 full-frame cube and wrist-depth range do not apply
+        flt = [f for f in flt if f[0] not in ("contained", "depth_range")]
+    for name, m in flt:
         x = x[m.loc[x.index]]
         steps[name] = len(x)
     return x, {"d_min": d_min, "d_max": d_max, "steps": steps}
@@ -108,7 +111,10 @@ class Meshes:
 
     def soup(self, z):
         hv = z["hand_v"].astype(np.float64)
-        V0, F0 = self.obj(int(z["ycb"]))
+        if "obj_v" in z:  # a mesh shipped with the sample (M2: GraspXL / Objaverse objects), object frame
+            V0, F0 = z["obj_v"].astype(np.float64), z["obj_f"].astype(np.int64)
+        else:
+            V0, F0 = self.obj(int(z["ycb"]))
         P = z["obj_pose"].astype(np.float64)
         ov = V0 @ P[:, :3].T + P[:, 3]
         fh = self.faces[str(z["side"])]
@@ -273,6 +279,8 @@ def main():
     ap.add_argument("--shard", default="0/1", help="i/n: encode every n-th kept sample starting at i")
     ap.add_argument("--crop-boxes", help="parquet (key, box = x0 y0 x1 y1 frame px): crop each key's part from this 2D box "
                     "(sight_of_hand.joint.boxcrop.box_crop, pad --crop-pad, oracle depth); keys without one are skipped")
+    ap.add_argument("--crop-filters-only", action="store_true",
+                    help="skip B0's full-frame cube and wrist-depth filters (crop encodes of new datasets, e.g. M2)")
     ap.add_argument("--crop-geo", help="parquet of per-key crop records (crop.to_record columns + key): use these crops "
                     "instead of the GT-vertex cube (joint flow: box-driven crops); keys without one are skipped")
     a = ap.parse_args()

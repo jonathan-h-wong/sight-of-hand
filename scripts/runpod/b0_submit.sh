@@ -12,10 +12,11 @@ cd "$(dirname "$0")/../.."
 C=s3://xray-hands/work/b0/code; J=s3://xray-hands/work/b0/jobs/$JOB
 T=$(mktemp -d)
 tar -czf $T/code.tgz --exclude=.git --exclude=__pycache__ --exclude=data --exclude=out .
-aws s3 cp --quiet $T/code.tgz $C/code_sight_of_hand.tar.gz
-aws s3 cp --quiet scripts/runpod/b0_gpu_setup.sh $C/b0_gpu_setup.sh
+# per-job code (the shared $C/code_sight_of_hand.tar.gz is read by every pod that starts: never overwrite it here)
+aws s3 cp --quiet $T/code.tgz $J/code.tgz
+aws s3 cp --quiet scripts/runpod/b0_gpu_setup.sh $J/b0_gpu_setup.sh
 aws s3 cp --quiet ${BOOT:-scripts/runpod/b0_gpu_bootstrap.sh} $J/bootstrap.sh  # BOOT: another bootstrap (light_gpu_bootstrap.sh)
 aws s3 cp --quiet "$JS" $J/job.sh
 aws s3 rm --quiet --recursive $J/status || true
 python3 scripts/runpod/launch.py gpu --name "b0-$JOB" --gpu "$GPU" --disk $DISK --bootstrap $J/bootstrap.sh \
-  --env JOB=$JOB --env DEADLINE_S=$DL ${IMAGE:+--image $IMAGE} --cloud $CLOUD --min-vcpu ${MIN_VCPU:-8} --min-mem ${MIN_MEM:-60} "${EXTRA[@]}"
+  --env JOB=$JOB --env DEADLINE_S=$DL --env CODE_TGZ=$J/code.tgz --env SETUP_SH=$J/b0_gpu_setup.sh ${IMAGE:+--image $IMAGE} --cloud $CLOUD --min-vcpu ${MIN_VCPU:-8} --min-mem ${MIN_MEM:-60} "${EXTRA[@]}"

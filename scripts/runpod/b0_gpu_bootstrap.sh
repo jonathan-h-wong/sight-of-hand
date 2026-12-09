@@ -25,10 +25,10 @@ die() {
 ( while true; do sleep 120; push; done ) &
 log "start $JOB; $(nvidia-smi --query-gpu=name,memory.total --format=csv,noheader); vCPU $(nproc); RAM $(free -g | awk '/Mem/{print $2}') GB"
 echo RUNNING > $R/status/STATE; push
-aws s3 cp --quiet s3://xray-hands/work/b0/code/b0_gpu_setup.sh $R/setup.sh && bash $R/setup.sh > $R/status/setup.log 2>&1 || die FAILED_SETUP
+aws s3 cp --quiet ${SETUP_SH:-s3://xray-hands/work/b0/code/b0_gpu_setup.sh} $R/setup.sh && bash $R/setup.sh > $R/status/setup.log 2>&1 || die FAILED_SETUP
 source /root/b0env.sh
 mkdir -p /root/.flex_gemm && aws s3 cp --quiet $FG /root/.flex_gemm/autotune_cache.json 2>/dev/null || true
-mkdir -p /root/code && aws s3 cp --quiet s3://xray-hands/work/b0/code/code_sight_of_hand.tar.gz - | tar -xzf - -C /root/code || die FAILED_CODE
+mkdir -p /root/code && aws s3 cp --quiet ${CODE_TGZ:-s3://xray-hands/work/b0/code/code_sight_of_hand.tar.gz} - | tar -xzf - -C /root/code || die FAILED_CODE
 export PYTHONPATH=/root/code:$PX:$EVAL
 log "setup ok ($ATTN_BACKEND)"; push
 aws s3 cp --quiet $J/job.sh $R/job.sh || die FAILED_JOB_FETCH

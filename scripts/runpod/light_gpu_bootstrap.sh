@@ -24,7 +24,7 @@ die() {
 ( while true; do sleep 120; push; done ) &
 log "start $JOB; $(nvidia-smi --query-gpu=name,memory.total --format=csv,noheader); vCPU $(nproc); RAM $(free -g | awk '/Mem/{print $2}') GB"
 echo RUNNING > $R/status/STATE; push
-mkdir -p /root/code && aws s3 cp --quiet s3://xray-hands/work/b0/code/code_sight_of_hand.tar.gz - | tar -xzf - -C /root/code || die FAILED_CODE
+mkdir -p /root/code && aws s3 cp --quiet ${CODE_TGZ:-s3://xray-hands/work/b0/code/code_sight_of_hand.tar.gz} - | tar -xzf - -C /root/code || die FAILED_CODE
 export PYTHONPATH=/root/code
 log "code ok"; push
 aws s3 cp --quiet $J/job.sh $R/job.sh || die FAILED_JOB_FETCH

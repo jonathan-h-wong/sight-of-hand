@@ -166,7 +166,7 @@ def evaluate(model, items, batch=16):
                     g = it["gt_am"][part]
                     if g is None:
                         continue
-                    r = {"key": q.key, "prompt": src, "part": part, "occ_bin": q.occ_bin,
+                    r = {"key": q.key, "prompt": src, "part": part, "occ_bin": q.occ_bin, "gt_box": list(g),
                          "ins_iou": box_iou(box_of(it["ins"][part]), g)}
                     for th, sfx in ((0.5, ""), (0.3, "_t03")):  # box threshold on the amodal probability
                         b = box_of(big_components(pr[c] > th))
@@ -175,6 +175,40 @@ def evaluate(model, items, batch=16):
                     rows.append(r)
     model.head.train()
     return pd.DataFrame(rows)
+
+
+def load_synth(root, limit=0):
+    """Held-out synthetic frames (scripts/m2/prep_prompted_m2.py + insid3_train_masks.py): image, INSID3 prompts,
+    GT visible masks and GT amodal boxes."""
+    root = Path(root)
+    idx = pd.concat([pd.read_parquet(f) for f in sorted(root.glob("index*.parquet"))]).drop_duplicates("key")
+    idx = idx[[(root / f"{k}_ins.png").exists() for k in idx.key]]
+    if limit:
+        idx = idx.head(limit)
+    items = []
+    for r in idx.itertuples():
+        m = np.asarray(Image.open(root / f"{r.key}.png")) > 127
+        ins = np.asarray(Image.open(root / f"{r.key}_ins.png"))[..., :2] > 127
+        occ = 1 - float(getattr(r, "hand_visible_frac", 1.0))
+        q = argparse.Namespace(key=r.key, occ_bin=OCC[int(np.searchsorted([0.1, 0.3, 0.6], occ, side="right"))])
+        items.append({"q": q, "img": np.asarray(Image.open(root / f"{r.key}.jpg").convert("RGB")),
+                      "gt_vis": {"hand": m[..., 2], "obj": m[..., 3]},
+                      "gt_am": {"hand": box_of(m[..., 0]), "obj": box_of(m[..., 1])},
+                      "ins": {"hand": big_components(ins[..., 0]), "obj": big_components(ins[..., 1])}})
+    return items
+
+
+def box_errors(df):
+    """Deployed-box error table (INSID3 prompts, probability 0.3) in sight_of_hand.joint.boxcrop's jitter format."""
+    from sight_of_hand.joint.boxcrop import box_error_stats
+    out = {}
+    for part in ("hand", "obj"):
+        d = df[(df.prompt == "insid3") & (df.part == part) & ~df.empty_t03]
+        gt = np.stack([np.asarray(b, np.float64) for b in d.gt_box])
+        st = box_error_stats(np.stack([np.asarray(b, np.float64) for b in d.box_t03]), gt)
+        out[part] = {k: (v.tolist() if hasattr(v, "tolist") else v) for k, v in st.items()}
+        out[part]["n"], out[part]["empty_frac"] = int(len(d)), float(df[(df.prompt == "insid3") & (df.part == part)].empty_t03.mean())
+    return out
 
 
 def summarize(df):
@@ -189,8 +223,8 @@ def summarize(df):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--train")
-    ap.add_argument("--val-data", required=True)
-    ap.add_argument("--insid3-masks", required=True)
+    ap.add_argument("--val-data", help="DexYCB box-test frames (prep_box_test.py); M2: a real-image transfer check")
+    ap.add_argument("--insid3-masks")
     ap.add_argument("--shots", type=int, default=5)
     ap.add_argument("--out", required=True)
     ap.add_argument("--steps", type=int, default=6000)
@@ -206,6 +240,8 @@ def main():
     ap.add_argument("--eval-only", default="")
     ap.add_argument("--prompts", default="insid3", choices=["insid3", "synthetic"],
                     help="training prompts: real INSID3 masks (<key>_ins.png) or corrupted GT visible masks")
+    ap.add_argument("--synth-val", help="held-out synthetic frames with INSID3 masks (M2): evaluated at every eval, "
+                    "and the final box errors written as jitter.json")
     ap.add_argument("--wandb", action="store_true")
     ap.add_argument("--run-name", default="prompted_amodal")
     a = ap.parse_args()
@@ -271,8 +307,11 @@ def main():
         print(f"BEST_BATCH {best}", flush=True)
         return
 
-    val = load_val(a.val_data, a.insid3_masks, a.shots, a.val_limit)
+    val = load_val(a.val_data, a.insid3_masks, a.shots, a.val_limit) if a.val_data else []
     print(f"val frames: {len(val)}", flush=True)
+    sval = load_synth(a.synth_val, a.val_limit) if a.synth_val else []
+    if sval:
+        print(f"synthetic held-out frames: {len(sval)}", flush=True)
     opt = torch.optim.AdamW(model.head.parameters(), lr=a.lr, weight_decay=0.05)
     sched = torch.optim.lr_scheduler.LambdaLR(
         opt, lambda s: min(1, (s + 1) / a.warmup) * 0.5 * (1 + math.cos(math.pi * min(1, s / a.steps))))
@@ -308,13 +347,22 @@ def main():
         if step % a.save_every == 0 or step == a.steps:
             torch.save({"head": model.head.state_dict(), "step": step, "args": vars(a)}, out / "ckpt.pt")
         if step % a.eval_every == 0 or step == a.steps:
-            df = evaluate(model, val)
-            df.to_parquet(out / f"eval_rows_{step}.parquet")
-            s, b = summarize(df)
-            print(f"== eval @ {step}\n{s.to_string()}\n{b.to_string()}", flush=True)
-            if wb:
-                wb.log({f"eval/{pr}/{pa}/{m}": float(s.loc[(pr, pa), m]) for (pr, pa) in s.index
-                        for m in ("iou", "cov10", "cov12", "cov15", "cov20")}, step=step)
+            for name, items, sfx in (("eval", val, ""), ("synth", sval, "_synth")):
+                if not items:
+                    continue
+                df = evaluate(model, items)
+                df.to_parquet(out / f"eval_rows{sfx}_{step}.parquet")
+                s, b = summarize(df)
+                print(f"== {name} @ {step}\n{s.to_string()}\n{b.to_string()}", flush=True)
+                if wb:
+                    wb.log({f"{name}/{pr}/{pa}/{m}": float(s.loc[(pr, pa), m]) for (pr, pa) in s.index
+                            for m in ("iou", "cov10", "cov12", "cov15", "cov20")}, step=step)
+                if sfx and step == a.steps:
+                    je = box_errors(df)
+                    (out / "jitter.json").write_text(json.dumps(je))
+                    print("box errors (synthetic held-out, INSID3 prompts, t 0.3):",
+                          {p: {k: je[p][k] for k in ("sd_centre", "sd_logscale", "mean_logscale", "n", "empty_frac")}
+                           for p in je}, flush=True)
     if wb:
         wb.finish()
     (out / "done.json").write_text(json.dumps({"steps": step, "minutes": (time.time() - t0) / 60}))
