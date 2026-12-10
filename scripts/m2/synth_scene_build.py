@@ -142,6 +142,48 @@ def vnoise(V, rng, amp=0.1):
 
 
 # --------------------------------------------------------------------------------------------------- scene
+GLB_UP = np.array([[1, 0, 0], [0, 0, -1], [0, 1, 0]], np.float64)
+
+
+def sleeve_colour(rng):
+    k = rng.random()
+    if k < 0.45:  # grey / black / white / navy, the common shirt colours
+        c = np.array([1, 1, 1]) * rng.choice([0.06, 0.12, 0.25, 0.45, 0.7, 0.85]) * rng.uniform(0.9, 1.1, 3)
+        return np.clip(c + (np.array([0.0, 0.03, 0.12]) if rng.random() < 0.2 else 0), 0, 1)
+    return rng.uniform(0.05, 0.9, 3)
+
+
+def add_occluder(sc, rng, C, hand_V, dparts, dV, Rb):
+    """Stand an object on the table between the camera at C and the hand, tall enough to hide part of it."""
+    hc = hand_V.mean(0)
+    u = rng.uniform(0.15, 0.45)
+    Q = hc + u * (C - hc)
+    h = (Q[2] - sc["table_z"]) * rng.uniform(0.95, 1.5)
+    if h < 0.04:
+        return False
+    ang = rng.uniform(0, 2 * np.pi)
+    Rz = np.array([[np.cos(ang), -np.sin(ang), 0], [np.sin(ang), np.cos(ang), 0], [0, 0, 1]])
+    Rd = Rz @ (GLB_UP if Rb is None else Rb)
+    dw = dV @ Rd.T
+    s = np.clip(h / max(np.ptp(dw[:, 2]), 1e-3), 0.3, 3.0)
+    if np.ptp(dw[:, :2], 0).max() * s > 0.45:
+        return False
+    Rd = s * Rd
+    dw = dV @ Rd.T
+    tdz = np.array([*(Q[:2] - dw[:, :2].mean(0)), sc["table_z"] - dw[:, 2].min()])
+    ow = dw + tdz
+    if np.linalg.norm(ow - C, axis=1).min() < 0.2:
+        return False
+    for a in [hand_V] + sc["ho"][1:] + [sc["ov"]]:  # no interpenetration with the arm / held object
+        lo, hi = ow.min(0) - 0.01, ow.max(0) + 0.01
+        if ((a >= lo) & (a <= hi)).all(1).any():
+            return False
+    for V, F, kind, kw in dparts:
+        sc["parts"].append(SR.Part(V @ Rd.T + tdz, F, "other", kind, **kw))
+    sc["others"].append(ow)
+    return True
+
+
 def build_scene(rng, hand_V, hand_F, joints, obj_parts, Ro, to, V0, F0, rest_R, rest_t, distract, hdris,
                 with_hand=True):
     """World-frame parts and plain meshes for masks. Returns dict(parts, hand, obj, occluders, table_z, centre)."""
@@ -151,13 +193,22 @@ def build_scene(rng, hand_V, hand_F, joints, obj_parts, Ro, to, V0, F0, rest_R, 
     if with_hand:
         parts.append(SR.Part(hand_V, hand_F, "hand", "vcol", vcol=np.clip(tone[None] * vnoise(hand_V, rng)[:, None],
                                                                              0, 1), spec=0.08))
-        (fa, fF), (ua, uF) = SR.make_arm(hand_V, hand_F, joints, rng)
-        sleeve = rng.random() < 0.6
-        sc = rng.uniform(0.05, 0.9, 3)
-        parts.append(SR.Part(fa, fF, "arm", "vcol", vcol=np.clip(tone[None] * vnoise(fa, rng)[:, None], 0, 1),
-                             spec=0.06))
-        parts.append(SR.Part(ua, uF, "arm", "const", color=sc if sleeve else tone, spec=0.02))
-        ho += [hand_V, fa, ua]
+        # arm: bare to the shoulder / short sleeve / long sleeve cut somewhere on the forearm (DexYCB has all three)
+        r = rng.random()
+        cut = rng.uniform(0.25, 0.95) if r > 0.65 else None
+        (fa, fF), sl, (ua, uF) = SR.make_arm(hand_V, hand_F, joints, rng, cut=cut, width=rng.uniform(0.9, 1.3),
+                                              L1=rng.uniform(0.22, 0.30), L2=rng.uniform(0.25, 0.45))
+        sc = sleeve_colour(rng)
+        atone = np.clip(tone * rng.uniform(0.92, 1.05) * rng.uniform(0.98, 1.02, 3), 0, 1)
+        parts.append(SR.Part(fa, fF, "arm", "vcol", vcol=np.clip(atone[None] * vnoise(fa, rng, rng.uniform(0.06, 0.2))
+                                                                  [:, None], 0, 1), spec=rng.uniform(0.03, 0.1)))
+        ucol = atone if r < 0.35 else sc
+        parts.append(SR.Part(ua, uF, "arm", "vcol", vcol=np.clip(ucol[None] * vnoise(ua, rng, 0.12)[:, None], 0, 1),
+                             spec=0.02))
+        if sl is not None:
+            parts.append(SR.Part(sl[0], sl[1], "arm", "vcol", vcol=np.clip(sc[None] * vnoise(sl[0], rng, 0.12)[:, None],
+                                                                          0, 1), spec=0.02))
+        ho += [hand_V, fa, ua] + ([sl[0]] if sl is not None else [])
     ov = V0 @ Ro.T + to
     gV, gF, off = [], [], 0
     for V, F, kind, kw in obj_parts:
@@ -176,10 +227,10 @@ def build_scene(rng, hand_V, hand_F, joints, obj_parts, Ro, to, V0, F0, rest_R, 
     if with_hand:
         placed.append((hand_V[:, :2].mean(0), 0.09))
     others = []
-    for dparts, dV in distract:
+    for dparts, dV, Rb, dsc in distract:
         ang = rng.uniform(0, 2 * np.pi)
         Rz = np.array([[np.cos(ang), -np.sin(ang), 0], [np.sin(ang), np.cos(ang), 0], [0, 0, 1]])
-        Rd = Rz @ np.array([[1, 0, 0], [0, 0, -1], [0, 1, 0]])  # GLB +y up -> world +z
+        Rd = dsc * (Rz @ (GLB_UP if Rb is None else Rb))  # GLB +y up -> world +z, or the held object's rest pose
         dw = dV @ Rd.T
         rad = np.ptp(dw[:, :2], 0).max() / 2 + 0.02
         for _ in range(20):
@@ -204,8 +255,9 @@ def build_scene(rng, hand_V, hand_F, joints, obj_parts, Ro, to, V0, F0, rest_R, 
     return {"parts": parts, "ov": ov, "glb": (np.concatenate(gV), np.concatenate(gF)), "centre": centre, "table_z": tz, "others": others, "ho": ho}
 
 
-def pick_camera(rng, sc, hand_V, ov, K, with_hand=True, tries=40):
-    """Camera (R, t) with the pair in frame at DexYCB-like size; None if no try passes."""
+def pick_camera(rng, sc, hand_V, ov, K, with_hand=True, tries=40, trunc=False):
+    """Camera (R, t) with the pair in frame at DexYCB-like size; None if no try passes.
+    trunc: aim off-centre so the hand runs out of the frame (30-90 % of its vertices inside)."""
     tgt = sc["centre"]
     for _ in range(tries):
         D = rng.uniform(0.55, 1.25)
@@ -218,8 +270,13 @@ def pick_camera(rng, sc, hand_V, ov, K, with_hand=True, tries=40):
         if any(np.linalg.norm(o - C, axis=1).min() < 0.3 for o in sc["others"]):
             continue
         R0, _ = SR.look_at(C, tgt)
-        off = (R0[0] * rng.uniform(-0.3, 0.3) + R0[1] * rng.uniform(-0.25, 0.25)) * D * 0.52
+        k = 1.3 if trunc else 0.3
+        off = (R0[0] * rng.uniform(-k, k) + R0[1] * rng.uniform(-k * 0.8, k * 0.8)) * D * 0.52
         R, t = SR.look_at(C, tgt + off, roll=rng.normal(0, 0.08))
+        if trunc:
+            if not (0.3 <= FB_inside(hand_V @ R.T + t, K) <= 0.9 and FB_inside(ov @ R.T + t, K) >= 0.2):
+                continue
+            return R, t
         pts = np.concatenate([hand_V, ov]) if with_hand else ov
         if FB_inside(pts @ R.T + t, K) < 0.97:
             continue
@@ -274,26 +331,48 @@ def work(job):
         dp.append(allu[int(rng.integers(len(allu)))])
         pool = [u for u in dp if u != uid]
 
-        def distractors():
+        def other(dup_p):
+            """A distractor (parts, V, rest rotation, scale): another object, or a copy of the held one (look-alike)."""
+            if rng.random() < dup_p:
+                return obj_parts, V0, Ro[0], rng.uniform(0.8, 1.2)
+            p, dv, _, dch = assets.get(pool[int(rng.integers(len(pool)))])
+            if dch > cfg["max_chamfer"]:
+                raise ValueError("bad distractor")
+            return p, dv, None, 1.0
+
+        def distractors(aug):
             n = int(rng.choice([0, 1, 2, 3, 4], p=[0.1, 0.25, 0.3, 0.2, 0.15]))
             out = []
-            for u in rng.choice(pool, size=min(n, len(pool)), replace=False):
+            for _ in range(n):
                 try:
-                    p, dv, _, dch = assets.get(u)
-                    if dch <= cfg["max_chamfer"]:
-                        out.append((p, dv))
+                    out.append(other(0.0))
                 except Exception:
                     pass
+            if aug and rng.random() < cfg["p_dup"]:  # a look-alike: INSID3 prompts it now and then
+                out.insert(0, other(1.0))
             return out
 
-        def shoot(f, with_hand=True, need_vis=0.0):
+        def shoot(f, with_hand=True, need_vis=0.0, aug=True):
             for _ in range(4):
-                sc = build_scene(rng, Vh[f], hF, Jh[f], obj_parts, Ro[f], to[f], V0, F0, Ro[0], to[0], distractors(),
+                ds = distractors(aug)
+                sc = build_scene(rng, Vh[f], hF, Jh[f], obj_parts, Ro[f], to[f], V0, F0, Ro[0], to[0], ds,
                                  _W["hdris"], with_hand)
-                cam = pick_camera(rng, sc, Vh[f], sc["ov"], K, with_hand)
+                trunc = aug and with_hand and rng.random() < cfg["p_trunc"]
+                cam = pick_camera(rng, sc, Vh[f], sc["ov"], K, with_hand, tries=80 if trunc else 40, trunc=trunc)
                 if cam is None:
                     continue
                 R, t = cam
+                occ = False
+                if aug and with_hand and rng.random() < cfg["p_occ"]:
+                    for _ in range(6):
+                        try:
+                            if add_occluder(sc, rng, -R.T @ t, Vh[f], *other(0.25)[:3]):
+                                occ = True
+                                break
+                        except Exception:
+                            pass
+                flags = {"aug_trunc": bool(trunc), "aug_occluder": occ,
+                         "aug_dup": bool(ds and ds[0][0] is obj_parts)}
                 hv, ovc = Vh[f] @ R.T + t, sc["ov"] @ R.T + t
                 ms = masks(sc, hv, hF, R, t, K, with_hand)
                 vis = {p: float(ms[f"{p}_modal"].sum() / max(ms[f"{p}_amodal"].sum(), 1)) for p in ("hand", "obj")
@@ -302,7 +381,7 @@ def work(job):
                     continue
                 env = SR.Env(pick_hdri(rng), rng)
                 img = SR.degrade(SR.render(sc["parts"], env, K, R, t, H, W, ss=cfg["ss"], rng=rng), rng)
-                return img, ms, vis, R, t, hv, ovc
+                return img, ms, vis, R, t, hv, ovc, flags
             return None
 
         samples = []
@@ -311,7 +390,7 @@ def work(job):
             got = shoot(f)
             if got is None:
                 continue
-            img, ms, vis, R, t, hv, ovc = got
+            img, ms, vis, R, t, hv, ovc, flags = got
             jv = Jh[f] @ R.T + t
             lab = np.zeros((H, W), np.uint8)
             lab[ms["hand_modal"]] = 1
@@ -324,14 +403,14 @@ def work(job):
                                 obj_pose=np.c_[R @ Ro[f], R @ to[f] + t].astype(np.float32), obj_v=V0.astype(np.float32),
                                 obj_f=F0.astype(np.int32), K=K, side="right", uid=uid)
             am = np.stack([ms["hand_amodal"], ms["obj_amodal"], ms["hand_modal"], ms["obj_modal"]], -1)
-            row = make_row(key, uid, clip, f, split, r, hv, jv, ovc, K, am, img, ch)
+            row = {**make_row(key, uid, clip, f, split, r, hv, jv, ovc, K, am, img, ch), **flags}
             samples.append((row, {".jpg": jb.getvalue(), ".png": FB.png(lab), ".npz": nb.getvalue(),
                                   ".am.png": FB.png((am * 255).astype(np.uint8), "RGBA")}))
         refs = []
         for i in range(cfg["refs"] * 3):  # frame 0: the hand is still >= 60 mm away
             if len(refs) >= cfg["refs"]:
                 break
-            got = shoot(0, need_vis=0.9)
+            got = shoot(0, need_vis=0.9, aug=False)
             if got is None:
                 continue
             img, ms = got[0], got[1]
@@ -388,6 +467,9 @@ def main():
     ap.add_argument("--max-chamfer", type=float, default=0.03)
     ap.add_argument("--dpool", type=int, default=24, help="distractor objects each worker keeps loaded")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--p-dup", type=float, default=0.3, help="frames with a copy of the held object as a distractor")
+    ap.add_argument("--p-trunc", type=float, default=0.15, help="frames with the hand running out of the image")
+    ap.add_argument("--p-occ", type=float, default=0.25, help="frames with an object between the camera and the hand")
     ap.add_argument("--split", default="", help="only clips of this split")
     ap.add_argument("--tag", default="", help="part tag for shards / parts (default p<part index>)")
     ap.add_argument("--clip-timeout", type=int, default=1200, help="stop waiting (and write what is done) after this")
@@ -415,7 +497,7 @@ def main():
         jobs = jobs[:a.limit]
     print(f"part {a.part}: {len(jobs)} clips, {sum(len(j[3]) for j in jobs)} images", flush=True)
     paths = obj_paths()
-    cfg = {"dpool": a.dpool, "refs": a.refs, "ss": a.ss, "max_chamfer": a.max_chamfer, "seed": a.seed, "hdri": a.hdri}
+    cfg = {"p_dup": a.p_dup, "p_trunc": a.p_trunc, "p_occ": a.p_occ, "dpool": a.dpool, "refs": a.refs, "ss": a.ss, "max_chamfer": a.max_chamfer, "seed": a.seed, "hdri": a.hdri}
     tag = a.tag or f"p{pi}"
     store = FB.Store(a.out, tag)
     rows, refrows, stats = [], [], []

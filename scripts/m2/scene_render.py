@@ -211,8 +211,11 @@ def frustum(rings, segs=28):
     return V, np.asarray(F, np.int64)
 
 
-def make_arm(hand_V, hand_F, joints, rng, up=np.array([0, 0, 1.0])):
-    """Forearm + upper arm (world frame) attached at MANO's wrist opening. Returns (forearm (V,F), upper (V,F))."""
+def make_arm(hand_V, hand_F, joints, rng, up=np.array([0, 0, 1.0]), cut=None, width=1.0, L1=None, L2=None):
+    """Forearm + upper arm (world frame) attached at MANO's wrist opening.
+    cut: None (one forearm piece) or a fraction of the forearm from the wrist where a sleeve starts; width scales the
+    radii; L1 / L2 forearm / upper-arm lengths (m). Returns (forearm_skin (V,F), forearm_sleeve (V,F) or None,
+    upper (V,F))."""
     loop = hand_V[boundary_loop(hand_F)]
     c0 = loop.mean(0)
     X = loop - c0
@@ -223,22 +226,28 @@ def make_arm(hand_V, hand_F, joints, rng, up=np.array([0, 0, 1.0])):
     d = d / np.linalg.norm(d)
     ra = max(np.abs(X @ a).max(), 0.02) * 1.03
     rb = max(np.abs(X @ b).max(), 0.015) * 1.03
-    L1 = rng.uniform(0.22, 0.28)
+    L1 = rng.uniform(0.22, 0.28) if L1 is None else L1
     start = c0 - d * 0.012  # overlap the wrist so the opening is covered
-    rings = []
-    for s, g in ((0.0, 1.0), (0.3, 1.06), (0.65, 1.2), (1.0, 1.28)):
-        rings.append((start + d * (s * (L1 + 0.012)), a, b, ra * g, rb * g * (1 + 0.25 * s)))
+    prof = lambda s: (1.0 + (width - 1.0) * min(s / 0.3, 1.0)) * np.interp(s, [0, 0.3, 0.65, 1.0], [1.0, 1.06, 1.2, 1.28])
+    ring = lambda s, g=1.0: (start + d * (s * (L1 + 0.012)), a, b, ra * prof(s) * g, rb * prof(s) * g * (1 + 0.25 * s))
+    if cut is None:
+        skin_p, sleeve = frustum([ring(s) for s in (0.0, 0.3, 0.65, 1.0)]), None
+    else:
+        ss = [s for s in (0.0, 0.3, 0.65) if s < cut] + [cut]
+        skin_p = frustum([ring(s) for s in ss])
+        g = rng.uniform(1.12, 1.3)  # a sleeve stands off the skin
+        sleeve = frustum([ring(cut - 0.01, g)] + [ring(s, g) for s in (0.65, 1.0) if s > cut])
     elbow = start + d * (L1 + 0.012)
     d2 = d + up * rng.uniform(0.4, 1.6) + rng.normal(0, 0.3, 3)
     d2 = d2 / np.linalg.norm(d2)
     a2 = np.cross(d2, b)
     a2 = a2 / max(np.linalg.norm(a2), 1e-9)
     b2 = np.cross(a2, d2)
-    L2 = rng.uniform(0.25, 0.32)
-    r2 = max(ra, rb) * 1.3
+    L2 = rng.uniform(0.25, 0.32) if L2 is None else L2
+    r2 = max(ra, rb) * 1.3 * width * (1.2 if cut is not None else 1.0)
     upper = [(elbow - d2 * 0.02, a2, b2, r2, r2 * 0.95), (elbow + d2 * L2 * 0.5, a2, b2, r2 * 1.1, r2),
              (elbow + d2 * L2, a2, b2, r2 * 1.2, r2 * 1.1)]
-    return frustum(rings), frustum(upper)
+    return skin_p, sleeve, frustum(upper)
 
 
 def look_at(C, target, up=np.array([0, 0, 1.0]), roll=0.0):
