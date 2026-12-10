@@ -23,7 +23,7 @@ submit() {
   done
   log "no capacity for $name; retry next round"; return 1
 }
-LIGHT="NVIDIA RTX A5000|NVIDIA RTX A4500|NVIDIA L40S|NVIDIA RTX 4000 Ada Generation|NVIDIA RTX A6000"
+LIGHT="NVIDIA L40S|NVIDIA RTX A6000|NVIDIA RTX A5000|NVIDIA RTX A4500|NVIDIA RTX 4000 Ada Generation|NVIDIA RTX A6000"
 while true; do
   if ! aws s3 ls $D/index.parquet > /dev/null 2>&1 && done_ m2sc_build_val && aws s3 ls $D/parts/clips_p0.parquet > /dev/null 2>&1 \
       && aws s3 ls $D/parts/clips_p1.parquet > /dev/null 2>&1; then

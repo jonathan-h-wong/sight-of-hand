@@ -15,7 +15,7 @@ for t in $(aws s3 ls $SRC/ | awk '/val_part_.*\.tar/{print $4}'); do aws s3 cp -
 echo "train $(ls $W/pa/train | grep -c _ins.png) val $(ls $W/pa/val | grep -c _ins.png)"
 A="--train $W/pa/train --val-data $W/data --insid3-masks $W/insid3_masks --synth-val $W/pa/val --workers ${WORKERS:-16} --prompts insid3"
 python3 scripts/insid3/train_prompted.py $A --out $W/bench --bench ${BENCH:-16,32,48} | tee $OUT/bench.txt
-BS=$(grep BEST_BATCH $OUT/bench.txt | awk '{print $2}')
+BS=$(grep BEST_BATCH $OUT/bench.txt | awk '{print $2}'); BS=${BS:-16}  # the bench can die at its largest batch (OOM) before printing
 STEPS=$(( ${SAMPLES:-192000} / BS ))
 python3 scripts/insid3/train_prompted.py $A --out $OUT/run --batch $BS --steps $STEPS --eval-every $(( STEPS / 4 )) \
   --save-every 500 --wandb --run-name ${RUN_NAME:-m2v0_prompted_amodal} ${ARGS:-}
