@@ -20,4 +20,4 @@ print(len(ind), "indoor +", min(100, len(rest)))
 PY
 xargs -P 16 -I{} aws s3 cp --quiet s3://xray-hands/raw/polyhaven/hdri_2k/{} /workspace/hdri/{} < /workspace/hdri_pick.txt
 python3 scripts/m2/synth_scene_build.py --out ${DEST:-s3://xray-hands/train/m2_scene_v2} --part ${PART:-0/1} \
-  --hdri /workspace/hdri --workers ${WORKERS:-$(( $(nproc) - 2 ))} --mano-dir $D/mano/mano_v1_2/models ${LIMIT:+--limit $LIMIT} ${SPLIT:+--split $SPLIT} ${TAG:+--tag $TAG}
+  --hdri /workspace/hdri --workers ${WORKERS:-$(( $(nproc) - 2 ))} --mano-dir $D/mano/mano_v1_2/models ${LIMIT:+--limit $LIMIT} ${SPLIT:+--split $SPLIT} ${TAG:+--tag $TAG} --seed ${SEED:-0} ${ARGS:-}
