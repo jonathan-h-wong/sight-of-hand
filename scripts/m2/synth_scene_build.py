@@ -30,6 +30,7 @@ import os
 import sys
 import time
 import zlib
+from collections import namedtuple
 from multiprocessing import get_context
 from pathlib import Path
 
@@ -63,7 +64,7 @@ def obj_paths():
 class Assets:
     """Per-worker cache: uid -> (glb parts aligned to object_mesh.obj's frame, V_obj, F_obj, chamfer)."""
 
-    def __init__(self, paths, clip_of, cap=40):
+    def __init__(self, paths, clip_of, cap=28):
         self.paths, self.clip_of, self.cap, self.c = paths, clip_of, cap, {}
 
     def get(self, uid):
@@ -315,9 +316,6 @@ def work(job):
             lab = np.zeros((H, W), np.uint8)
             lab[ms["hand_modal"]] = 1
             lab[ms["obj_modal"]] = 2
-            d = float(jv[0, 2])
-            geo = G.frame_geometry(K, H, W, d)
-            g = G.cam_to_grid(np.concatenate([hv, ovc]), d, geo["L_n"])
             key = f"{clip}_f{f:02d}_s{len(samples)}"
             jb = io.BytesIO()
             Image.fromarray(img).save(jb, "JPEG", quality=int(rng.integers(80, 96)))
@@ -326,19 +324,7 @@ def work(job):
                                 obj_pose=np.c_[R @ Ro[f], R @ to[f] + t].astype(np.float32), obj_v=V0.astype(np.float32),
                                 obj_f=F0.astype(np.int32), K=K, side="right", uid=uid)
             am = np.stack([ms["hand_amodal"], ms["obj_amodal"], ms["hand_modal"], ms["obj_modal"]], -1)
-            row = {"key": key, "uid": uid, "clip": clip, "seq": clip, "frame": f, "split": split, "kind": r.kind,
-                   "grasp_obj": uid, "side": "right", "min_sd_mm": float(r.min_sd_mm), "pen_max_mm": float(r.pen_max_mm),
-                   "contact": r.kind == "contact", "d": d, "S": geo["S"], "pad_x": geo["pad_x"], "pad_y": geo["pad_y"],
-                   "fx": geo["fx"], "fy": geo["fy"], "camera_angle_x": geo["camera_angle_x"], "L_n": geo["L_n"],
-                   "g_absmax": float(np.abs(g).max()), "contained": G.contained(g, 2.0 / 1024),
-                   "hand_inside_frac": FB_inside(hv, K), "obj_inside_frac": FB_inside(ovc, K),
-                   "hand_modal_px": int(ms["hand_modal"].sum()), "obj_modal_px": int(ms["obj_modal"].sum()),
-                   "hand_visible_frac": vis["hand"], "obj_visible_frac": vis["obj"],
-                   "obj_occluded_by_hand_frac": float((ms["obj_amodal"] & ms["hand_modal"]).sum()
-                                                      / max(ms["obj_amodal"].sum(), 1)),
-                   "gt_box_hand": _box(ms["hand_amodal"]), "gt_box_obj": _box(ms["obj_amodal"]),
-                   "hand_px": float(np.ptp((hv @ K.T)[:, :2] / hv[:, 2:3], axis=0).max()),
-                   "rgb_mean": float(img.mean()), "glb_chamfer": ch}
+            row = make_row(key, uid, clip, f, split, r, hv, jv, ovc, K, am, img, ch)
             samples.append((row, {".jpg": jb.getvalue(), ".png": FB.png(lab), ".npz": nb.getvalue(),
                                   ".am.png": FB.png((am * 255).astype(np.uint8), "RGBA")}))
         refs = []
@@ -367,6 +353,26 @@ def _box(m):
     ys, xs = np.nonzero(m)
     return [float(xs.min()), float(ys.min()), float(xs.max() + 1), float(ys.max() + 1)] if len(xs) else None
 
+def make_row(key, uid, clip, f, split, r, hv, jv, ovc, K, am, img, ch):
+    """One index row (shared by the render path and --recover, which rebuilds it from a shard sample).
+    r: kind, min_sd_mm, pen_max_mm; am: H x W x 4 bool (amodal hand, amodal obj, visible hand, visible obj)."""
+    ha, oa, hm, om = (am[..., i] for i in range(4))
+    d = float(jv[0, 2])
+    geo = G.frame_geometry(K, H, W, d)
+    g = G.cam_to_grid(np.concatenate([hv, ovc]), d, geo["L_n"])
+    return {"key": key, "uid": uid, "clip": clip, "seq": clip, "frame": f, "split": split, "kind": r.kind,
+            "grasp_obj": uid, "side": "right", "min_sd_mm": float(r.min_sd_mm), "pen_max_mm": float(r.pen_max_mm),
+            "contact": r.kind == "contact", "d": d, "S": geo["S"], "pad_x": geo["pad_x"], "pad_y": geo["pad_y"],
+            "fx": geo["fx"], "fy": geo["fy"], "camera_angle_x": geo["camera_angle_x"], "L_n": geo["L_n"],
+            "g_absmax": float(np.abs(g).max()), "contained": G.contained(g, 2.0 / 1024),
+            "hand_inside_frac": FB_inside(hv, K), "obj_inside_frac": FB_inside(ovc, K),
+            "hand_modal_px": int(hm.sum()), "obj_modal_px": int(om.sum()),
+            "hand_visible_frac": float(hm.sum() / max(ha.sum(), 1)), "obj_visible_frac": float(om.sum() / max(oa.sum(), 1)),
+            "obj_occluded_by_hand_frac": float((oa & hm).sum() / max(oa.sum(), 1)),
+            "gt_box_hand": _box(ha), "gt_box_obj": _box(oa),
+            "hand_px": float(np.ptp((hv @ K.T)[:, :2] / hv[:, 2:3], axis=0).max()),
+            "rgb_mean": float(img.mean()), "glb_chamfer": ch}
+
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -382,10 +388,17 @@ def main():
     ap.add_argument("--max-chamfer", type=float, default=0.03)
     ap.add_argument("--dpool", type=int, default=24, help="distractor objects each worker keeps loaded")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--split", default="", help="only clips of this split")
+    ap.add_argument("--tag", default="", help="part tag for shards / parts (default p<part index>)")
+    ap.add_argument("--clip-timeout", type=int, default=1200, help="stop waiting (and write what is done) after this")
     ap.add_argument("--merge", action="store_true")
+    ap.add_argument("--recover", default="", help="tags (p0,p1) of a build that died before writing its parts: rebuild "
+                    "them from the shard / refs tars it uploaded")
     a = ap.parse_args()
     if a.merge:
         return FB.merge(a.out)
+    if a.recover:
+        return recover(a)
     t0 = time.time()
     src = a.src.rstrip("/")
     idx = pd.read_parquet(io.BytesIO(rd_s3(f"{src}/index.parquet"))) if src.startswith("s3://") \
@@ -395,16 +408,28 @@ def main():
     jobs = [(c, g.uid.iloc[0], g.split.iloc[0], g[["frame", "kind", "min_sd_mm", "pen_max_mm"]])
             for c, g in idx.groupby("clip", sort=True)]
     pi, pn = map(int, a.part.split("/"))
+    if a.split:
+        jobs = [j for j in jobs if j[2] == a.split]
     jobs = jobs[pi::pn]
     if a.limit:
         jobs = jobs[:a.limit]
     print(f"part {a.part}: {len(jobs)} clips, {sum(len(j[3]) for j in jobs)} images", flush=True)
     paths = obj_paths()
     cfg = {"dpool": a.dpool, "refs": a.refs, "ss": a.ss, "max_chamfer": a.max_chamfer, "seed": a.seed, "hdri": a.hdri}
-    store = FB.Store(a.out, f"p{pi}")
+    tag = a.tag or f"p{pi}"
+    store = FB.Store(a.out, tag)
     rows, refrows, stats = [], [], []
-    with get_context("spawn").Pool(a.workers, initializer=_winit, initargs=(a.mano_dir, cfg, paths, clip_of, pool)) as P:
-        for n, (samples, refs, st) in enumerate(P.imap_unordered(work, jobs, chunksize=1), 1):
+    # maxtasksperchild: a fresh worker every 40 clips keeps the asset cache and heap in check (v2's first run filled 64
+    # GB, a worker died and imap waited forever); the timeout writes what is done if that happens anyway
+    with get_context("spawn").Pool(a.workers, initializer=_winit, initargs=(a.mano_dir, cfg, paths, clip_of, pool),
+                                   maxtasksperchild=40) as P:
+        it = P.imap_unordered(work, jobs, chunksize=1)
+        for n in range(1, len(jobs) + 1):
+            try:
+                samples, refs, st = it.next(timeout=a.clip_timeout)
+            except Exception as e:  # multiprocessing.TimeoutError
+                print(f"[stall] no clip finished in {a.clip_timeout}s ({e!r}); writing the {n - 1} done", flush=True)
+                break
             stats.append(st)
             if samples is None:
                 print(f"[error] {st}", flush=True)
@@ -419,13 +444,88 @@ def main():
                       f"{sum('error' in s for s in stats)} errors, {el:.0f}s, ETA {(len(jobs) - n) * el / n / 60:.0f} min",
                       flush=True)
     store.finish()
-    FB.write_table(a.out, f"parts/index_p{pi}.parquet", pd.DataFrame(rows))
-    FB.write_table(a.out, f"parts/refs_p{pi}.parquet", pd.DataFrame(refrows))
-    FB.write_table(a.out, f"parts/clips_p{pi}.parquet", pd.DataFrame(stats))
+    FB.write_table(a.out, f"parts/index_{tag}.parquet", pd.DataFrame(rows))
+    FB.write_table(a.out, f"parts/refs_{tag}.parquet", pd.DataFrame(refrows))
+    FB.write_table(a.out, f"parts/clips_{tag}.parquet", pd.DataFrame(stats))
     err = sum("error" in s for s in stats)
     print(f"done: {len(rows)} images from {len(jobs)} clips, {err} errors, {time.time() - t0:.0f}s", flush=True)
     if err > max(10, 0.03 * len(jobs)):
         raise SystemExit(f"{err} clips failed")
+
+
+Rw = namedtuple("Rw", "kind min_sd_mm pen_max_mm")  # the v1 index's per-frame audit, as work() gets it
+
+
+def _recover_tar(args):
+    """Index rows (or refs rows) of one uploaded tar."""
+    import tarfile
+    from PIL import Image
+    out, rel, v1 = args
+    bk, pre = out[5:].split("/", 1)
+    import boto3
+    body = boto3.client("s3").get_object(Bucket=bk, Key=f"{pre.rstrip('/')}/{rel}")["Body"]
+    name = Path(rel).name
+    groups = {}
+    with tarfile.open(fileobj=body, mode="r|") as tf:
+        for m in tf:
+            f = tf.extractfile(m)
+            if f is None:
+                continue
+            base = m.name.split("/")[-1]
+            k, ext = (base.split("_hand.png")[0], "_hand.png") if base.endswith("_hand.png") else \
+                (base.split("_obj.png")[0], "_obj.png") if base.endswith("_obj.png") else \
+                (base[:-7], ".am.png") if base.endswith(".am.png") else (base.rsplit(".", 1)[0], "." + base.rsplit(".", 1)[1])
+            groups.setdefault(k, {})[ext] = f.read()
+    rows = []
+    for k, b in groups.items():
+        if name.startswith("refs_"):
+            clip, i = k.rsplit("_r", 1)
+            rows.append({"key": k, "cls": None, "shot": int(i), "clip": clip, "split": name.split("_")[1], "tar": name})
+            continue
+        z = np.load(io.BytesIO(b[".npz"]), allow_pickle=False)
+        clip, f = k.rsplit("_f", 1)[0], int(k.rsplit("_f", 1)[1].split("_s")[0])
+        r = v1.get((clip, f))
+        if r is None:
+            continue
+        pose = z["obj_pose"].astype(np.float64)
+        ovc = z["obj_v"].astype(np.float64) @ pose[:, :3].T + pose[:, 3]
+        am = np.asarray(Image.open(io.BytesIO(b[".am.png"]))) > 127
+        img = np.asarray(Image.open(io.BytesIO(b[".jpg"])).convert("RGB"))
+        row = make_row(k, str(z["uid"]), clip, f, name.split("_")[0], r, z["hand_v"].astype(np.float64),
+                       z["joints"].astype(np.float64), ovc, z["K"], am, img, float("nan"))
+        rows.append({**row, "shard": name})
+    return rows
+
+
+def recover(a):
+    """Rebuild parts/{index,refs,clips}_<tag>.parquet from the tars a dead build uploaded (its open shards are lost)."""
+    import boto3
+    src = a.src.rstrip("/")
+    idx = pd.read_parquet(io.BytesIO(rd_s3(f"{src}/index.parquet")))
+    v1 = {(c, int(f)): Rw(k, s, p) for c, f, k, s, p in idx[["clip", "frame", "kind", "min_sd_mm", "pen_max_mm"]].itertuples(index=False)}
+    uid_of = idx.groupby("clip").uid.first().to_dict()
+    bk, pre = a.out[5:].split("/", 1)
+    s3 = boto3.client("s3")
+    for tag in a.recover.split(","):
+        rels = []
+        for sub in ("shards", "refs"):
+            for o in s3.get_paginator("list_objects_v2").paginate(Bucket=bk, Prefix=f"{pre.rstrip('/')}/{sub}/"):
+                rels += [f"{sub}/{Path(x['Key']).name}" for x in o.get("Contents", []) if f"_{tag}_" in Path(x["Key"]).name]
+        print(f"{tag}: {len(rels)} tars", flush=True)
+        with get_context("spawn").Pool(min(a.workers, len(rels))) as P:
+            got = P.map(_recover_tar, [(a.out, r, v1) for r in rels], chunksize=1)
+        rows = [x for rel, g in zip(rels, got) if rel.startswith("shards") for x in g]
+        refrows = [x for rel, g in zip(rels, got) if rel.startswith("refs") for x in g]
+        for x in refrows:
+            x["cls"] = uid_of[x["clip"]]
+        ix, rf = pd.DataFrame(rows), pd.DataFrame(refrows)
+        st = ix.groupby(["clip", "uid", "split"]).size().rename("n_samples").reset_index()
+        st["n_refs"] = st.clip.map(rf.groupby("clip").size()).fillna(0).astype(int)
+        st["recovered"] = True
+        FB.write_table(a.out, f"parts/index_{tag}.parquet", ix)
+        FB.write_table(a.out, f"parts/refs_{tag}.parquet", rf[["key", "cls", "shot", "clip", "split", "tar"]])
+        FB.write_table(a.out, f"parts/clips_{tag}.parquet", st)
+        print(f"{tag}: {len(ix)} images ({ix.clip.nunique()} clips), {len(rf)} refs", flush=True)
 
 
 if __name__ == "__main__":
