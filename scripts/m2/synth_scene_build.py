@@ -355,10 +355,22 @@ def work(job):
         def shoot(f, with_hand=True, need_vis=0.0, aug=True):
             for _ in range(4):
                 ds = distractors(aug)
-                sc = build_scene(rng, Vh[f], hF, Jh[f], obj_parts, Ro[f], to[f], V0, F0, Ro[0], to[0], ds,
+                # far: the hand pulled back 15-40 cm from the object along the approach (DexYCB's first frames have
+                # the hand entering, well away from anything); such frames are flagged and not for stage 1 / 2
+                far = aug and with_hand and rng.random() < cfg["p_far"]
+                dv = np.zeros(3)
+                if far:
+                    a = (Vh[f].mean(0) - (V0 @ Ro[f].T + to[f]).mean(0))[:2]
+                    a = a / np.linalg.norm(a) if np.linalg.norm(a) > 1e-3 else rng.normal(0, 1, 2)
+                    a = a / np.linalg.norm(a)
+                    th = rng.normal(0, 0.4)
+                    a = np.array([[np.cos(th), -np.sin(th)], [np.sin(th), np.cos(th)]]) @ a
+                    dv = np.array([*(a * rng.uniform(0.15, 0.4)), rng.uniform(0.0, 0.12)])
+                Vf, Jf = Vh[f] + dv, Jh[f] + dv
+                sc = build_scene(rng, Vf, hF, Jf, obj_parts, Ro[f], to[f], V0, F0, Ro[0], to[0], ds,
                                  _W["hdris"], with_hand)
                 trunc = aug and with_hand and rng.random() < cfg["p_trunc"]
-                cam = pick_camera(rng, sc, Vh[f], sc["ov"], K, with_hand, tries=80 if trunc else 40, trunc=trunc)
+                cam = pick_camera(rng, sc, Vf, sc["ov"], K, with_hand, tries=80 if trunc else 40, trunc=trunc)
                 if cam is None:
                     continue
                 R, t = cam
@@ -366,14 +378,15 @@ def work(job):
                 if aug and with_hand and rng.random() < cfg["p_occ"]:
                     for _ in range(6):
                         try:
-                            if add_occluder(sc, rng, -R.T @ t, Vh[f], *other(0.25)[:3]):
+                            if add_occluder(sc, rng, -R.T @ t, Vf, *other(0.25)[:3]):
                                 occ = True
                                 break
                         except Exception:
                             pass
                 flags = {"aug_trunc": bool(trunc), "aug_occluder": occ,
-                         "aug_dup": bool(ds and ds[0][0] is obj_parts)}
-                hv, ovc = Vh[f] @ R.T + t, sc["ov"] @ R.T + t
+                         "aug_dup": bool(ds and ds[0][0] is obj_parts), "aug_far": bool(far),
+                         "aug_far_m": float(np.linalg.norm(dv))}
+                hv, ovc = Vf @ R.T + t, sc["ov"] @ R.T + t
                 ms = masks(sc, hv, hF, R, t, K, with_hand)
                 vis = {p: float(ms[f"{p}_modal"].sum() / max(ms[f"{p}_amodal"].sum(), 1)) for p in ("hand", "obj")
                        if f"{p}_amodal" in ms}
@@ -381,7 +394,7 @@ def work(job):
                     continue
                 env = SR.Env(pick_hdri(rng), rng)
                 img = SR.degrade(SR.render(sc["parts"], env, K, R, t, H, W, ss=cfg["ss"], rng=rng), rng)
-                return img, ms, vis, R, t, hv, ovc, flags
+                return img, ms, vis, R, t, hv, ovc, flags, Jf
             return None
 
         samples = []
@@ -390,8 +403,8 @@ def work(job):
             got = shoot(f)
             if got is None:
                 continue
-            img, ms, vis, R, t, hv, ovc, flags = got
-            jv = Jh[f] @ R.T + t
+            img, ms, vis, R, t, hv, ovc, flags, Jf = got
+            jv = Jf @ R.T + t
             lab = np.zeros((H, W), np.uint8)
             lab[ms["hand_modal"]] = 1
             lab[ms["obj_modal"]] = 2
@@ -469,6 +482,7 @@ def main():
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--p-dup", type=float, default=0.3, help="frames with a copy of the held object as a distractor")
     ap.add_argument("--p-trunc", type=float, default=0.15, help="frames with the hand running out of the image")
+    ap.add_argument("--p-far", type=float, default=0.0, help="frames with the hand pulled 15-40 cm back from the object")
     ap.add_argument("--p-occ", type=float, default=0.25, help="frames with an object between the camera and the hand")
     ap.add_argument("--split", default="", help="only clips of this split")
     ap.add_argument("--tag", default="", help="part tag for shards / parts (default p<part index>)")
@@ -497,7 +511,7 @@ def main():
         jobs = jobs[:a.limit]
     print(f"part {a.part}: {len(jobs)} clips, {sum(len(j[3]) for j in jobs)} images", flush=True)
     paths = obj_paths()
-    cfg = {"p_dup": a.p_dup, "p_trunc": a.p_trunc, "p_occ": a.p_occ, "dpool": a.dpool, "refs": a.refs, "ss": a.ss, "max_chamfer": a.max_chamfer, "seed": a.seed, "hdri": a.hdri}
+    cfg = {"p_far": a.p_far, "p_dup": a.p_dup, "p_trunc": a.p_trunc, "p_occ": a.p_occ, "dpool": a.dpool, "refs": a.refs, "ss": a.ss, "max_chamfer": a.max_chamfer, "seed": a.seed, "hdri": a.hdri}
     tag = a.tag or f"p{pi}"
     store = FB.Store(a.out, tag)
     rows, refrows, stats = [], [], []
