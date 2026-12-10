@@ -8,6 +8,7 @@ from amodal_from_insid3 import big_components
 from box_test import box_of
 from sight_of_hand.amodal_net.prompted import PromptedAmodalNet
 V = Path(sys.argv[1]); D = V / "dex"; M = V / "masks"
+import os; LABEL = os.environ.get("LABEL", "m2v0")
 W_IN, H_IN, W_OUT, H_OUT = 1024, 768, 256, 192
 ev = pd.read_parquet(V / "m2.parquet"); ev = ev[ev.prompt == "insid3"]
 keys = [l.strip() for l in open(V / "keys.txt")]
@@ -42,7 +43,7 @@ for k in keys:
             draw_box(t, box_of(big_components(prob[c] > 0.3)), col, 3); draw_box(t, gt[p], (255, 255, 255), 1)
         tiles.append(t)
     e = ev[ev.key == k].set_index("part").iou_t03
-    lab = [f"INSID3 masks (red hand, blue obj) + GT amodal boxes", f"synthetic head m2v0: box IoU hand {e.get('hand', np.nan):.2f} obj {e.get('obj', np.nan):.2f}", "real-trained head v2 (M1)"]
+    lab = [f"INSID3 masks (red hand, blue obj) + GT amodal boxes", f"synthetic head {LABEL}: box IoU hand {e.get('hand', np.nan):.2f} obj {e.get('obj', np.nan):.2f}", "real-trained head v2 (M1)"]
     for t, l in zip(tiles, lab):
         cv2.rectangle(t, (0, 0), (W, 24), (0, 0, 0), -1); cv2.putText(t, l, (6, 17), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1, cv2.LINE_AA)
     rows.append(np.concatenate(tiles, 1)); print(k, dict(e.round(2)), flush=True)
