@@ -520,12 +520,12 @@ def recover(a):
             x["cls"] = uid_of[x["clip"]]
         ix, rf = pd.DataFrame(rows), pd.DataFrame(refrows)
         st = ix.groupby(["clip", "uid", "split"]).size().rename("n_samples").reset_index()
-        st["n_refs"] = st.clip.map(rf.groupby("clip").size()).fillna(0).astype(int)
+        st["n_refs"] = st["clip"].map(rf.groupby("clip").size()).fillna(0).astype(int)
         st["recovered"] = True
         FB.write_table(a.out, f"parts/index_{tag}.parquet", ix)
         FB.write_table(a.out, f"parts/refs_{tag}.parquet", rf[["key", "cls", "shot", "clip", "split", "tar"]])
         FB.write_table(a.out, f"parts/clips_{tag}.parquet", st)
-        print(f"{tag}: {len(ix)} images ({ix.clip.nunique()} clips), {len(rf)} refs", flush=True)
+        print(f"{tag}: {len(ix)} images ({ix['clip'].nunique()} clips), {len(rf)} refs", flush=True)
 
 
 if __name__ == "__main__":
