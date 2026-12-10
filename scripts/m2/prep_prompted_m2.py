@@ -58,6 +58,8 @@ def read_tar(src, rel):
 
 
 def hdri_list(d):
+    if not d:  # --as-is
+        return []
     return sorted(str(p) for p in Path(d).glob("*.hdr"))
 
 
@@ -119,10 +121,13 @@ def do_shard(job):
         rgb = np.asarray(Image.open(io.BytesIO(f["jpg"])).convert("RGB"))
         lab = np.asarray(Image.open(io.BytesIO(f["png"])))
         am = np.asarray(Image.open(io.BytesIO(f["am.png"])))
-        im = composite(rgb, lab > 0, rng, hdris)
-        y0 = window((am[..., 0] > 127) | (am[..., 1] > 127), rng)
-        cv2.imwrite(str(out / f"{k}.jpg"), cv2.cvtColor(im[y0:y0 + HO], cv2.COLOR_RGB2BGR), [cv2.IMWRITE_JPEG_QUALITY, 95])
-        Image.fromarray(am[y0:y0 + HO], "RGBA").save(out / f"{k}.png")
+        if hdris:  # v1 (ForeHOI renders): composite over an HDRI, 4:3 window
+            im = composite(rgb, lab > 0, rng, hdris)
+            y0, h = window((am[..., 0] > 127) | (am[..., 1] > 127), rng), HO
+        else:  # --as-is (scene renders, already full frames with a background)
+            im, y0, h = rgb, 0, rgb.shape[0]
+        cv2.imwrite(str(out / f"{k}.jpg"), cv2.cvtColor(im[y0:y0 + h], cv2.COLOR_RGB2BGR), [cv2.IMWRITE_JPEG_QUALITY, 95])
+        Image.fromarray(am[y0:y0 + h], "RGBA").save(out / f"{k}.png")
         n += 1
     return shard, n
 
@@ -149,11 +154,14 @@ def do_refs(job):
         rgb = np.asarray(Image.open(io.BytesIO(f[".jpg"])).convert("RGB"))
         mh = np.asarray(Image.open(io.BytesIO(f["_hand.png"]))) > 127
         mo = np.asarray(Image.open(io.BytesIO(f["_obj.png"]))) > 127
-        im = composite(rgb, mh | mo, rng, hdris)
-        y0 = window(mo, rng)
-        cv2.imwrite(str(out / f"{k}.jpg"), cv2.cvtColor(im[y0:y0 + HO], cv2.COLOR_RGB2BGR), [cv2.IMWRITE_JPEG_QUALITY, 95])
-        Image.fromarray((mh[y0:y0 + HO] * 255).astype(np.uint8)).save(out / f"{k}_hand.png")
-        Image.fromarray((mo[y0:y0 + HO] * 255).astype(np.uint8)).save(out / f"{k}_obj.png")
+        if hdris:
+            im = composite(rgb, mh | mo, rng, hdris)
+            y0, h = window(mo, rng), HO
+        else:
+            im, y0, h = rgb, 0, rgb.shape[0]
+        cv2.imwrite(str(out / f"{k}.jpg"), cv2.cvtColor(im[y0:y0 + h], cv2.COLOR_RGB2BGR), [cv2.IMWRITE_JPEG_QUALITY, 95])
+        Image.fromarray((mh[y0:y0 + h] * 255).astype(np.uint8)).save(out / f"{k}_hand.png")
+        Image.fromarray((mo[y0:y0 + h] * 255).astype(np.uint8)).save(out / f"{k}_obj.png")
     return tarname, len(got)
 
 
@@ -162,7 +170,9 @@ def main():
     ap.add_argument("--src", required=True)
     ap.add_argument("--split", default="train")
     ap.add_argument("--max-frames", type=int, default=30000)
-    ap.add_argument("--hdri", required=True, help="dir of Poly Haven .hdr files")
+    ap.add_argument("--hdri", default="", help="dir of Poly Haven .hdr files (v1 composites); empty = --as-is")
+    ap.add_argument("--as-is", action="store_true", help="frames already have backgrounds and full framing "
+                    "(scene renders, synth_scene_build.py): no composite, no window")
     ap.add_argument("--out", required=True)
     ap.add_argument("--refs-out", required=True)
     ap.add_argument("--hand-shots", type=int, default=5)
@@ -170,6 +180,8 @@ def main():
     ap.add_argument("--workers", type=int, default=os.cpu_count())
     ap.add_argument("--seed", type=int, default=0)
     a = ap.parse_args()
+    if a.as_is:
+        a.hdri = ""
     idx = read_table(a.src, "index.parquet")
     refs = read_table(a.src, "refs.parquet")
     x = idx[(idx.split == a.split) & (idx.hand_modal_px > 0) & (idx.obj_modal_px > 0) & idx.uid.isin(set(refs.cls))]
@@ -187,8 +199,8 @@ def main():
         for sh, n in ex.map(do_shard, jobs):
             print(f"{sh}: {n}", flush=True)
     ok = [k for k in x.key if (out / f"{k}.jpg").exists()]
-    x[x.key.isin(ok)][["key", "uid", "grasp_obj", "clip", "view", "frame", "kind", "hand_visible_frac",
-                       "obj_occluded_by_hand_frac"]].to_parquet(out / f"index_part{pi}.parquet")
+    cols = ["key", "uid", "grasp_obj", "clip", "view", "frame", "kind", "hand_visible_frac", "obj_occluded_by_hand_frac"]
+    x[x.key.isin(ok)][[c for c in cols if c in x]].to_parquet(out / f"index_part{pi}.parquet")
     # references: every object in this part's frames, plus the fixed hand shots
     r = refs[refs.cls.isin(set(x.uid))].copy()
     hand_src = refs[refs.split == a.split].drop_duplicates("cls").sort_values("key").iloc[::97].head(a.hand_shots)

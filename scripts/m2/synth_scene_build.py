@@ -1,0 +1,432 @@
+"""M2 synthetic set v2: ForeHOI scenes re-rendered at DexYCB framing (scripts/m2/scene_render.py), B0 sample layout.
+
+Why: the v1 set used ForeHOI's own renders, close-ups (the hand fills half the image) with no forearm, one object and a
+black background; the prompted amodal head trained on them did not transfer (DexYCB box IoU 0.24 / 0.28 vs 0.81 /
+0.78 for v2). Here the same ForeHOI frames (the m2_forehoi_v1 index: clip, frame, kind, penetration audit) are
+rebuilt from scene data:
+  camera     640 x 480, f 615 (DexYCB-like), 0.45-1.1 m from the hand-object centre, elevation 15-70 deg, the pair
+             anywhere in the frame; the hand ends up about 60-140 px across (DexYCB val: 60-130, 5-95 %)
+  forearm    + upper arm from MANO's wrist (skin, optional sleeve); labelled as nothing (DexYCB masks are MANO only)
+  objects    the Objaverse GLB (texture) of the held object; 0-4 distractor objects (other train/val objects of the
+             same split, their GraspXL scale) standing on a table; a table plane with a tiled texture
+  world      Poly Haven HDRI panorama behind, its sun and ambient for shading, shadows
+One image per index row (a new camera each). GraspXL's world is z-up (objects lift along +z); the table sits at the
+held object's lowest point at frame 0, lowered if the hand or forearm would pass through it.
+
+Per image (shard tar, B0 names, as forehoi_build.py): <key>.jpg, <key>.png (label 1 hand, 2 object, visible), <key>.npz
+(hand_v, joints, obj_pose, obj_v, obj_f, K (640 x 480), side, uid), <key>.am.png (amodal hand, amodal object, visible
+hand, visible object). Refs (INSID3): per clip --refs scenes at frame 0 (hand still >= 60 mm away) from new cameras
+with object and hand both >= 90 % visible: refs/<clip>_r<i>.jpg, _hand.png, _obj.png.
+
+    python synth_scene_build.py --src s3://xray-hands/train/m2_forehoi_v1 --out s3://xray-hands/train/m2_scene_v2 \
+        --hdri /workspace/hdri --part 0/4 --workers 30
+    python synth_scene_build.py --out s3://xray-hands/train/m2_scene_v2 --merge
+"""
+import argparse
+import gzip
+import io
+import json
+import os
+import sys
+import time
+import zlib
+from multiprocessing import get_context
+from pathlib import Path
+
+for _v in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+    os.environ.setdefault(_v, "1")
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(HERE.parents[1]))
+import numpy as np  # noqa: E402
+import pandas as pd  # noqa: E402
+
+import forehoi_build as FB  # noqa: E402
+import scene_render as SR  # noqa: E402
+from sight_of_hand.b0 import geometry as G  # noqa: E402
+
+H, W, FOC = 480, 640, 615.0
+OBJV = "https://huggingface.co/datasets/allenai/objaverse/resolve/main"
+_W = {}
+
+
+def rd_s3(uri):
+    import boto3
+    bk, key = uri[5:].split("/", 1)
+    return boto3.client("s3").get_object(Bucket=bk, Key=key)["Body"].read()
+
+
+def obj_paths():
+    return json.loads(gzip.decompress(FB.fetch(f"{OBJV}/object-paths.json.gz")))
+
+
+class Assets:
+    """Per-worker cache: uid -> (glb parts aligned to object_mesh.obj's frame, V_obj, F_obj, chamfer)."""
+
+    def __init__(self, paths, clip_of, cap=40):
+        self.paths, self.clip_of, self.cap, self.c = paths, clip_of, cap, {}
+
+    def get(self, uid):
+        if uid in self.c:
+            return self.c[uid]
+        import trimesh
+        om = trimesh.load(io.BytesIO(FB.fetch(f"{FB.HF}/{self.clip_of[uid]}/object_mesh.obj")), file_type="obj",
+                          process=False, force="mesh")
+        V0, F0 = np.asarray(om.vertices, np.float64), np.asarray(om.faces, np.int64)
+        parts = SR.load_glb(FB.fetch(f"{OBJV}/{self.paths[uid]}"))
+        if not parts:
+            raise RuntimeError(f"empty glb {uid}")
+        s, cg, co, ch = SR.align_glb(parts, V0)
+        parts = [((V - cg) * s + co, F, k, kw) for V, F, k, kw in parts]
+        if len(self.c) >= self.cap:
+            self.c.pop(next(iter(self.c)))
+        self.c[uid] = (parts, V0, F0, ch)
+        return self.c[uid]
+
+
+def _winit(mano_dir, cfg, paths, clip_of, pool_uids):
+    from hoiaudit.sources import common
+    common.MANO_DIR = Path(mano_dir)
+    _W.update(mano=common.mano("right", False), cfg=cfg, assets=Assets(paths, clip_of), pool=pool_uids,
+              hdris=sorted(str(p) for p in Path(cfg["hdri"]).glob("*.hdr")), indoor=_indoor(cfg["hdri"]))
+
+
+def _indoor(d):
+    names = set((HERE / "polyhaven_indoor.txt").read_text().split())
+    return sorted(str(p) for p in Path(d).glob("*.hdr") if p.name.rsplit("_", 1)[0] in names)
+
+
+def pick_hdri(rng):
+    """Mostly indoor panoramas (DexYCB, HO3D and most hand-object footage are indoors)."""
+    pool = _W["indoor"] if _W["indoor"] and rng.random() < 0.8 else _W["hdris"]
+    return pool[int(rng.integers(len(pool)))]
+
+
+# --------------------------------------------------------------------------------------------------- textures
+def table_texture(rng, hdris):
+    import cv2
+    k = rng.random()
+    n = 256
+    if k < 0.4:  # dark cloth (DexYCB's black table cover)
+        base = rng.uniform(0.03, 0.14) * np.array([1, 1, 1]) * rng.uniform(0.9, 1.1, 3)
+        noise = cv2.GaussianBlur(rng.normal(0, 1, (n, n)).astype(np.float32), (0, 0), 1.2)[..., None]
+        img = base * (1 + 0.25 * noise)
+    elif k < 0.7:  # wood-like stripes
+        base = np.array([rng.uniform(0.35, 0.75), rng.uniform(0.22, 0.5), rng.uniform(0.1, 0.3)])
+        x = np.linspace(0, rng.uniform(8, 30), n)[None, :] + cv2.GaussianBlur(
+            rng.normal(0, 1, (n, n)).astype(np.float32), (0, 0), 6) * 3
+        img = base * (0.8 + 0.2 * np.sin(x)[..., None])
+    elif k < 0.85:  # plain colour
+        img = np.ones((n, n, 3)) * rng.uniform(0.15, 0.9, 3)
+    else:  # a patch of a photo (tone-mapped HDRI)
+        hdr = cv2.imread(hdris[int(rng.integers(len(hdris)))], cv2.IMREAD_ANYDEPTH | cv2.IMREAD_COLOR)[..., ::-1]
+        hdr = hdr / max(float(np.median(hdr)), 1e-6) * 0.25
+        y, x = int(rng.integers(hdr.shape[0] // 2, hdr.shape[0] - n)), int(rng.integers(0, hdr.shape[1] - n))
+        img = SR.lin_to_srgb(hdr[y:y + n, x:x + n] / (1 + hdr[y:y + n, x:x + n]))
+    return np.clip(img, 0, 1).astype(np.float32)
+
+
+def skin(rng):
+    c = SR.SKIN[int(rng.integers(len(SR.SKIN)))] * rng.uniform(0.94, 1.06) * rng.uniform(0.97, 1.03, 3)
+    return np.clip(c, 0, 1)
+
+
+def vnoise(V, rng, amp=0.1):
+    """Smooth multiplicative albedo variation (blotches at a few cm plus finer mottling)."""
+    out = np.ones(len(V))
+    for sc, a in ((30, amp), (120, amp * 0.5)):
+        f = rng.normal(0, sc, (3, 4))
+        out += a * np.sin(V @ f + rng.uniform(0, 2 * np.pi, 4)).mean(1)
+    return out
+
+
+# --------------------------------------------------------------------------------------------------- scene
+def build_scene(rng, hand_V, hand_F, joints, obj_parts, Ro, to, V0, F0, rest_R, rest_t, distract, hdris,
+                with_hand=True):
+    """World-frame parts and plain meshes for masks. Returns dict(parts, hand, obj, occluders, table_z, centre)."""
+    parts = []
+    tone = skin(rng)
+    ho = []
+    if with_hand:
+        parts.append(SR.Part(hand_V, hand_F, "hand", "vcol", vcol=np.clip(tone[None] * vnoise(hand_V, rng)[:, None],
+                                                                             0, 1), spec=0.08))
+        (fa, fF), (ua, uF) = SR.make_arm(hand_V, hand_F, joints, rng)
+        sleeve = rng.random() < 0.6
+        sc = rng.uniform(0.05, 0.9, 3)
+        parts.append(SR.Part(fa, fF, "arm", "vcol", vcol=np.clip(tone[None] * vnoise(fa, rng)[:, None], 0, 1),
+                             spec=0.06))
+        parts.append(SR.Part(ua, uF, "arm", "const", color=sc if sleeve else tone, spec=0.02))
+        ho += [hand_V, fa, ua]
+    ov = V0 @ Ro.T + to
+    gV, gF, off = [], [], 0
+    for V, F, kind, kw in obj_parts:
+        parts.append(SR.Part(V @ Ro.T + to, F, "obj", kind, **kw))
+        gV.append(V @ Ro.T + to)
+        gF.append(F + off)
+        off += len(V)
+    rest = V0 @ rest_R.T + rest_t
+    tz = rest[:, 2].min()
+    if with_hand:
+        low = min(hand_V[:, 2].min(), fa[:, 2].min())
+        tz = min(tz, low - 0.003)
+    centre = np.concatenate([hand_V, ov]).mean(0) if with_hand else ov.mean(0)
+    # distractors on the table
+    placed = [(ov[:, :2].mean(0), np.ptp(ov[:, :2], 0).max() / 2 + 0.03)]
+    if with_hand:
+        placed.append((hand_V[:, :2].mean(0), 0.09))
+    others = []
+    for dparts, dV in distract:
+        ang = rng.uniform(0, 2 * np.pi)
+        Rz = np.array([[np.cos(ang), -np.sin(ang), 0], [np.sin(ang), np.cos(ang), 0], [0, 0, 1]])
+        Rd = Rz @ np.array([[1, 0, 0], [0, 0, -1], [0, 1, 0]])  # GLB +y up -> world +z
+        dw = dV @ Rd.T
+        rad = np.ptp(dw[:, :2], 0).max() / 2 + 0.02
+        for _ in range(20):
+            r, th = rng.uniform(0.12, 0.5), rng.uniform(0, 2 * np.pi)
+            xy = placed[0][0] + r * np.array([np.cos(th), np.sin(th)])
+            if all(np.linalg.norm(xy - c) > rad + cr for c, cr in placed):
+                tdz = np.array([*(xy - dw[:, :2].mean(0)), tz - dw[:, 2].min()])
+                for V, F, kind, kw in dparts:
+                    parts.append(SR.Part(V @ Rd.T + tdz, F, "other", kind, **kw))
+                others.append(dV @ Rd.T + tdz)
+                placed.append((xy, rad))
+                break
+    # table
+    cx, cy = placed[0][0] + rng.uniform(-0.15, 0.15, 2)
+    sx, sy = rng.uniform(1.0, 1.8), rng.uniform(0.7, 1.3)
+    tile = rng.uniform(0.25, 0.7)
+    TV = np.array([[cx - sx / 2, cy - sy / 2, tz], [cx + sx / 2, cy - sy / 2, tz], [cx + sx / 2, cy + sy / 2, tz],
+                   [cx - sx / 2, cy + sy / 2, tz]])
+    TF = np.array([[0, 1, 2], [0, 2, 3]])
+    parts.append(SR.Part(TV, TF, "table", "tex", uv=TV[:, :2] / tile, image=table_texture(rng, hdris), spec=0.03,
+                         smooth=False))
+    return {"parts": parts, "ov": ov, "glb": (np.concatenate(gV), np.concatenate(gF)), "centre": centre, "table_z": tz, "others": others, "ho": ho}
+
+
+def pick_camera(rng, sc, hand_V, ov, K, with_hand=True, tries=40):
+    """Camera (R, t) with the pair in frame at DexYCB-like size; None if no try passes."""
+    tgt = sc["centre"]
+    for _ in range(tries):
+        D = rng.uniform(0.55, 1.25)
+        el, az = np.deg2rad(rng.uniform(15, 70)), rng.uniform(0, 2 * np.pi)
+        C = tgt + D * np.array([np.cos(az) * np.cos(el), np.sin(az) * np.cos(el), np.sin(el)])
+        if C[2] < sc["table_z"] + 0.1:
+            continue
+        if with_hand and any(np.linalg.norm(a - C, axis=1).min() < 0.25 for a in sc["ho"][1:]):
+            continue  # forearm / upper arm right in front of the lens
+        if any(np.linalg.norm(o - C, axis=1).min() < 0.3 for o in sc["others"]):
+            continue
+        R0, _ = SR.look_at(C, tgt)
+        off = (R0[0] * rng.uniform(-0.3, 0.3) + R0[1] * rng.uniform(-0.25, 0.25)) * D * 0.52
+        R, t = SR.look_at(C, tgt + off, roll=rng.normal(0, 0.08))
+        pts = np.concatenate([hand_V, ov]) if with_hand else ov
+        if FB_inside(pts @ R.T + t, K) < 0.97:
+            continue
+        return R, t
+    return None
+
+
+def FB_inside(Vc, K):
+    z = Vc[:, 2]
+    uv = (Vc @ K.T)[:, :2] / np.maximum(z[:, None], 1e-6)
+    return float(((z > 1e-2) & (uv[:, 0] >= 0) & (uv[:, 0] < W) & (uv[:, 1] >= 0) & (uv[:, 1] < H)).mean())
+
+
+def masks(sc, hand_cam, hand_F, R, t, K, with_hand=True):
+    """Visible / amodal masks on the rendered geometry (the GLB for the held object, not object_mesh.obj)."""
+    from sight_of_hand.amodal import raycast
+    gV, gF = sc["glb"]
+    meshes = ([(hand_cam, hand_F)] if with_hand else [(None, np.zeros((0, 3), int))]) + [(gV @ R.T + t, gF)]
+    for p in sc["parts"]:
+        if p.name in ("arm", "other", "table"):
+            meshes.append((p.V @ R.T + t, p.F))
+    return raycast.render(meshes, K, H, W, {"hand": 0, "obj": 1} if with_hand else {"obj": 1})
+
+
+def work(job):
+    import cv2
+    from PIL import Image
+    clip, uid, split, rows = job
+    cfg, mano, assets = _W["cfg"], _W["mano"], _W["assets"]
+    t0 = time.time()
+    try:
+        md = np.load(io.BytesIO(FB.fetch(f"{FB.HF}/{clip}/metadata.npy")), allow_pickle=True).item()
+        obj_parts, V0, F0, ch = assets.get(uid)
+        if ch > cfg["max_chamfer"]:
+            raise RuntimeError(f"GLB does not match object_mesh.obj (chamfer {ch:.3f} of the diagonal)")
+        h = md["right_hand"]
+        o = md[[k for k in md if k != "right_hand"][0]]
+        NF = FB.NF
+        Vh = mano(np.zeros(10), h["rot"][:NF].astype(np.float64), h["pose"][:NF].astype(np.float64),
+                  h["trans"][:NF].astype(np.float64))
+        Jh = np.einsum("jv,nvc->njc", mano.J_regressor, Vh)
+        Ro = FB.rodrigues(o["rot"][:NF])
+        to = np.asarray(o["trans"][:NF], np.float64)
+        hF = np.asarray(mano.faces, np.int64)
+        rng = np.random.default_rng(zlib.crc32(clip.encode()) + cfg["seed"])
+        K = np.array([[FOC, 0, W / 2], [0, FOC, H / 2], [0, 0, 1.0]])
+        dp = _W.setdefault("dpool", {}).setdefault(split, [])  # this worker's distractors: rotate one per clip, so a
+        allu = _W["pool"][split]                                # clip costs about one extra download, not ten
+        while len(dp) < cfg["dpool"]:
+            dp.append(allu[int(rng.integers(len(allu)))])
+        dp.pop(0)
+        dp.append(allu[int(rng.integers(len(allu)))])
+        pool = [u for u in dp if u != uid]
+
+        def distractors():
+            n = int(rng.choice([0, 1, 2, 3, 4], p=[0.1, 0.25, 0.3, 0.2, 0.15]))
+            out = []
+            for u in rng.choice(pool, size=min(n, len(pool)), replace=False):
+                try:
+                    p, dv, _, dch = assets.get(u)
+                    if dch <= cfg["max_chamfer"]:
+                        out.append((p, dv))
+                except Exception:
+                    pass
+            return out
+
+        def shoot(f, with_hand=True, need_vis=0.0):
+            for _ in range(4):
+                sc = build_scene(rng, Vh[f], hF, Jh[f], obj_parts, Ro[f], to[f], V0, F0, Ro[0], to[0], distractors(),
+                                 _W["hdris"], with_hand)
+                cam = pick_camera(rng, sc, Vh[f], sc["ov"], K, with_hand)
+                if cam is None:
+                    continue
+                R, t = cam
+                hv, ovc = Vh[f] @ R.T + t, sc["ov"] @ R.T + t
+                ms = masks(sc, hv, hF, R, t, K, with_hand)
+                vis = {p: float(ms[f"{p}_modal"].sum() / max(ms[f"{p}_amodal"].sum(), 1)) for p in ("hand", "obj")
+                       if f"{p}_amodal" in ms}
+                if min(vis.values()) < need_vis or ms["obj_modal"].sum() < 30 or (with_hand and ms["hand_modal"].sum() < 30):
+                    continue
+                env = SR.Env(pick_hdri(rng), rng)
+                img = SR.degrade(SR.render(sc["parts"], env, K, R, t, H, W, ss=cfg["ss"], rng=rng), rng)
+                return img, ms, vis, R, t, hv, ovc
+            return None
+
+        samples = []
+        for r in rows.itertuples():
+            f = int(r.frame)
+            got = shoot(f)
+            if got is None:
+                continue
+            img, ms, vis, R, t, hv, ovc = got
+            jv = Jh[f] @ R.T + t
+            lab = np.zeros((H, W), np.uint8)
+            lab[ms["hand_modal"]] = 1
+            lab[ms["obj_modal"]] = 2
+            d = float(jv[0, 2])
+            geo = G.frame_geometry(K, H, W, d)
+            g = G.cam_to_grid(np.concatenate([hv, ovc]), d, geo["L_n"])
+            key = f"{clip}_f{f:02d}_s{len(samples)}"
+            jb = io.BytesIO()
+            Image.fromarray(img).save(jb, "JPEG", quality=int(rng.integers(80, 96)))
+            nb = io.BytesIO()
+            np.savez_compressed(nb, hand_v=hv.astype(np.float32), joints=jv.astype(np.float32),
+                                obj_pose=np.c_[R @ Ro[f], R @ to[f] + t].astype(np.float32), obj_v=V0.astype(np.float32),
+                                obj_f=F0.astype(np.int32), K=K, side="right", uid=uid)
+            am = np.stack([ms["hand_amodal"], ms["obj_amodal"], ms["hand_modal"], ms["obj_modal"]], -1)
+            row = {"key": key, "uid": uid, "clip": clip, "seq": clip, "frame": f, "split": split, "kind": r.kind,
+                   "grasp_obj": uid, "side": "right", "min_sd_mm": float(r.min_sd_mm), "pen_max_mm": float(r.pen_max_mm),
+                   "contact": r.kind == "contact", "d": d, "S": geo["S"], "pad_x": geo["pad_x"], "pad_y": geo["pad_y"],
+                   "fx": geo["fx"], "fy": geo["fy"], "camera_angle_x": geo["camera_angle_x"], "L_n": geo["L_n"],
+                   "g_absmax": float(np.abs(g).max()), "contained": G.contained(g, 2.0 / 1024),
+                   "hand_inside_frac": FB_inside(hv, K), "obj_inside_frac": FB_inside(ovc, K),
+                   "hand_modal_px": int(ms["hand_modal"].sum()), "obj_modal_px": int(ms["obj_modal"].sum()),
+                   "hand_visible_frac": vis["hand"], "obj_visible_frac": vis["obj"],
+                   "obj_occluded_by_hand_frac": float((ms["obj_amodal"] & ms["hand_modal"]).sum()
+                                                      / max(ms["obj_amodal"].sum(), 1)),
+                   "gt_box_hand": _box(ms["hand_amodal"]), "gt_box_obj": _box(ms["obj_amodal"]),
+                   "hand_px": float(np.ptp((hv @ K.T)[:, :2] / hv[:, 2:3], axis=0).max()),
+                   "rgb_mean": float(img.mean()), "glb_chamfer": ch}
+            samples.append((row, {".jpg": jb.getvalue(), ".png": FB.png(lab), ".npz": nb.getvalue(),
+                                  ".am.png": FB.png((am * 255).astype(np.uint8), "RGBA")}))
+        refs = []
+        for i in range(cfg["refs"] * 3):  # frame 0: the hand is still >= 60 mm away
+            if len(refs) >= cfg["refs"]:
+                break
+            got = shoot(0, need_vis=0.9)
+            if got is None:
+                continue
+            img, ms = got[0], got[1]
+            jb = io.BytesIO()
+            Image.fromarray(img).save(jb, "JPEG", quality=92)
+            rk = f"{clip}_r{len(refs)}"
+            refs.append(({"key": rk, "cls": uid, "shot": len(refs), "clip": clip, "split": split},
+                         {".jpg": jb.getvalue(), "_hand.png": FB.png((ms["hand_modal"] * 255).astype(np.uint8)),
+                          "_obj.png": FB.png((ms["obj_modal"] * 255).astype(np.uint8))}))
+        st = {"uid": uid, "clip": clip, "split": split, "n_samples": len(samples), "n_refs": len(refs),
+              "glb_chamfer": ch, "t_total": time.time() - t0}
+        return samples, refs, st
+    except Exception as e:
+        import traceback
+        return None, None, {"uid": uid, "clip": clip, "split": split, "error": (repr(e) + traceback.format_exc()[-300:])[:600]}
+
+
+def _box(m):
+    ys, xs = np.nonzero(m)
+    return [float(xs.min()), float(ys.min()), float(xs.max() + 1), float(ys.max() + 1)] if len(xs) else None
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--src", default="s3://xray-hands/train/m2_forehoi_v1", help="v1 set: its index picks the frames")
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--hdri", default="/workspace/hdri")
+    ap.add_argument("--mano-dir", default="/workspace/data/mano/mano_v1_2/models")
+    ap.add_argument("--part", default="0/1")
+    ap.add_argument("--limit", type=int, default=0)
+    ap.add_argument("--workers", type=int, default=16)
+    ap.add_argument("--refs", type=int, default=5)
+    ap.add_argument("--ss", type=int, default=2)
+    ap.add_argument("--max-chamfer", type=float, default=0.03)
+    ap.add_argument("--dpool", type=int, default=24, help="distractor objects each worker keeps loaded")
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--merge", action="store_true")
+    a = ap.parse_args()
+    if a.merge:
+        return FB.merge(a.out)
+    t0 = time.time()
+    src = a.src.rstrip("/")
+    idx = pd.read_parquet(io.BytesIO(rd_s3(f"{src}/index.parquet"))) if src.startswith("s3://") \
+        else pd.read_parquet(f"{src}/index.parquet")
+    clip_of = idx.groupby("uid").clip.first().to_dict()
+    pool = {s: sorted(g.uid.unique()) for s, g in idx.groupby("split")}
+    jobs = [(c, g.uid.iloc[0], g.split.iloc[0], g[["frame", "kind", "min_sd_mm", "pen_max_mm"]])
+            for c, g in idx.groupby("clip", sort=True)]
+    pi, pn = map(int, a.part.split("/"))
+    jobs = jobs[pi::pn]
+    if a.limit:
+        jobs = jobs[:a.limit]
+    print(f"part {a.part}: {len(jobs)} clips, {sum(len(j[3]) for j in jobs)} images", flush=True)
+    paths = obj_paths()
+    cfg = {"dpool": a.dpool, "refs": a.refs, "ss": a.ss, "max_chamfer": a.max_chamfer, "seed": a.seed, "hdri": a.hdri}
+    store = FB.Store(a.out, f"p{pi}")
+    rows, refrows, stats = [], [], []
+    with get_context("spawn").Pool(a.workers, initializer=_winit, initargs=(a.mano_dir, cfg, paths, clip_of, pool)) as P:
+        for n, (samples, refs, st) in enumerate(P.imap_unordered(work, jobs, chunksize=1), 1):
+            stats.append(st)
+            if samples is None:
+                print(f"[error] {st}", flush=True)
+                continue
+            for row, blobs in samples:
+                rows.append({**row, "shard": store.add(row["split"], row["key"], blobs)})
+            for row, blobs in refs:
+                refrows.append({**row, "tar": store.add(f"refs_{row['split']}", f"refs/{row['key']}", blobs)})
+            if n % 25 == 0 or n == len(jobs):
+                el = time.time() - t0
+                print(f"{n}/{len(jobs)} clips, {len(rows)} images, {len(refrows)} refs, "
+                      f"{sum('error' in s for s in stats)} errors, {el:.0f}s, ETA {(len(jobs) - n) * el / n / 60:.0f} min",
+                      flush=True)
+    store.finish()
+    FB.write_table(a.out, f"parts/index_p{pi}.parquet", pd.DataFrame(rows))
+    FB.write_table(a.out, f"parts/refs_p{pi}.parquet", pd.DataFrame(refrows))
+    FB.write_table(a.out, f"parts/clips_p{pi}.parquet", pd.DataFrame(stats))
+    err = sum("error" in s for s in stats)
+    print(f"done: {len(rows)} images from {len(jobs)} clips, {err} errors, {time.time() - t0:.0f}s", flush=True)
+    if err > max(10, 0.03 * len(jobs)):
+        raise SystemExit(f"{err} clips failed")
+
+
+if __name__ == "__main__":
+    main()
