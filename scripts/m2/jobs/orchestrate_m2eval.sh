@@ -6,6 +6,8 @@
 #             (the real-data reference on the same boxes; runs at once)
 #   sim_head  m2v2_pair + m2v2_{hand,obj}_512 (all synthetic), boxes from the m2v2 synthetic head
 #             (the end-to-end synthetic-only pipeline)
+#   mix_s2    pair_s0 stage 1 + the m2v2 synthetic 512 LoRAs, synthetic-head boxes: stage 2's transfer alone
+#             (runs once the two 512 LoRAs are done; not in the default ROWS)
 #   sim_gtj   the same weights, boxes = prep_v1's (GT + jitter): separates the box gap from the reconstruction gap
 # Env: M (local log dir), DRY=1, ONCE=1, ROWS (default "ref_head sim_head sim_gtj").
 cd "$(dirname "$0")/../../.."
@@ -35,11 +37,13 @@ SIM="PAIR=$W/m2v2_pair/out/pair/pair_final_ema0.999.pt LORA_512_HAND=$W/m2v2_han
 LORA_512_OBJ=$W/m2v2_obj_512/out/shape512/lora_final_ema0.999.pt"
 COMMON="KEYS=$E/keys.txt OBJ_FROM_BOX=1 HAND_PAD=1.5"
 while true; do
+  S2_READY=""; done_ m2v2_hand_512 && done_ m2v2_obj_512 && S2_READY=1
   SIM_READY=""; done_ m2v2_pair && done_ m2v2_hand_512 && done_ m2v2_obj_512 && SIM_READY=1
   for row in $ROWS; do
     case $row in
       ref_head) w=$REF; p=$E/head; ready=1;;
       sim_head) w=$SIM; p=$E/head; ready=$SIM_READY;;
+      mix_s2)   w="PAIR=$W/pair_s0/out/pair/pair_final_ema0.999.pt ${SIM#PAIR=* }"; p=$E/head; ready=$S2_READY;;
       sim_gtj)  w=$SIM; p=$E/prepv1; ready=$SIM_READY;;
     esac
     [ -z "$ready" ] && continue
