@@ -1,0 +1,23 @@
+# M2 prompted amodal head (scripts/insid3/train_prompted.py), trained from scratch on renders only, on a light GPU
+# pod. Training prompts: real INSID3 masks on the composited renders (insid3_m2.sh parts). Held out: the M2 val
+# objects (synthetic, --synth-val; its INSID3 box errors -> jitter.json for the training crops) and, as a
+# real-image transfer check only, M1's DexYCB box-test val frames with their INSID3 masks.
+# Env: SRC (insid3_m2.sh DST), SAMPLES (192000, as v2), BENCH, RUN_NAME (m2v0_prompted_amodal).
+set -ex
+W=/workspace; SRC=${SRC:-s3://xray-hands/work/m2/prompted_v1}
+python3 -c 'import torch' 2>/dev/null || pip install -q torch==2.7.1 torchvision==0.22.1 --index-url https://download.pytorch.org/whl/cu126
+pip install -q transformers==4.57.3 opencv-python-headless einops scipy pandas pyarrow pillow wandb boto3
+mkdir -p $W/data $W/pa/train $W/pa/val
+aws s3 cp --quiet s3://xray-hands/work/insid3/box_test_v1/data.tar - | tar -xf - -C $W/data
+aws s3 sync --quiet s3://xray-hands/work/b0/jobs/insid3_box_v1/out/s1024/masks $W/insid3_masks
+for t in $(aws s3 ls $SRC/ | awk '/train_part_.*\.tar/{print $4}'); do aws s3 cp --quiet $SRC/$t - | tar -xf - -C $W/pa/train; done
+for t in $(aws s3 ls $SRC/ | awk '/val_part_.*\.tar/{print $4}'); do aws s3 cp --quiet $SRC/$t - | tar -xf - -C $W/pa/val; done
+echo "train $(ls $W/pa/train | grep -c _ins.png) val $(ls $W/pa/val | grep -c _ins.png)"
+A="--train $W/pa/train --val-data $W/data --insid3-masks $W/insid3_masks --synth-val $W/pa/val --workers ${WORKERS:-16} --prompts insid3"
+python3 scripts/insid3/train_prompted.py $A --out $W/bench --bench ${BENCH:-16,32,48} | tee $OUT/bench.txt
+BS=$(grep BEST_BATCH $OUT/bench.txt | awk '{print $2}'); BS=${BS:-16}  # the bench can die at its largest batch (OOM) before printing
+STEPS=$(( ${SAMPLES:-192000} / BS ))
+python3 scripts/insid3/train_prompted.py $A --out $OUT/run --batch $BS --steps $STEPS --eval-every $(( STEPS / 4 )) \
+  --save-every 500 --wandb --run-name ${RUN_NAME:-m2v0_prompted_amodal} ${ARGS:-}
+cp $OUT/run/jitter.json $OUT/jitter.json
+(cd $OUT/run && [ -d wandb ] && timeout 1800 wandb sync --yes) || echo "wandb catch-up sync failed (non-fatal)"
