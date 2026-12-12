@@ -180,6 +180,7 @@ class BlenderWorker:
         import subprocess
         self.p = subprocess.Popen(self.cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                   text=True, bufsize=1)
+        self.fresh = True
         self._wait("READY", 300)
 
     def restart(self):
@@ -213,12 +214,18 @@ class BlenderWorker:
 
     def render(self, spec, arrays, timeout=600):
         import cv2
-        if self.n == 0:
+        if self.fresh:
             timeout = max(timeout, 1800)  # first frame: GPU kernels may still be compiling
         self.n += 1
         sp, out = self.tmp / f"s{self.n}.npz", self.tmp / f"r{self.n}.png"
         spec["out"] = str(out)
         np.savez(sp, meta=json.dumps(spec), **arrays)
+        lock = None
+        if self.fresh:  # first frame of a Blender: one at a time per machine (concurrent first GPU frames can hang)
+            import fcntl
+            lock = open("/tmp/cycles_first_frame.lock", "w")
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.fresh = False
         self.p.stdin.write(f"{sp}\n")
         self.p.stdin.flush()
         try:
@@ -229,6 +236,9 @@ class BlenderWorker:
         except RuntimeError:
             self.restart()
             raise
+        finally:
+            if lock is not None:
+                lock.close()
         if msg.startswith("ERR"):
             raise RuntimeError(f"cycles: {msg[:600]}")
         if os.environ.get("CYC_LOG"):
@@ -690,6 +700,7 @@ def main():
     ap.add_argument("--p-trunc", type=float, default=0.15, help="frames with the hand running out of the image")
     ap.add_argument("--p-far", type=float, default=0.0, help="frames with the hand pulled 15-40 cm back from the object")
     ap.add_argument("--p-occ", type=float, default=0.25, help="frames with an object between the camera and the hand")
+    ap.add_argument("--clips", default="", help="only these clips (comma-separated), for debugging")
     ap.add_argument("--split", default="", help="only clips of this split")
     ap.add_argument("--tag", default="", help="part tag for shards / parts (default p<part index>)")
     ap.add_argument("--clip-timeout", type=int, default=1200, help="stop waiting (and write what is done) after this")
@@ -720,6 +731,8 @@ def main():
     if a.split:
         jobs = [j for j in jobs if j[2] == a.split]
     jobs = jobs[pi::pn]
+    if a.clips:
+        jobs = [j for j in jobs if j[0] in set(a.clips.split(","))]
     if a.limit:
         jobs = jobs[:a.limit]
     print(f"part {a.part}: {len(jobs)} clips, {sum(len(j[3]) for j in jobs)} images", flush=True)
