@@ -22,7 +22,7 @@ def frames(d, prefix, n, rng):
                 k, e = m.name.split('.', 1)
                 raw.setdefault(k, {})[e] = tf.extractfile(m).read()
         good = [k for k, f in raw.items() if 'jpg' in f and 'png' in f]
-        for k in rng.permutation(good)[:max(1, n // 4)]:
+        for k in rng.permutation(good)[:max(2, n // max(1, len(ks) // 2))]:
             img = np.asarray(Image.open(io.BytesIO(raw[k]['jpg'])).convert('RGB'))
             lab = np.asarray(Image.open(io.BytesIO(raw[k]['png'])))
             if (lab == 1).sum() < 400 or (lab == 2).sum() < 400:
