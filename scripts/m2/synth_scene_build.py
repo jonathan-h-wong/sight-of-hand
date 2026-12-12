@@ -180,7 +180,6 @@ class BlenderWorker:
         import subprocess
         self.p = subprocess.Popen(self.cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                   text=True, bufsize=1)
-        self.fresh = True
         self._wait("READY", 300)
 
     def restart(self):
@@ -225,18 +224,12 @@ class BlenderWorker:
 
     def _render(self, spec, arrays, timeout):
         import cv2
-        if self.fresh:
-            timeout = max(timeout, 1800)  # first frame: GPU kernels may still be compiling
+        if self.n == 0:
+            timeout = max(timeout, 300)  # this worker's first frame: GPU kernels may still be loading
         self.n += 1
         sp, out = self.tmp / f"s{self.n}.npz", self.tmp / f"r{self.n}.png"
         spec["out"] = str(out)
         np.savez(sp, meta=json.dumps(spec), **arrays)
-        lock = None
-        if self.fresh:  # first frame of a Blender: one at a time per machine (concurrent first GPU frames can hang)
-            import fcntl
-            lock = open("/tmp/cycles_first_frame.lock", "w")
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            self.fresh = False
         self.p.stdin.write(f"{sp}\n")
         self.p.stdin.flush()
         try:
@@ -247,9 +240,6 @@ class BlenderWorker:
         except RuntimeError:
             self.restart()
             raise
-        finally:
-            if lock is not None:
-                lock.close()
         if msg.startswith("ERR"):
             raise RuntimeError(f"cycles: {msg[:600]}")
         if os.environ.get("CYC_LOG"):
