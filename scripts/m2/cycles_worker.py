@@ -36,7 +36,7 @@ def arg(name, default):
 
 DEVICE = arg("--device", "GPU")
 SAMPLES = int(arg("--samples", "64"))
-CACHE = int(arg("--glb-cache", "48"))
+CACHE = int(os.environ.get("CYC_GLB_CACHE") or arg("--glb-cache", "48"))
 GLTF_TO_BL = Matrix(((1, 0, 0, 0), (0, 0, -1, 0), (0, 1, 0, 0), (0, 0, 0, 1)))  # importer: (x, y, z) -> (x, -z, y)
 
 
@@ -109,9 +109,19 @@ def setup():
             "glb": {}, "img": {}, "skin": {}, "tmpimg": []}
 
 
+def alive(x):
+    """False once Blender has freed the datablock (the GLB cache's orphan purge also frees images and materials not
+    in use by the current frame)."""
+    try:
+        x.name
+        return True
+    except ReferenceError:
+        return False
+
+
 def image(S, path, colorspace):
     key = (path, colorspace)
-    if key not in S["img"]:
+    if key not in S["img"] or not alive(S["img"][key]):
         im = bpy.data.images.load(path, check_existing=True)
         im.colorspace_settings.name = colorspace
         S["img"][key] = im
@@ -146,7 +156,7 @@ def glb_collection(S, path):
 
 def skin_material(S, alb, hgt, uvname="UV"):
     key = (alb, hgt)
-    if key in S["skin"]:
+    if key in S["skin"] and alive(S["skin"][key]):
         return S["skin"][key]
     m = bpy.data.materials.new("skin")
     m.use_nodes = True
