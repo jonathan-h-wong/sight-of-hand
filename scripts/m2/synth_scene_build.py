@@ -169,15 +169,27 @@ class BlenderWorker:
     """One persistent Blender (cycles_worker.py) per builder worker; specs in on stdin, '@@CYCLES@@' replies out."""
 
     def __init__(self, blender, samples, device):
-        import subprocess
         import tempfile
         self.tmp = Path(tempfile.mkdtemp(prefix="cyc_"))
-        cmd = [blender, "-b", "-noaudio", "--python", str(HERE / "cycles_worker.py"), "--", "--device", device,
-               "--samples", str(samples)]
-        self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                  text=True, bufsize=1)
+        self.cmd = [blender, "-b", "-noaudio", "--python", str(HERE / "cycles_worker.py"), "--", "--device", device,
+                    "--samples", str(samples)]
         self.n = 0
+        self._start()
+
+    def _start(self):
+        import subprocess
+        self.p = subprocess.Popen(self.cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                  text=True, bufsize=1)
         self._wait("READY", 300)
+
+    def restart(self):
+        """After a timeout or a crash: a fresh Blender, so a late reply can never answer a later request."""
+        try:
+            self.p.kill()
+            self.p.wait(30)
+        except Exception:
+            pass
+        self._start()
 
     def _wait(self, what, timeout):
         import select
@@ -201,16 +213,29 @@ class BlenderWorker:
 
     def render(self, spec, arrays, timeout=600):
         import cv2
+        if self.n == 0:
+            timeout = max(timeout, 1800)  # first frame: GPU kernels may still be compiling
         self.n += 1
         sp, out = self.tmp / f"s{self.n}.npz", self.tmp / f"r{self.n}.png"
         spec["out"] = str(out)
         np.savez(sp, meta=json.dumps(spec), **arrays)
         self.p.stdin.write(f"{sp}\n")
         self.p.stdin.flush()
-        msg = self._wait("OK", timeout)
+        try:
+            while True:  # replies name their output: skip any stale one
+                msg = self._wait("OK", timeout)
+                if msg.startswith("ERR") or msg.split()[1] == str(out):
+                    break
+        except RuntimeError:
+            self.restart()
+            raise
         if msg.startswith("ERR"):
             raise RuntimeError(f"cycles: {msg[:600]}")
-        img = cv2.imread(str(out))[..., ::-1].copy()
+        img = cv2.imread(str(out))
+        if img is None:
+            self.restart()
+            raise RuntimeError(f"cycles: no image at {out} ({msg[:200]})")
+        img = img[..., ::-1].copy()
         for f in (sp, out):
             f.unlink(missing_ok=True)
         for f in self.tmp.glob(f"t{self.n}_*.png"):

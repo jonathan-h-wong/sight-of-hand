@@ -28,6 +28,11 @@ xargs -P 16 -I{} aws s3 cp --quiet s3://xray-hands/raw/polyhaven/hdri_2k/{} /wor
 # one GPU smoke render before the run (fails fast if OptiX / CUDA is not usable)
 $BL -b --python-expr "import bpy; p=bpy.context.preferences.addons['cycles'].preferences; p.refresh_devices(); \
 print('DEVICES', [(d.name, d.type) for d in p.devices])" 2>&1 | grep DEVICES
+# warm-up: one clip, one worker, to a local dir, so the OptiX / GPU-denoiser kernels are compiled and cached once
+# before WORKERS Blenders start at the same time
+python3 scripts/m2/synth_scene_build.py --out /workspace/warm --hdri /workspace/hdri --workers 1 --limit 1 --refs 1 \
+  --mano-dir $D/mano/mano_v1_2/models --split val --renderer cycles --blender $BL --device GPU --samples 16 \
+  --hand-tex /workspace/hand_tex --uv-dir /workspace/hand_tex --glb-dir /workspace/glb 2>&1 | tail -3
 python3 scripts/m2/synth_scene_build.py --out ${DEST:-s3://xray-hands/train/m2_scene_v3c} --part ${PART:-0/1} \
   --hdri /workspace/hdri --workers ${WORKERS:-8} --mano-dir $D/mano/mano_v1_2/models ${LIMIT:+--limit $LIMIT} \
   ${SPLIT:+--split $SPLIT} ${TAG:+--tag $TAG} --seed ${SEED:-0} --renderer cycles --blender $BL --device GPU \
