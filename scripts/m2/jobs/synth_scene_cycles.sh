@@ -5,7 +5,7 @@
 set -ex
 apt-get update -qq && apt-get install -y -qq libx11-6 libxi6 libxxf86vm1 libxfixes3 libxrender1 libgl1 libxkbcommon0 \
   libsm6 libice6 libegl1 xz-utils > /dev/null
-pip install -q trimesh embreex rtree scipy libigl pillow opencv-python-headless pygltflib
+pip install -q trimesh embreex rtree scipy libigl pillow opencv-python-headless pygltflib pandas pyarrow boto3 s3fs
 BV=4.2.23; curl -sL https://download.blender.org/release/Blender4.2/blender-$BV-linux-x64.tar.xz | tar -xJ -C /workspace
 BL=/workspace/blender-$BV-linux-x64/blender
 D=/workspace/data; mkdir -p $D/mano /workspace/hdri /workspace/hand_tex
