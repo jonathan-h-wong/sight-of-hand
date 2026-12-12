@@ -127,11 +127,21 @@ class HandSkins:
         self.dir = Path(tex_dir)
         self.idx = json.loads((self.dir / "index.json").read_text())
         self.uv, self.mean = {}, {}
+        # ForeHOI hands are always right MANO hands, with the right UV obj's face order (== mano.faces). A left scan's
+        # texture goes on them mirrored: MANO left/right share vertex ids and face vertex sets (not order or winding),
+        # so each right-face corner takes the left UV of the same vertex in the same face.
+        _, f_r, _ = BH.read_uv_obj(Path(uv_dir) / "MANO_UV_right.obj")
         for side in ("right", "left"):
             vt, f, ft = BH.read_uv_obj(Path(uv_dir) / f"MANO_UV_{side}.obj")
-            self.uv[side] = vt[ft].reshape(-1, 2)
+            row = {tuple(sorted(x)): i for i, x in enumerate(f)}
+            cuv = np.zeros((len(f_r), 3, 2), np.float32)
+            for j, tri in enumerate(f_r):
+                i = row[tuple(sorted(tri))]
+                for c in range(3):
+                    cuv[j, c] = vt[ft[i, list(f[i]).index(tri[c])]]
+            self.uv[side] = cuv.reshape(-1, 2)
             m = np.zeros((256, 256), np.uint8)
-            for tri in vt[ft]:
+            for tri in cuv:
                 cv2.fillConvexPoly(m, np.stack([tri[:, 0] * 256, (1 - tri[:, 1]) * 256], -1).astype(np.int32), 1)
             self.cover = getattr(self, "cover", {})
             self.cover[side] = m > 0

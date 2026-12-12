@@ -124,7 +124,10 @@ def _winit(mano_dir, cfg):
 
 
 def rodrigues(aa):
-    from hoiaudit.sources.common import aa_to_R
+    try:
+        from hoiaudit.sources.common import aa_to_R
+    except ImportError:  # local development without sight-of-hand-eval (mano_np.py)
+        from mano_np import _rod as aa_to_R
     return aa_to_R(np.asarray(aa, np.float64))
 
 
