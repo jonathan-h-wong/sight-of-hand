@@ -238,6 +238,7 @@ def main():
     ap.add_argument("--bench", default="", help="comma-separated batch sizes: time each, print the best, exit")
     ap.add_argument("--bench-steps", type=int, default=25)
     ap.add_argument("--eval-only", default="")
+    ap.add_argument("--val-sets", default="", help="--eval-only: more DexYCB-layout sets, name=data_dir:masks_dir,...")
     ap.add_argument("--prompts", default="insid3", choices=["insid3", "synthetic"],
                     help="training prompts: real INSID3 masks (<key>_ins.png) or corrupted GT visible masks")
     ap.add_argument("--synth-val", help="held-out synthetic frames with INSID3 masks (M2): evaluated at every eval, "
@@ -260,6 +261,9 @@ def main():
         # is named "synth"). Every head on every set (DexYCB box-test val if --val-data); rows to eval_rows.parquet.
         named = lambda s, d: [(x.split("=", 1) if "=" in x else (d, x)) for x in s.split(",") if x]  # noqa: E731
         sets = [("dexycb", load_val(a.val_data, a.insid3_masks, a.shots, a.val_limit))] if a.val_data else []
+        for n, dm in named(a.val_sets or "", "val"):  # more box-test-layout sets: name=data_dir:insid3_masks_dir
+            d, mk = dm.split(":", 1)
+            sets.append((n, load_val(d, mk, a.shots, a.val_limit)))
         sets += [(n, load_synth(d, a.val_limit)) for n, d in named(a.synth_val or "", "synth")]
         for n, items in sets:
             print(f"eval set {n}: {len(items)} frames", flush=True)

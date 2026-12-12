@@ -131,14 +131,10 @@ class HandSkins:
         # texture goes on them mirrored: MANO left/right share vertex ids and face vertex sets (not order or winding),
         # so each right-face corner takes the left UV of the same vertex in the same face.
         _, f_r, _ = BH.read_uv_obj(Path(uv_dir) / "MANO_UV_right.obj")
+        self.uvobj, self._uvc = {}, {}
         for side in ("right", "left"):
-            vt, f, ft = BH.read_uv_obj(Path(uv_dir) / f"MANO_UV_{side}.obj")
-            row = {tuple(sorted(x)): i for i, x in enumerate(f)}
-            cuv = np.zeros((len(f_r), 3, 2), np.float32)
-            for j, tri in enumerate(f_r):
-                i = row[tuple(sorted(tri))]
-                for c in range(3):
-                    cuv[j, c] = vt[ft[i, list(f[i]).index(tri[c])]]
+            self.uvobj[side] = BH.read_uv_obj(Path(uv_dir) / f"MANO_UV_{side}.obj")
+            cuv = self.uv_for(side, f_r).reshape(-1, 3, 2)
             self.uv[side] = cuv.reshape(-1, 2)
             m = np.zeros((256, 256), np.uint8)
             for tri in cuv:
@@ -149,6 +145,21 @@ class HandSkins:
             a = cv2.imread(str(self.dir / f"{r['name']}_albedo.png"))[..., ::-1]
             a = cv2.resize(a, (256, 256), interpolation=cv2.INTER_AREA)
             self.mean[r["name"]] = SR.srgb_to_lin(a[self.cover[r["side"]]].mean(0) / 255.0)  # linear albedo
+
+    def uv_for(self, tex_side, faces):
+        """Per-corner UVs of a tex_side scan texture for a MANO mesh with these faces (either hand's faces: MANO
+        left / right share vertex ids and face vertex sets, so a texture goes on the other hand mirrored)."""
+        key = (tex_side, hash(np.asarray(faces).tobytes()))
+        if key not in self._uvc:
+            vt, f, ft = self.uvobj[tex_side]
+            row = {tuple(sorted(x)): i for i, x in enumerate(f)}
+            cuv = np.zeros((len(faces), 3, 2), np.float32)
+            for j, tri in enumerate(faces):
+                i = row[tuple(sorted(tri))]
+                for c in range(3):
+                    cuv[j, c] = vt[ft[i, list(f[i]).index(tri[c])]]
+            self._uvc[key] = cuv.reshape(-1, 2)
+        return self._uvc[key]
 
     def pick(self, rng):
         """(spec dict, UV per corner, the skin's mean linear albedo after tinting) for one hand."""
@@ -161,7 +172,8 @@ class HandSkins:
             tint = rng.uniform(0.9, 1.1) * rng.uniform(0.97, 1.03, 3)
         spec = {"albedo": str(self.dir / f"{r['name']}_albedo.png"), "height": str(self.dir / f"{r['name']}_height.png"),
                 "tint": [float(x) for x in tint], "sss": float(rng.uniform(0.15, 0.45)),
-                "rough": float(rng.uniform(0.38, 0.6)), "bump": float(rng.uniform(0.6, 1.2)), "tex": r["name"]}
+                "rough": float(rng.uniform(0.38, 0.6)), "bump": float(rng.uniform(0.6, 1.2)), "tex": r["name"],
+                "tex_side": r["side"]}
         return spec, self.uv[r["side"]], np.clip(mean * tint, 0, 1)
 
 
@@ -244,11 +256,11 @@ class BlenderWorker:
             raise RuntimeError(f"cycles: {msg[:600]}")
         if os.environ.get("CYC_LOG"):
             print(f"[cyc] {os.getpid()} r{self.n} {msg.split()[-1]}s", flush=True)
-        img = cv2.imread(str(out))
+        img = cv2.imread(str(out), cv2.IMREAD_UNCHANGED)
         if img is None:
             self.restart()
             raise RuntimeError(f"cycles: no image at {out} ({msg[:200]})")
-        img = img[..., ::-1].copy()
+        img = np.concatenate([img[..., 2::-1], img[..., 3:]], -1).copy()  # RGB, or RGBA with a transparent film
         for f in (sp, out):
             f.unlink(missing_ok=True)
         for f in self.tmp.glob(f"t{self.n}_*.png"):
@@ -350,6 +362,37 @@ def add_occluder(sc, rng, C, hand_V, dparts, dV, Rb, uid=None):
     return True
 
 
+def arm_meshes(rng, hand_V, hand_F, joints, tone):
+    """Forearm / upper arm / sleeve: Embree parts and Cycles mesh specs. Returns (parts, cyc, forearm V, upper V,
+    sleeve (V, F) or None)."""
+    parts, cyc = [], []
+    # arm: bare to the shoulder / short sleeve / long sleeve cut somewhere on the forearm (DexYCB has all three)
+    r = rng.random()
+    cut = rng.uniform(0.25, 0.95) if r > 0.65 else None
+    (fa, fF), sl, (ua, uF) = SR.make_arm(hand_V, hand_F, joints, rng, cut=cut, width=rng.uniform(0.9, 1.3),
+                                          L1=rng.uniform(0.22, 0.30), L2=rng.uniform(0.25, 0.45))
+    sc = sleeve_colour(rng)
+    atone = np.clip(tone * rng.uniform(0.92, 1.05) * rng.uniform(0.98, 1.02, 3), 0, 1)
+    parts.append(SR.Part(fa, fF, "arm", "vcol", vcol=np.clip(atone[None] * vnoise(fa, rng, rng.uniform(0.06, 0.2))
+                                                              [:, None], 0, 1), spec=rng.uniform(0.03, 0.1)))
+    ucol = atone if r < 0.35 else sc
+    parts.append(SR.Part(ua, uF, "arm", "vcol", vcol=np.clip(ucol[None] * vnoise(ua, rng, 0.12)[:, None], 0, 1),
+                         spec=0.02))
+    if sl is not None:
+        parts.append(SR.Part(sl[0], sl[1], "arm", "vcol", vcol=np.clip(sc[None] * vnoise(sl[0], rng, 0.12)[:, None],
+                                                                      0, 1), spec=0.02))
+    lin = lambda c: [float(x) for x in SR.srgb_to_lin(np.clip(c, 0, 1))]  # noqa: E731
+    skin_m = {"rough": float(rng.uniform(0.4, 0.6)), "sss": float(rng.uniform(0.15, 0.4)), "noise": 0.25}
+    cloth = {"rough": float(rng.uniform(0.75, 0.95)), "sheen": float(rng.uniform(0.2, 0.8)), "spec": 0.3,
+             "noise": 0.15}
+    cyc.append({"name": "arm", "V": fa, "F": fF, "colour": lin(atone), **skin_m})
+    cyc.append({"name": "arm" if r < 0.35 else "sleeve", "V": ua, "F": uF, "colour": lin(ucol),
+                **(skin_m if r < 0.35 else cloth)})
+    if sl is not None:
+        cyc.append({"name": "sleeve", "V": sl[0], "F": sl[1], "colour": lin(sc), **cloth})
+    return parts, cyc, fa, ua, sl
+
+
 def build_scene(rng, hand_V, hand_F, joints, obj_parts, Ro, to, V0, F0, rest_R, rest_t, distract, hdris,
                 with_hand=True, obj_uid=None):
     """World-frame parts and plain meshes for masks. Returns dict(parts, hand, obj, occluders, table_z, centre)."""
@@ -363,30 +406,9 @@ def build_scene(rng, hand_V, hand_F, joints, obj_parts, Ro, to, V0, F0, rest_R, 
     if with_hand:
         parts.append(SR.Part(hand_V, hand_F, "hand", "vcol", vcol=np.clip(tone[None] * vnoise(hand_V, rng)[:, None],
                                                                              0, 1), spec=0.08))
-        # arm: bare to the shoulder / short sleeve / long sleeve cut somewhere on the forearm (DexYCB has all three)
-        r = rng.random()
-        cut = rng.uniform(0.25, 0.95) if r > 0.65 else None
-        (fa, fF), sl, (ua, uF) = SR.make_arm(hand_V, hand_F, joints, rng, cut=cut, width=rng.uniform(0.9, 1.3),
-                                              L1=rng.uniform(0.22, 0.30), L2=rng.uniform(0.25, 0.45))
-        sc = sleeve_colour(rng)
-        atone = np.clip(tone * rng.uniform(0.92, 1.05) * rng.uniform(0.98, 1.02, 3), 0, 1)
-        parts.append(SR.Part(fa, fF, "arm", "vcol", vcol=np.clip(atone[None] * vnoise(fa, rng, rng.uniform(0.06, 0.2))
-                                                                  [:, None], 0, 1), spec=rng.uniform(0.03, 0.1)))
-        ucol = atone if r < 0.35 else sc
-        parts.append(SR.Part(ua, uF, "arm", "vcol", vcol=np.clip(ucol[None] * vnoise(ua, rng, 0.12)[:, None], 0, 1),
-                             spec=0.02))
-        if sl is not None:
-            parts.append(SR.Part(sl[0], sl[1], "arm", "vcol", vcol=np.clip(sc[None] * vnoise(sl[0], rng, 0.12)[:, None],
-                                                                          0, 1), spec=0.02))
-        lin = lambda c: [float(x) for x in SR.srgb_to_lin(np.clip(c, 0, 1))]  # noqa: E731
-        skin_m = {"rough": float(rng.uniform(0.4, 0.6)), "sss": float(rng.uniform(0.15, 0.4)), "noise": 0.25}
-        cloth = {"rough": float(rng.uniform(0.75, 0.95)), "sheen": float(rng.uniform(0.2, 0.8)), "spec": 0.3,
-                 "noise": 0.15}
-        cyc.append({"name": "arm", "V": fa, "F": fF, "colour": lin(atone), **skin_m})
-        cyc.append({"name": "arm" if r < 0.35 else "sleeve", "V": ua, "F": uF, "colour": lin(ucol),
-                    **(skin_m if r < 0.35 else cloth)})
-        if sl is not None:
-            cyc.append({"name": "sleeve", "V": sl[0], "F": sl[1], "colour": lin(sc), **cloth})
+        ap, ac, fa, ua, sl = arm_meshes(rng, hand_V, hand_F, joints, tone)
+        parts += ap
+        cyc += ac
         ho += [hand_V, fa, ua] + ([sl[0]] if sl is not None else [])
     ov = V0 @ Ro.T + to
     gV, gF, off = [], [], 0
@@ -439,14 +461,14 @@ def build_scene(rng, hand_V, hand_F, joints, obj_parts, Ro, to, V0, F0, rest_R, 
             "others": others, "ho": ho, "glbs": glbs, "cyc": cyc, "hand_skin": hand_skin, "hand": (hand_V, hand_F)}
 
 
-def cycles_render(sc, env, K, R, t, rng, with_hand=True):
+def cycles_render(sc, env, K, R, t, rng, with_hand=True, transparent=False):
     """Render a built scene with Blender Cycles (cycles_worker.py): same geometry, cameras and masks as the Embree
     path; materials from the GLBs, the scanned skin, HDRI-only lighting."""
     import cv2
-    bw, assets = _W["blender"], _W["assets"]
+    bw, assets = _W["blender"], _W.get("assets")
     arrays = {"K": K, "R": R, "t": t}
     spec = {"W": W, "H": H, "hdri": env.path, "yaw": float(env.yaw), "strength": float(env.k),
-            "seed": int(rng.integers(1 << 30)), "meshes": [], "glbs": []}
+            "seed": int(rng.integers(1 << 30)), "meshes": [], "glbs": [], "transparent": bool(transparent)}
     if with_hand and sc["hand_skin"] is not None:
         hs, uv, _ = sc["hand_skin"]
         hV, hF = sc["hand"]
@@ -457,7 +479,9 @@ def cycles_render(sc, env, K, R, t, rng, with_hand=True):
         d = {k: v for k, v in m.items() if k not in ("V", "F", "UV", "image")}
         if "UV" in m:
             arrays[f"m{i}_UV"] = m["UV"]
-        if m.get("image") is not None:
+        if isinstance(m.get("image"), str):  # a texture file on disk (kept in Blender's image cache)
+            d["image"] = m["image"]
+        elif m.get("image") is not None:
             p = bw.tmp / f"t{bw.n + 1}_{i}.png"
             cv2.imwrite(str(p), (np.clip(m["image"], 0, 1)[..., ::-1] * 255).astype(np.uint8))
             d["image"], d["image_tmp"] = str(p), True

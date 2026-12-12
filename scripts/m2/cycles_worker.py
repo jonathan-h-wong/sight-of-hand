@@ -260,6 +260,9 @@ def render(S, spec_path):
     z = np.load(spec_path, allow_pickle=False)
     meta = json.loads(str(z["meta"]))
     clear_frame(S)
+    sc0 = bpy.context.scene  # transparent film (RGBA) for compositing over a photo; a shadow-catcher plane keeps shadows
+    sc0.render.film_transparent = bool(meta.get("transparent", False))
+    sc0.render.image_settings.color_mode = "RGBA" if meta.get("transparent") else "RGB"
     sc = bpy.context.scene
     W, H = int(meta["W"]), int(meta["H"])
     sc.render.resolution_x, sc.render.resolution_y = W, H
@@ -305,6 +308,8 @@ def render(S, spec_path):
             img = image(S, m["image"], "sRGB")
         ob.data.materials.append(flat_material(m["name"], tuple(m["colour"]), m["rough"], m.get("sss", 0.0),
                                                m.get("sheen", 0.0), m.get("spec", 0.5), img, m.get("noise", 0.0)))
+        if m.get("shadow_catcher"):
+            ob.is_shadow_catcher = True
     # GLB placements (held object, distractors, occluders)
     for i, g in enumerate(meta["glbs"]):
         col = glb_collection(S, g["path"])
