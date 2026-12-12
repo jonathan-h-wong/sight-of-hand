@@ -148,6 +148,7 @@ class Env:
         lum = hdr @ np.array([0.2126, 0.7152, 0.0722], np.float32)
         k = 0.18 / max(float(np.median(lum)), 1e-6) * (exposure if exposure else rng.uniform(0.5, 1.4))
         self.img = hdr * k
+        self.k, self.path = k, str(path)  # the Cycles renderer uses the same exposure as world strength
         self.yaw = rng.uniform(0, 2 * np.pi) if yaw is None else yaw
         small = cv2.resize(self.img, (64, 32), interpolation=cv2.INTER_AREA)
         sl = small @ np.array([0.2126, 0.7152, 0.0722], np.float32)

@@ -64,8 +64,9 @@ def obj_paths():
 class Assets:
     """Per-worker cache: uid -> (glb parts aligned to object_mesh.obj's frame, V_obj, F_obj, chamfer)."""
 
-    def __init__(self, paths, clip_of, cap=28):
+    def __init__(self, paths, clip_of, cap=28, glb_dir=None):
         self.paths, self.clip_of, self.cap, self.c = paths, clip_of, cap, {}
+        self.glb_dir, self.align = glb_dir, {}
 
     def get(self, uid):
         if uid in self.c:
@@ -74,22 +75,137 @@ class Assets:
         om = trimesh.load(io.BytesIO(FB.fetch(f"{FB.HF}/{self.clip_of[uid]}/object_mesh.obj")), file_type="obj",
                           process=False, force="mesh")
         V0, F0 = np.asarray(om.vertices, np.float64), np.asarray(om.faces, np.int64)
-        parts = SR.load_glb(FB.fetch(f"{OBJV}/{self.paths[uid]}"))
+        data = FB.fetch(f"{OBJV}/{self.paths[uid]}")
+        parts = SR.load_glb(data)
         if not parts:
             raise RuntimeError(f"empty glb {uid}")
         s, cg, co, ch = SR.align_glb(parts, V0)
         parts = [((V - cg) * s + co, F, k, kw) for V, F, k, kw in parts]
+        if self.glb_dir:  # the Cycles renderer imports the GLB itself (full PBR materials)
+            p = Path(self.glb_dir) / f"{uid}.glb"
+            if not p.exists():
+                tmp = p.with_suffix(f".{os.getpid()}.tmp")
+                tmp.write_bytes(data)
+                tmp.replace(p)
+            self.align[uid] = (str(p), s, cg, co)
         if len(self.c) >= self.cap:
             self.c.pop(next(iter(self.c)))
         self.c[uid] = (parts, V0, F0, ch)
         return self.c[uid]
 
+    def placement(self, uid, A, b):
+        """4x4 taking the GLB's own (glTF) frame to the world, for parts placed as V_aligned @ A.T + b."""
+        path, s, cg, co = self.align[uid]
+        M = np.eye(4)
+        M[:3, :3], M[:3, 3] = s * A, A @ (co - s * cg) + b
+        return {"path": path, "M": M.tolist(), "uid": uid}
+
 
 def _winit(mano_dir, cfg, paths, clip_of, pool_uids):
-    from hoiaudit.sources import common
-    common.MANO_DIR = Path(mano_dir)
-    _W.update(mano=common.mano("right", False), cfg=cfg, assets=Assets(paths, clip_of), pool=pool_uids,
-              hdris=sorted(str(p) for p in Path(cfg["hdri"]).glob("*.hdr")), indoor=_indoor(cfg["hdri"]))
+    try:
+        from hoiaudit.sources import common
+        common.MANO_DIR = Path(mano_dir)
+        mano = common.mano("right", False)
+    except ImportError:  # local development only (see mano_np.py)
+        import mano_np
+        mano = mano_np.Mano(mano_dir, "right")
+    cyc = cfg.get("renderer") == "cycles"
+    _W.update(mano=mano, cfg=cfg, assets=Assets(paths, clip_of, glb_dir=cfg.get("glb_dir") if cyc else None),
+              pool=pool_uids, hdris=sorted(str(p) for p in Path(cfg["hdri"]).glob("*.hdr")),
+              indoor=_indoor(cfg["hdri"]))
+    if cyc:
+        _W["skins"] = HandSkins(cfg["hand_tex"], cfg["uv_dir"])
+        _W["blender"] = BlenderWorker(cfg["blender"], cfg["samples"], cfg["device"])
+
+
+class HandSkins:
+    """Scanned hand textures (bake_hand_textures.py): albedo + crease height in a MANO UV layout, per-corner UVs."""
+
+    def __init__(self, tex_dir, uv_dir):
+        import cv2
+        import bake_hand_textures as BH
+        self.dir = Path(tex_dir)
+        self.idx = json.loads((self.dir / "index.json").read_text())
+        self.uv, self.mean = {}, {}
+        for side in ("right", "left"):
+            vt, f, ft = BH.read_uv_obj(Path(uv_dir) / f"MANO_UV_{side}.obj")
+            self.uv[side] = vt[ft].reshape(-1, 2)
+            m = np.zeros((256, 256), np.uint8)
+            for tri in vt[ft]:
+                cv2.fillConvexPoly(m, np.stack([tri[:, 0] * 256, (1 - tri[:, 1]) * 256], -1).astype(np.int32), 1)
+            self.cover = getattr(self, "cover", {})
+            self.cover[side] = m > 0
+        for r in self.idx:
+            a = cv2.imread(str(self.dir / f"{r['name']}_albedo.png"))[..., ::-1]
+            a = cv2.resize(a, (256, 256), interpolation=cv2.INTER_AREA)
+            self.mean[r["name"]] = SR.srgb_to_lin(a[self.cover[r["side"]]].mean(0) / 255.0)  # linear albedo
+
+    def pick(self, rng):
+        """(spec dict, UV per corner, the skin's mean linear albedo after tinting) for one hand."""
+        r = self.idx[int(rng.integers(len(self.idx)))]
+        mean = self.mean[r["name"]]
+        if rng.random() < 0.5:  # re-tone to a palette skin colour (the MANO subjects span few skin tones)
+            tgt = SR.srgb_to_lin(skin(rng))
+            tint = np.clip(tgt / np.maximum(mean, 1e-3), 0.25, 2.5)
+        else:
+            tint = rng.uniform(0.9, 1.1) * rng.uniform(0.97, 1.03, 3)
+        spec = {"albedo": str(self.dir / f"{r['name']}_albedo.png"), "height": str(self.dir / f"{r['name']}_height.png"),
+                "tint": [float(x) for x in tint], "sss": float(rng.uniform(0.15, 0.45)),
+                "rough": float(rng.uniform(0.38, 0.6)), "bump": float(rng.uniform(0.6, 1.2)), "tex": r["name"]}
+        return spec, self.uv[r["side"]], np.clip(mean * tint, 0, 1)
+
+
+class BlenderWorker:
+    """One persistent Blender (cycles_worker.py) per builder worker; specs in on stdin, '@@CYCLES@@' replies out."""
+
+    def __init__(self, blender, samples, device):
+        import subprocess
+        import tempfile
+        self.tmp = Path(tempfile.mkdtemp(prefix="cyc_"))
+        cmd = [blender, "-b", "-noaudio", "--python", str(HERE / "cycles_worker.py"), "--", "--device", device,
+               "--samples", str(samples)]
+        self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                  text=True, bufsize=1)
+        self.n = 0
+        self._wait("READY", 300)
+
+    def _wait(self, what, timeout):
+        import select
+        t0 = time.time()
+        tail = []
+        while time.time() - t0 < timeout:
+            r, _, _ = select.select([self.p.stdout], [], [], 5)
+            if not r:
+                if self.p.poll() is not None:
+                    break
+                continue
+            line = self.p.stdout.readline()
+            if not line:
+                break
+            tail = (tail + [line.rstrip()])[-20:]
+            if line.startswith("@@CYCLES@@"):
+                msg = line.split(" ", 1)[1].strip()
+                if msg.startswith(what) or msg.startswith("ERR"):
+                    return msg
+        raise RuntimeError(f"blender worker: no {what} in {timeout}s; last output: {' | '.join(tail)[-800:]}")
+
+    def render(self, spec, arrays, timeout=600):
+        import cv2
+        self.n += 1
+        sp, out = self.tmp / f"s{self.n}.npz", self.tmp / f"r{self.n}.png"
+        spec["out"] = str(out)
+        np.savez(sp, meta=json.dumps(spec), **arrays)
+        self.p.stdin.write(f"{sp}\n")
+        self.p.stdin.flush()
+        msg = self._wait("OK", timeout)
+        if msg.startswith("ERR"):
+            raise RuntimeError(f"cycles: {msg[:600]}")
+        img = cv2.imread(str(out))[..., ::-1].copy()
+        for f in (sp, out):
+            f.unlink(missing_ok=True)
+        for f in self.tmp.glob(f"t{self.n}_*.png"):
+            f.unlink(missing_ok=True)
+        return img
 
 
 def _indoor(d):
@@ -153,7 +269,7 @@ def sleeve_colour(rng):
     return rng.uniform(0.05, 0.9, 3)
 
 
-def add_occluder(sc, rng, C, hand_V, dparts, dV, Rb):
+def add_occluder(sc, rng, C, hand_V, dparts, dV, Rb, uid=None):
     """Stand an object on the table between the camera at C and the hand, tall enough to hide part of it."""
     hc = hand_V.mean(0)
     u = rng.uniform(0.15, 0.45)
@@ -181,15 +297,21 @@ def add_occluder(sc, rng, C, hand_V, dparts, dV, Rb):
     for V, F, kind, kw in dparts:
         sc["parts"].append(SR.Part(V @ Rd.T + tdz, F, "other", kind, **kw))
     sc["others"].append(ow)
+    if uid is not None:
+        sc["glbs"].append((uid, Rd, tdz))
     return True
 
 
 def build_scene(rng, hand_V, hand_F, joints, obj_parts, Ro, to, V0, F0, rest_R, rest_t, distract, hdris,
-                with_hand=True):
+                with_hand=True, obj_uid=None):
     """World-frame parts and plain meshes for masks. Returns dict(parts, hand, obj, occluders, table_z, centre)."""
-    parts = []
+    parts, glbs, cyc = [], [], []
     tone = skin(rng)
     ho = []
+    hand_skin = None
+    if with_hand and "skins" in _W:  # Cycles: a scanned skin; the arm takes its mean colour
+        hand_skin = _W["skins"].pick(rng)
+        tone = SR.lin_to_srgb(hand_skin[2])
     if with_hand:
         parts.append(SR.Part(hand_V, hand_F, "hand", "vcol", vcol=np.clip(tone[None] * vnoise(hand_V, rng)[:, None],
                                                                              0, 1), spec=0.08))
@@ -208,9 +330,19 @@ def build_scene(rng, hand_V, hand_F, joints, obj_parts, Ro, to, V0, F0, rest_R, 
         if sl is not None:
             parts.append(SR.Part(sl[0], sl[1], "arm", "vcol", vcol=np.clip(sc[None] * vnoise(sl[0], rng, 0.12)[:, None],
                                                                           0, 1), spec=0.02))
+        lin = lambda c: [float(x) for x in SR.srgb_to_lin(np.clip(c, 0, 1))]  # noqa: E731
+        skin_m = {"rough": float(rng.uniform(0.4, 0.6)), "sss": float(rng.uniform(0.15, 0.4)), "noise": 0.25}
+        cloth = {"rough": float(rng.uniform(0.75, 0.95)), "sheen": float(rng.uniform(0.2, 0.8)), "spec": 0.3,
+                 "noise": 0.15}
+        cyc.append({"name": "arm", "V": fa, "F": fF, "colour": lin(atone), **skin_m})
+        cyc.append({"name": "arm" if r < 0.35 else "sleeve", "V": ua, "F": uF, "colour": lin(ucol),
+                    **(skin_m if r < 0.35 else cloth)})
+        if sl is not None:
+            cyc.append({"name": "sleeve", "V": sl[0], "F": sl[1], "colour": lin(sc), **cloth})
         ho += [hand_V, fa, ua] + ([sl[0]] if sl is not None else [])
     ov = V0 @ Ro.T + to
     gV, gF, off = [], [], 0
+    glbs.append((obj_uid, Ro, to))
     for V, F, kind, kw in obj_parts:
         parts.append(SR.Part(V @ Ro.T + to, F, "obj", kind, **kw))
         gV.append(V @ Ro.T + to)
@@ -227,7 +359,7 @@ def build_scene(rng, hand_V, hand_F, joints, obj_parts, Ro, to, V0, F0, rest_R, 
     if with_hand:
         placed.append((hand_V[:, :2].mean(0), 0.09))
     others = []
-    for dparts, dV, Rb, dsc in distract:
+    for dparts, dV, Rb, dsc, duid in distract:
         ang = rng.uniform(0, 2 * np.pi)
         Rz = np.array([[np.cos(ang), -np.sin(ang), 0], [np.sin(ang), np.cos(ang), 0], [0, 0, 1]])
         Rd = dsc * (Rz @ (GLB_UP if Rb is None else Rb))  # GLB +y up -> world +z, or the held object's rest pose
@@ -240,6 +372,7 @@ def build_scene(rng, hand_V, hand_F, joints, obj_parts, Ro, to, V0, F0, rest_R, 
                 tdz = np.array([*(xy - dw[:, :2].mean(0)), tz - dw[:, 2].min()])
                 for V, F, kind, kw in dparts:
                     parts.append(SR.Part(V @ Rd.T + tdz, F, "other", kind, **kw))
+                glbs.append((duid, Rd, tdz))
                 others.append(dV @ Rd.T + tdz)
                 placed.append((xy, rad))
                 break
@@ -250,9 +383,40 @@ def build_scene(rng, hand_V, hand_F, joints, obj_parts, Ro, to, V0, F0, rest_R, 
     TV = np.array([[cx - sx / 2, cy - sy / 2, tz], [cx + sx / 2, cy - sy / 2, tz], [cx + sx / 2, cy + sy / 2, tz],
                    [cx - sx / 2, cy + sy / 2, tz]])
     TF = np.array([[0, 1, 2], [0, 2, 3]])
-    parts.append(SR.Part(TV, TF, "table", "tex", uv=TV[:, :2] / tile, image=table_texture(rng, hdris), spec=0.03,
-                         smooth=False))
-    return {"parts": parts, "ov": ov, "glb": (np.concatenate(gV), np.concatenate(gF)), "centre": centre, "table_z": tz, "others": others, "ho": ho}
+    timg = table_texture(rng, hdris)
+    parts.append(SR.Part(TV, TF, "table", "tex", uv=TV[:, :2] / tile, image=timg, spec=0.03, smooth=False))
+    cyc.append({"name": "table", "V": TV, "F": TF, "UV": (TV[:, :2] / tile)[TF].reshape(-1, 2), "image": timg,
+                "colour": [0.5, 0.5, 0.5], "rough": float(rng.uniform(0.35, 0.9)), "spec": 0.4, "smooth": False})
+    return {"parts": parts, "ov": ov, "glb": (np.concatenate(gV), np.concatenate(gF)), "centre": centre, "table_z": tz,
+            "others": others, "ho": ho, "glbs": glbs, "cyc": cyc, "hand_skin": hand_skin, "hand": (hand_V, hand_F)}
+
+
+def cycles_render(sc, env, K, R, t, rng, with_hand=True):
+    """Render a built scene with Blender Cycles (cycles_worker.py): same geometry, cameras and masks as the Embree
+    path; materials from the GLBs, the scanned skin, HDRI-only lighting."""
+    import cv2
+    bw, assets = _W["blender"], _W["assets"]
+    arrays = {"K": K, "R": R, "t": t}
+    spec = {"W": W, "H": H, "hdri": env.path, "yaw": float(env.yaw), "strength": float(env.k),
+            "seed": int(rng.integers(1 << 30)), "meshes": [], "glbs": []}
+    if with_hand and sc["hand_skin"] is not None:
+        hs, uv, _ = sc["hand_skin"]
+        hV, hF = sc["hand"]
+        arrays.update(hand_V=hV, hand_F=hF, hand_UV=uv)
+        spec["hand"] = hs
+    for i, m in enumerate(sc["cyc"]):
+        arrays[f"m{i}_V"], arrays[f"m{i}_F"] = m["V"], m["F"]
+        d = {k: v for k, v in m.items() if k not in ("V", "F", "UV", "image")}
+        if "UV" in m:
+            arrays[f"m{i}_UV"] = m["UV"]
+        if m.get("image") is not None:
+            p = bw.tmp / f"t{bw.n + 1}_{i}.png"
+            cv2.imwrite(str(p), (np.clip(m["image"], 0, 1)[..., ::-1] * 255).astype(np.uint8))
+            d["image"], d["image_tmp"] = str(p), True
+        spec["meshes"].append(d)
+    for uid, A, b in sc["glbs"]:
+        spec["glbs"].append(assets.placement(uid, np.asarray(A, np.float64), np.asarray(b, np.float64)))
+    return bw.render(spec, arrays)
 
 
 def pick_camera(rng, sc, hand_V, ov, K, with_hand=True, tries=40, trunc=False):
@@ -334,11 +498,12 @@ def work(job):
         def other(dup_p):
             """A distractor (parts, V, rest rotation, scale): another object, or a copy of the held one (look-alike)."""
             if rng.random() < dup_p:
-                return obj_parts, V0, Ro[0], rng.uniform(0.8, 1.2)
-            p, dv, _, dch = assets.get(pool[int(rng.integers(len(pool)))])
+                return obj_parts, V0, Ro[0], rng.uniform(0.8, 1.2), uid
+            dup_uid = pool[int(rng.integers(len(pool)))]
+            p, dv, _, dch = assets.get(dup_uid)
             if dch > cfg["max_chamfer"]:
                 raise ValueError("bad distractor")
-            return p, dv, None, 1.0
+            return p, dv, None, 1.0, dup_uid
 
         def distractors(aug):
             n = int(rng.choice([0, 1, 2, 3, 4], p=[0.1, 0.25, 0.3, 0.2, 0.15]))
@@ -368,7 +533,7 @@ def work(job):
                     dv = np.array([*(a * rng.uniform(0.15, 0.4)), rng.uniform(0.0, 0.12)])
                 Vf, Jf = Vh[f] + dv, Jh[f] + dv
                 sc = build_scene(rng, Vf, hF, Jf, obj_parts, Ro[f], to[f], V0, F0, Ro[0], to[0], ds,
-                                 _W["hdris"], with_hand)
+                                 _W["hdris"], with_hand, obj_uid=uid)
                 trunc = aug and with_hand and rng.random() < cfg["p_trunc"]
                 cam = pick_camera(rng, sc, Vf, sc["ov"], K, with_hand, tries=80 if trunc else 40, trunc=trunc)
                 if cam is None:
@@ -378,7 +543,8 @@ def work(job):
                 if aug and with_hand and rng.random() < cfg["p_occ"]:
                     for _ in range(6):
                         try:
-                            if add_occluder(sc, rng, -R.T @ t, Vf, *other(0.25)[:3]):
+                            o_ = other(0.25)
+                            if add_occluder(sc, rng, -R.T @ t, Vf, *o_[:3], uid=o_[4]):
                                 occ = True
                                 break
                         except Exception:
@@ -393,7 +559,10 @@ def work(job):
                 if min(vis.values()) < need_vis or ms["obj_modal"].sum() < 30 or (with_hand and ms["hand_modal"].sum() < 30):
                     continue
                 env = SR.Env(pick_hdri(rng), rng)
-                img = SR.degrade(SR.render(sc["parts"], env, K, R, t, H, W, ss=cfg["ss"], rng=rng), rng)
+                if cfg.get("renderer") == "cycles":
+                    img = SR.degrade(cycles_render(sc, env, K, R, t, rng, with_hand), rng)
+                else:
+                    img = SR.degrade(SR.render(sc["parts"], env, K, R, t, H, W, ss=cfg["ss"], rng=rng), rng)
                 return img, ms, vis, R, t, hv, ovc, flags, Jf
             return None
 
@@ -487,6 +656,13 @@ def main():
     ap.add_argument("--split", default="", help="only clips of this split")
     ap.add_argument("--tag", default="", help="part tag for shards / parts (default p<part index>)")
     ap.add_argument("--clip-timeout", type=int, default=1200, help="stop waiting (and write what is done) after this")
+    ap.add_argument("--renderer", default="embree", choices=["embree", "cycles"])
+    ap.add_argument("--blender", default="blender", help="Blender executable (--renderer cycles)")
+    ap.add_argument("--samples", type=int, default=64)
+    ap.add_argument("--device", default="GPU", choices=["GPU", "CPU"])
+    ap.add_argument("--hand-tex", default="/workspace/hand_tex", help="bake_hand_textures.py output")
+    ap.add_argument("--uv-dir", default="/workspace/mano_uv", help="MANO_UV_{right,left}.obj")
+    ap.add_argument("--glb-dir", default="/workspace/glb", help="GLB files on disk for Blender")
     ap.add_argument("--merge", action="store_true")
     ap.add_argument("--recover", default="", help="tags (p0,p1) of a build that died before writing its parts: rebuild "
                     "them from the shard / refs tars it uploaded")
@@ -511,7 +687,11 @@ def main():
         jobs = jobs[:a.limit]
     print(f"part {a.part}: {len(jobs)} clips, {sum(len(j[3]) for j in jobs)} images", flush=True)
     paths = obj_paths()
-    cfg = {"p_far": a.p_far, "p_dup": a.p_dup, "p_trunc": a.p_trunc, "p_occ": a.p_occ, "dpool": a.dpool, "refs": a.refs, "ss": a.ss, "max_chamfer": a.max_chamfer, "seed": a.seed, "hdri": a.hdri}
+    cfg = {"p_far": a.p_far, "p_dup": a.p_dup, "p_trunc": a.p_trunc, "p_occ": a.p_occ, "dpool": a.dpool, "refs": a.refs, "ss": a.ss, "max_chamfer": a.max_chamfer, "seed": a.seed, "hdri": a.hdri,
+           "renderer": a.renderer, "blender": a.blender, "samples": a.samples, "device": a.device,
+           "hand_tex": a.hand_tex, "uv_dir": a.uv_dir, "glb_dir": a.glb_dir}
+    if a.renderer == "cycles":
+        Path(a.glb_dir).mkdir(parents=True, exist_ok=True)
     tag = a.tag or f"p{pi}"
     store = FB.Store(a.out, tag)
     rows, refrows, stats = [], [], []
