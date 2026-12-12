@@ -212,7 +212,18 @@ class BlenderWorker:
                     return msg
         raise RuntimeError(f"blender worker: no {what} in {timeout}s; last output: {' | '.join(tail)[-800:]}")
 
-    def render(self, spec, arrays, timeout=600):
+    def render(self, spec, arrays, timeout=90, retry=True):
+        """Frames take ~2-5 s on a GPU; a rare Cycles hang (seen at the first sample, under several Blenders per GPU)
+        costs `timeout`, then a fresh Blender and one retry."""
+        try:
+            return self._render(spec, arrays, timeout)
+        except RuntimeError as e:
+            if not retry or "no OK" not in str(e):
+                raise
+            print(f"[cyc] {os.getpid()} retry after: {str(e)[:120]}", flush=True)
+            return self._render(spec, arrays, timeout)
+
+    def _render(self, spec, arrays, timeout):
         import cv2
         if self.fresh:
             timeout = max(timeout, 1800)  # first frame: GPU kernels may still be compiling
