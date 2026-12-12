@@ -53,7 +53,8 @@ def setup():
     cy = sc.cycles
     if DEVICE == "GPU":
         prefs = bpy.context.preferences.addons["cycles"].preferences
-        for kind in ("OPTIX", "CUDA"):
+        kinds = [os.environ["CYC_KIND"]] if os.environ.get("CYC_KIND") else ["OPTIX", "CUDA"]
+        for kind in kinds:
             try:
                 prefs.compute_device_type = kind
                 prefs.get_devices()
@@ -71,7 +72,10 @@ def setup():
     cy.use_adaptive_sampling = True
     cy.adaptive_threshold = 0.02
     cy.use_denoising = True
-    cy.denoiser = "OPENIMAGEDENOISE"
+    cy.denoiser = os.environ.get("CYC_DENOISER", "OPENIMAGEDENOISE")
+    cy.denoising_use_gpu = os.environ.get("CYC_DENOISE_GPU", "1") == "1"
+    if os.environ.get("CYC_THREADS"):
+        sc.render.threads_mode, sc.render.threads = "FIXED", int(os.environ["CYC_THREADS"])
     cy.max_bounces, cy.diffuse_bounces, cy.glossy_bounces, cy.transmission_bounces = 6, 3, 3, 4
     cy.caustics_reflective = cy.caustics_refractive = False
     cy.blur_glossy = 1.0

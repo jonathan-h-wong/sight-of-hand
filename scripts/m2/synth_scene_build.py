@@ -231,6 +231,8 @@ class BlenderWorker:
             raise
         if msg.startswith("ERR"):
             raise RuntimeError(f"cycles: {msg[:600]}")
+        if os.environ.get("CYC_LOG"):
+            print(f"[cyc] {os.getpid()} r{self.n} {msg.split()[-1]}s", flush=True)
         img = cv2.imread(str(out))
         if img is None:
             self.restart()
