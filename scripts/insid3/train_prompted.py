@@ -256,11 +256,27 @@ def main():
     print(f"head parameters: {n_par / 1e6:.2f}M", flush=True)
 
     if a.eval_only:
-        model.head.load_state_dict(torch.load(a.eval_only, map_location="cuda", weights_only=False)["head"])
-        df = evaluate(model, load_val(a.val_data, a.insid3_masks, a.shots, a.val_limit))
-        df.to_parquet(out / "eval_rows.parquet")
-        for t in summarize(df):
-            print(t.to_string(), flush=True)
+        # --eval-only name=ckpt[,name=ckpt...] (a bare path is named "head"); --synth-val name=dir[,...] (a bare dir
+        # is named "synth"). Every head on every set (DexYCB box-test val if --val-data); rows to eval_rows.parquet.
+        named = lambda s, d: [(x.split("=", 1) if "=" in x else (d, x)) for x in s.split(",") if x]  # noqa: E731
+        sets = [("dexycb", load_val(a.val_data, a.insid3_masks, a.shots, a.val_limit))] if a.val_data else []
+        sets += [(n, load_synth(d, a.val_limit)) for n, d in named(a.synth_val or "", "synth")]
+        for n, items in sets:
+            print(f"eval set {n}: {len(items)} frames", flush=True)
+        dfs = []
+        for hn, ck in named(a.eval_only, "head"):
+            model.head.load_state_dict(torch.load(ck, map_location="cuda", weights_only=False)["head"])
+            for n, items in sets:
+                df = evaluate(model, items)
+                dfs.append(df.assign(head=hn, set=n))
+                print(f"=== head {hn} on {n}", flush=True)
+                for t in summarize(df):
+                    print(t.to_string(), flush=True)
+        df = pd.concat(dfs)
+        df.drop(columns=[c for c in df.columns if c.startswith("box")]).to_parquet(out / "eval_rows.parquet")
+        m = df[df.prompt == "insid3"].groupby(["head", "set", "part"])[["iou", "iou_t03", "cov12_t03", "cov15_t03",
+                                                                        "ins_iou"]].mean().round(3)
+        print("=== SUMMARY (INSID3 prompts)\n" + m.to_string(), flush=True)
         return
 
     ds = TrainSet(a.train, a.prompts)
