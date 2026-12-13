@@ -3,9 +3,10 @@
     blender -b <scene.blend> -P infinigen_tabletop.py -- --out DIR [--ycb MODELS_DIR] [--n-cams 6] [--device GPU]
 
 Finds tabletop spots geometrically (Infinigen 2.0 names its objects generically): rays cast down from 1.4 m on a 5 cm
-grid; a spot is a hit facing up at 0.4-1.2 m whose 8 cm neighbourhood is flat and on the same object. Puts one YCB
+grid; a spot is a hit facing up at 0.6-1.2 m (tables, desks, counters; not sofas or beds) whose 8 cm neighbourhood is flat and on the same object. Puts one YCB
 object on each chosen spot, and renders it with Cycles from cameras placed like DexYCB's (0.55-1.1 m away, 20-55 deg down, 640x480,
 fx ~ 616). Also renders Infinigen's own camera. Cameras whose line of sight to the spot is blocked are skipped.
+With --clutter, 6-12 Objaverse objects (M2 train pool, 6-28 cm) are scattered on the same surface around the spot.
 Writes DIR/<room>__cam<i>.png and DIR/<room>__own.png.
 """
 import argparse
@@ -30,6 +31,8 @@ def args():
     ap.add_argument("--samples", type=int, default=256)
     ap.add_argument("--device", default="GPU")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--clutter", help="dir of Objaverse GLBs (M2 train pool) scattered around each spot")
+    ap.add_argument("--n-clutter", default="6,12")
     return ap.parse_args(sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else [])
 
 
@@ -58,7 +61,7 @@ def setup_render(a):
 
 
 def spots(sc, step=0.05, ring=0.08):
-    """Flat upward-facing points 0.4-1.2 m high with an 8 cm flat ring on the same object: (location, object)."""
+    """Flat upward-facing points 0.6-1.2 m high with an 8 cm flat ring on the same object: (location, object)."""
     dg = bpy.context.evaluated_depsgraph_get()
     xs, ys = [], []
     for ob in bpy.data.objects:
@@ -71,7 +74,7 @@ def spots(sc, step=0.05, ring=0.08):
 
     def down(x, y):
         hit, loc, nrm, _, ob, _ = sc.ray_cast(dg, Vector((x, y, 1.4)), Vector((0, 0, -1)), distance=1.2)
-        return (loc, ob) if hit and nrm.z > 0.95 and 0.4 < loc.z < 1.2 else (None, None)
+        return (loc, ob) if hit and nrm.z > 0.95 and 0.6 < loc.z < 1.2 else (None, None)
 
     out = []
     nx, ny = int((x1 - x0) / step), int((y1 - y0) / step)
@@ -88,6 +91,76 @@ def spots(sc, step=0.05, ring=0.08):
                     break
             if ok:
                 out.append((loc, ob))
+    return out
+
+
+def import_glb(path, size, rng):
+    """GLB as one object scaled so its longest side is `size` m, lowest point at z=0, random yaw."""
+    before = set(bpy.data.objects)
+    bpy.ops.import_scene.gltf(filepath=str(path))
+    new = [o for o in bpy.data.objects if o not in before]
+    meshes = [o for o in new if o.type == "MESH"]
+    for o in new:
+        if o.type != "MESH":
+            bpy.data.objects.remove(o, do_unlink=True)
+    if not meshes:
+        return None
+    bpy.ops.object.select_all(action="DESELECT")
+    for o in meshes:
+        o.select_set(True)
+    bpy.context.view_layer.objects.active = meshes[0]
+    if len(meshes) > 1:
+        bpy.ops.object.join()
+    ob = bpy.context.view_layer.objects.active
+    ob.parent = None
+    bpy.ops.object.transform_apply(location=True, rotation=True, scale=True)
+    bb = [Vector(c) for c in ob.bound_box]
+    ext = max(max(p[k] for p in bb) - min(p[k] for p in bb) for k in range(3))
+    ob.scale = (size / max(ext, 1e-6),) * 3
+    ob.rotation_euler = (0, 0, rng.uniform(0, 2 * math.pi))
+    bpy.context.view_layer.update()
+    return ob
+
+
+def scatter(sc, a, loc, surf_ob, rng, keep):
+    """Objaverse clutter on the same surface around loc; footprints kept apart (circles)."""
+    glbs = sorted(Path(a.clutter).glob("*.glb"))
+    lo, hi = map(int, a.n_clutter.split(","))
+    placed, out = list(keep), []
+    dg = bpy.context.evaluated_depsgraph_get()
+    for g in rng.sample(glbs, min(len(glbs), rng.randint(lo, hi))):
+        try:
+            ob = import_glb(g, rng.uniform(0.06, 0.28), rng)
+        except Exception as e:  # noqa: BLE001 - a broken GLB is skipped
+            print("skip", g.name, e)
+            continue
+        if ob is None:
+            continue
+        ws = [ob.matrix_world @ Vector(c) for c in ob.bound_box]
+        rad = max(max(p.x for p in ws) - min(p.x for p in ws), max(p.y for p in ws) - min(p.y for p in ws)) / 2
+        cx, cy = sum(p.x for p in ws) / 8, sum(p.y for p in ws) / 8
+        zmin = min(p.z for p in ws)
+        ok = False
+        for _ in range(25):
+            r, th = rng.uniform(0.08, 0.5), rng.uniform(0, 2 * math.pi)
+            x, y = loc.x + r * math.cos(th), loc.y + r * math.sin(th)
+            if any(math.hypot(x - px, y - py) < rad + pr + 0.01 for px, py, pr in placed):
+                continue
+            flat = True
+            for dx, dy in ((0, 0), (rad, 0), (-rad, 0), (0, rad), (0, -rad)):
+                hit, l2, n2, _, o2, _ = sc.ray_cast(dg, Vector((x + dx, y + dy, loc.z + 0.3)), Vector((0, 0, -1)),
+                                                    distance=0.35)
+                if not hit or o2 != surf_ob or abs(l2.z - loc.z) > 0.01:
+                    flat = False
+                    break
+            if flat:
+                ob.location += Vector((x - cx, y - cy, loc.z - zmin + 0.001))
+                placed.append((x, y, rad))
+                out.append(ob)
+                ok = True
+                break
+        if not ok:
+            bpy.data.objects.remove(ob, do_unlink=True)
     return out
 
 
@@ -152,13 +225,14 @@ def main():
             if obj:
                 bpy.data.objects.remove(obj, do_unlink=True)
             continue
+        clutter = scatter(sc, a, loc, hit_ob, rng, [(loc.x, loc.y, 0.07)]) if a.clutter else []
         cam.location = c
         cam.rotation_euler = (target - c).to_track_quat("-Z", "Y").to_euler()
         sc.camera = cam
         sc.render.filepath = str(out / f"{room}__cam{n}.png")
         bpy.ops.render.render(write_still=True)
-        if obj:
-            bpy.data.objects.remove(obj, do_unlink=True)
+        for o in ([obj] if obj else []) + clutter:
+            bpy.data.objects.remove(o, do_unlink=True)
         n += 1
     print(f"{room}: {n} tabletop views", flush=True)
 
