@@ -2,7 +2,8 @@
 # CPU-bound, one process per room). Generates single rooms (Infinigen 1.0 generate_indoors, BSD-3) in parallel, then
 # renders Infinigen's own view plus DexYCB-style tabletop views with one YCB object as a scale/lighting reference
 # (scripts/m2/infinigen_tabletop.py, Blender 4.2 Cycles on the GPU).
-# Env: ROOMS (default 8 rooms), FAST=1 (fast_solve.gin: fewer solver steps), NCAMS (6), IG_REV (infinigen commit).
+# Env: ROOMS (default 8 rooms), FAST=1 (fast_solve.gin: fewer solver steps; full solve took >2.5 h per room on 16-256
+# vCPU pods), EXTRA_P (more gin overrides), PAR (parallel rooms), NCAMS (6), IG_REV (infinigen commit).
 # Out: $OUT/previews/*.png, $OUT/gen_times.txt; scenes tarred to s3://xray-hands/work/m2/infinigen/scenes/.
 set -ex
 W=/workspace; S=$W/s
@@ -28,12 +29,12 @@ gen() {  # i room
   mkdir -p $d
   (cd $W/infinigen && . $W/igv/bin/activate && timeout ${GEN_TIMEOUT:-9000} python -m infinigen_examples.generate_indoors --seed $1 \
      --task coarse --output_folder $d/coarse -g ${FAST:+fast_solve.gin} singleroom.gin \
-     -p compose_indoors.terrain_enabled=False "restrict_solving.restrict_parent_rooms=[\"$2\"]") > $d/gen.log 2>&1
+     -p compose_indoors.terrain_enabled=False "restrict_solving.restrict_parent_rooms=[\"$2\"]" $EXTRA_P) > $d/gen.log 2>&1
   local rc=$?
   echo "$(basename $d) exit $rc $(( $(date +%s) - t0 )) s" >> $OUT/gen_times.txt
   [ $rc = 0 ] || tail -5 $d/gen.log
 }
-export -f gen; export W OUT FAST
+export -f gen; export W OUT FAST EXTRA_P
 mkdir -p $OUT/progress
 ( while true; do for d in $W/ig/*/; do [ -f $d/gen.log ] && tail -1 $d/gen.log | cut -c1-200 > $OUT/progress/$(basename $d).txt; done
   sleep 60; done ) &
