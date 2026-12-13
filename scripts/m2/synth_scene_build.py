@@ -183,8 +183,9 @@ class BlenderWorker:
     def __init__(self, blender, samples, device):
         import tempfile
         self.tmp = Path(tempfile.mkdtemp(prefix="cyc_"))
-        self.cmd = [blender, "-b", "-noaudio", "--python", str(HERE / "cycles_worker.py"), "--", "--device", device,
-                    "--samples", str(samples)]
+        th = ["-t", os.environ["CYC_THREADS"]] if os.environ.get("CYC_THREADS") else []  # Blender's own thread cap
+        self.cmd = [blender, "-b", "-noaudio", *th, "--python", str(HERE / "cycles_worker.py"), "--", "--device",
+                    device, "--samples", str(samples)]
         self.n = 0
         self._start()
 
@@ -192,6 +193,7 @@ class BlenderWorker:
         import subprocess
         self.p = subprocess.Popen(self.cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                   text=True, bufsize=1)
+        self.buf = b""  # stdout is read raw (os.read): a buffered readline() can hold a reply select() never sees
         self._wait("READY", 300)
 
     def restart(self):
@@ -207,26 +209,37 @@ class BlenderWorker:
         import select
         t0 = time.time()
         tail = []
+        fd = self.p.stdout.fileno()
         while time.time() - t0 < timeout:
-            r, _, _ = select.select([self.p.stdout], [], [], 5)
+            while b"\n" in self.buf:  # complete lines first, then the pipe
+                raw, self.buf = self.buf.split(b"\n", 1)
+                line = raw.decode("utf-8", "replace").rstrip()
+                tail = (tail + [line])[-20:]
+                if line.startswith("@@CYCLES@@"):
+                    msg = line.split(" ", 1)[1].strip()
+                    if msg.startswith(what) or msg.startswith("ERR"):
+                        return msg
+            r, _, _ = select.select([fd], [], [], 5)
             if not r:
                 if self.p.poll() is not None:
                     break
                 continue
-            line = self.p.stdout.readline()
-            if not line:
+            data = os.read(fd, 1 << 16)
+            if not data:
                 break
-            tail = (tail + [line.rstrip()])[-20:]
-            if line.startswith("@@CYCLES@@"):
-                msg = line.split(" ", 1)[1].strip()
-                if msg.startswith(what) or msg.startswith("ERR"):
-                    return msg
+            self.buf += data
         raise RuntimeError(f"blender worker: no {what} in {timeout}s; last output: {' | '.join(tail)[-800:]}")
 
     def render(self, spec, arrays, timeout=90, retry=True):
         """Frames take ~2-5 s on a GPU; a rare Cycles hang (seen at the first sample, under several Blenders per GPU)
         costs `timeout`, then a fresh Blender and one retry."""
         try:
+            return self._render(spec, arrays, timeout)
+        except BrokenPipeError as e:  # the Blender died between frames: a fresh one, then the retry below
+            if not retry:
+                raise
+            self.restart()
+            print(f"[cyc] {os.getpid()} retry after: {e!r}", flush=True)
             return self._render(spec, arrays, timeout)
         except RuntimeError as e:
             if not retry or "no OK" not in str(e):

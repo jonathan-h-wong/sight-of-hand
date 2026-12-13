@@ -48,13 +48,11 @@ for sh in ix.shard.unique():
                 open(f"/workspace/s/npz/{m.name}", "wb").write(tf.extractfile(m).read())
 print(len(ix), "query samples")
 PY
-# (1)(2) twins. On the CPU by default (many Blenders on one GPU hang on most frames after a while; 24 x 8 threads
-# on a 192-vCPU pod is fast enough for 2 x 727 small frames)
+# (1)(2) twins (DEVICE=CPU with CYC_THREADS=8 and WORKERS ~ vCPUs / 8 also works)
 TW=$W/tw
-export CYC_THREADS=${CYC_THREADS:-8}
 (cd scripts/m2 && python3 twin_dexycb.py --data $S/data --npz $S/npz --ycb $S/ycb/models --calib $S/calibration \
   --mano-dir $S/mano/mano_v1_2/models --hdri $S/hdri --hand-tex $S/hand_tex --uv-dir $S/hand_tex --blender $BL \
-  --out $TW --workers ${WORKERS:-$(( $(nproc) / 8 ))} --samples ${SAMPLES:-64} --device ${DEVICE:-CPU} ${LIMIT:+--limit $LIMIT}) 2>&1 | grep -v libpng
+  --out $TW --workers ${WORKERS:-8} --samples ${SAMPLES:-64} --device ${DEVICE:-GPU} ${LIMIT:+--limit $LIMIT}) 2>&1 | grep -v libpng
 cp $TW/twins.parquet $OUT/
 # (3) camera statistics: fit on the DexYCB references (train split)
 python3 scripts/m2/camera_match.py fit --real $S/data/refs --out $OUT/dexycb_cam.parquet
