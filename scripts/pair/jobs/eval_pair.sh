@@ -18,6 +18,9 @@ WA="--lora-512-hand $W/lora/LORA_512_HAND.pt --lora-512-obj $W/lora/LORA_512_OBJ
 if [ -n "${PAIR:-}" ]; then WA="$WA --pair $W/lora/PAIR.pt"
 else WA="$WA --lora-ss-hand $W/lora/LORA_SS_HAND.pt --lora-ss-obj $W/lora/LORA_SS_OBJ.pt"; fi
 if [ -n "${AMODAL:-}" ]; then mkdir -p $W/am; aws s3 cp --quiet $AMODAL/val.tar - | tar -xf - -C $W/am; WA="$WA --amodal-dir $W/am/val"; fi
+# IMAGES_TAR (S3 tar) + IMAGES_DIR (dir inside it): replacement frames <dir>/<key>.jpg (--image-dir), e.g. Cycles twins
+if [ -n "${IMAGES_TAR:-}" ]; then mkdir -p $W/img; aws s3 cp --quiet $IMAGES_TAR - | tar -xf - -C $W/img
+  WA="$WA --image-dir $W/img/$IMAGES_DIR"; fi
 cd $PX
 python3 /root/code/scripts/pair/eval_pair.py --meta $W/meta_val.parquet $OG \
   --keys $W/eval_keys.txt --hand-pad ${HAND_PAD:-1.5} $WA --row ${ROW:-pair} --out $OUT/eval_${ROW:-pair} ${EVAL_ARGS:-}

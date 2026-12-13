@@ -117,6 +117,8 @@ def main():
     ap.add_argument("--save-every", type=int, default=7)
     ap.add_argument("--no-pen", action="store_true", help="skip the predicted-penetration score (trimesh ray parity: "
                     "minutes per frame on large object meshes; the benchmark scorer measures it instead)")
+    ap.add_argument("--image-dir", help="replacement RGB frames <dir>/<key>.jpg (same camera and size, e.g. the Cycles "
+                    "twins of scripts/m2/twin_dexycb.py); the label matte, geometry and boxes stay DexYCB's")
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
     faulthandler.dump_traceback_later(900, repeat=True)  # setup stuck for 15 min (seen on some hosts) dumps stacks
@@ -137,6 +139,8 @@ def main():
     idx = pd.read_parquet(io.BytesIO(s3.get_object(Bucket=BUCKET, Key=f"{a.prefix}/index.parquet")["Body"].read()))
     idx = idx.set_index("key")
     keys = [k for k in keys if k in meta.index and (geo_o_tab is None or k in geo_o_tab.index) and k in idx.index]
+    if a.image_dir:
+        keys = [k for k in keys if (Path(a.image_dir) / f"{k}.jpg").exists()]
     print(f"{len(keys)} frames in this shard", flush=True)
 
     pipe = build_pipeline(argparse.Namespace(lora_ss=None, lora_512=a.lora_512_hand, lora_1024=None, rank=a.rank,
@@ -197,7 +201,8 @@ def main():
             gh = BC.box_crop(m["box_hand"], K, BC.part_distance(hv_gt), a.hand_pad, 512)
             gh.update(pad=a.hand_pad, side_mm=float(gh["L_n"] * gh["r"] * 1000))
             geos["hand"] = gh
-            rgba = full_rgba(raw[key]["jpg"], raw[key]["png"])
+            jpg = (Path(a.image_dir) / f"{key}.jpg").read_bytes() if a.image_dir else raw[key]["jpg"]
+            rgba = full_rgba(jpg, raw[key]["png"])
             imgs, cams, conds = {}, {}, {}
             for p in ("hand", "obj"):
                 im = C.crop_image(rgba, K, geos[p]).astype(np.float32)
