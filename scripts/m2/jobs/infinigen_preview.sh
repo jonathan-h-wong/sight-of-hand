@@ -13,6 +13,8 @@ pip install -q uv
 git clone -q https://github.com/princeton-vl/infinigen $W/infinigen
 git -C $W/infinigen checkout -q ${IG_REV:-3a33ea7191a9cece395eb572ee6136643b3c2a80}
 git -C $W/infinigen submodule update --init --depth 1 src/infinigen/infinigen_gpl
+# no shelf "nature trinkets": they can be procedural animals, which took >25 min each (irrelevant for tabletops)
+sed -i '/elements.NatureShelfTrinketsFactory,/d' $W/infinigen/src/infinigen_examples/constraints/semantics.py
 (cd $W/infinigen && uv venv -q --python 3.11 $W/igv && . $W/igv/bin/activate && \
   INFINIGEN_MINIMAL_INSTALL=True uv pip install -q -e ".[infinigen1]")
 BV=4.2.23; curl -sL https://download.blender.org/release/Blender4.2/blender-$BV-linux-x64.tar.xz | tar -xJ -C $W
@@ -32,6 +34,9 @@ gen() {  # i room
   [ $rc = 0 ] || tail -5 $d/gen.log
 }
 export -f gen; export W OUT FAST
+mkdir -p $OUT/progress
+( while true; do for d in $W/ig/*/; do [ -f $d/gen.log ] && tail -1 $d/gen.log | cut -c1-200 > $OUT/progress/$(basename $d).txt; done
+  sleep 60; done ) &
 i=0; for r in $ROOMS; do echo "$i $r"; i=$((i+1)); done | xargs -P ${PAR:-8} -L 1 bash -c 'gen $0 $1'
 cat $OUT/gen_times.txt
 ls $W/ig/*/coarse/scene.blend  # fails the job when no room was generated
