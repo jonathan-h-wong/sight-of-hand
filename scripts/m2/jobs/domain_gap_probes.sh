@@ -49,10 +49,14 @@ for sh in ix.shard.unique():
 print(len(ix), "query samples")
 PY
 # (1)(2) twins (DEVICE=CPU with CYC_THREADS=8 and WORKERS ~ vCPUs / 8 also works)
-TW=$W/tw
+# stages are checkpointed to $P so a rerun resumes (twins, INSID3 on the twins / cycles_cam)
+TW=$W/tw; P=s3://xray-hands/work/m2/gap_probes
+have() { aws s3 ls $P/$1 > /dev/null 2>&1; }
+if have tw.tar; then aws s3 cp --quiet $P/tw.tar - | tar -xf - -C $W; else
 (cd scripts/m2 && python3 twin_dexycb.py --data $S/data --npz $S/npz --ycb $S/ycb/models --calib $S/calibration \
   --mano-dir $S/mano/mano_v1_2/models --hdri $S/hdri --hand-tex $S/hand_tex --uv-dir $S/hand_tex --blender $BL \
   --out $TW --workers ${WORKERS:-8} --samples ${SAMPLES:-64} --device ${DEVICE:-GPU} ${LIMIT:+--limit $LIMIT}) 2>&1 | grep -v libpng
+[ -n "$LIMIT" ] || tar -cf - -C $W tw | aws s3 cp --quiet - $P/tw.tar; fi
 cp $TW/twins.parquet $OUT/
 # (3) camera statistics: fit on the DexYCB references (train split)
 python3 scripts/m2/camera_match.py fit --real $S/data/refs --out $OUT/dexycb_cam.parquet
@@ -79,13 +83,17 @@ git clone -q https://github.com/facebookresearch/dinov3 $W/dinov3 && git -C $W/d
 WF=$W/dinov3_vitl16_pretrain_lvd1689m-8aa4cbdd.pth
 curl -sfL -o $WF https://huggingface.co/xysun917/dinov3-vitl16/resolve/main/$(basename $WF)
 [ "$(sha256sum $WF | cut -c1-8)" = 8aa4cbdd ] || { echo "DINOv3 weights hash mismatch"; exit 1; }
+if have cvc_ins.tar; then aws s3 cp --quiet $P/cvc_ins.tar - | tar -xf - -C $W/cvc; else
 python3 scripts/insid3/insid3_train_masks.py --frames $W/cvc --refs $W/cvc_refs --insid3 $W/insid3 --dinov3 $W/dinov3 \
   --weights $WF --shots 5 --check 2 2> >(grep -v '%' >&2)
+(cd $W/cvc && ls | grep '_ins\.png$' | tar -cf - -T - | aws s3 cp --quiet - $P/cvc_ins.tar); fi
 for m in comp_raw comp_match hdri hdri_cam; do
+  if have bt_$m.tar; then aws s3 cp --quiet $P/bt_$m.tar - | tar -xf - -C $W; continue; fi
   python3 scripts/insid3/box_test.py --data $TW/$m --insid3 $W/insid3 --dinov3 $W/dinov3 --weights $WF --shots 5 \
     --image-size 1024 --n-vis 0 --out $W/bt_$m 2> >(grep -v '%' >&2)
+  tar -cf - -C $W bt_$m | aws s3 cp --quiet - $P/bt_$m.tar
 done
-aws s3 sync --quiet $W/bt_comp_raw/masks $OUT/insid3_comp_raw  # a sample set of prompts for inspection
+for m in comp_raw comp_match hdri hdri_cam; do cp $W/bt_$m/rows.parquet $OUT/insid3_rows_$m.parquet || true; done
 # heads x sets
 aws s3 sync --quiet $J/insid3_box_v1/out/s1024/masks $W/insid3_masks
 mkdir -p $W/v/cycles && aws s3 cp --quiet s3://xray-hands/work/m2/prompted_v3c/val_part_0.tar - | tar -xf - -C $W/v/cycles
