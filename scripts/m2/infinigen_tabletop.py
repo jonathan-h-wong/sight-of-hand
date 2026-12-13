@@ -2,8 +2,9 @@
 
     blender -b <scene.blend> -P infinigen_tabletop.py -- --out DIR [--ycb MODELS_DIR] [--n-cams 6] [--device GPU]
 
-Finds support surfaces (tables, counters, desks, islands) by name, ray-casts their top, puts one YCB object on each
-chosen spot, and renders it with Cycles from cameras placed like DexYCB's (0.55-1.1 m away, 20-55 deg down, 640x480,
+Finds tabletop spots geometrically (Infinigen 2.0 names its objects generically): rays cast down from 1.4 m on a 5 cm
+grid; a spot is a hit facing up at 0.4-1.2 m whose 8 cm neighbourhood is flat and on the same object. Puts one YCB
+object on each chosen spot, and renders it with Cycles from cameras placed like DexYCB's (0.55-1.1 m away, 20-55 deg down, 640x480,
 fx ~ 616). Also renders Infinigen's own camera. Cameras whose line of sight to the spot is blocked are skipped.
 Writes DIR/<room>__cam<i>.png and DIR/<room>__own.png.
 """
@@ -56,26 +57,38 @@ def setup_render(a):
     return sc
 
 
-def surfaces():
-    """(object, top z, world-space xy footprint) for support furniture, largest first."""
-    out = []
-    for ob in bpy.data.objects:
-        n = ob.name.lower()
-        if ob.type != "MESH" or "spawn_asset" not in n or not any(s in n for s in SURF) or ob.hide_render:
-            continue
-        bb = [ob.matrix_world @ Vector(c) for c in ob.bound_box]
-        xs, ys, zs = [p.x for p in bb], [p.y for p in bb], [p.z for p in bb]
-        w, d, h = max(xs) - min(xs), max(ys) - min(ys), max(zs)
-        if w * d < 0.15 or not 0.4 < h < 1.3:  # tabletop-sized and -high
-            continue
-        out.append((ob, h, (min(xs), max(xs), min(ys), max(ys))))
-    return sorted(out, key=lambda s: -(s[2][1] - s[2][0]) * (s[2][3] - s[2][2]))
-
-
-def top_hit(sc, x, y, z0):
+def spots(sc, step=0.05, ring=0.08):
+    """Flat upward-facing points 0.4-1.2 m high with an 8 cm flat ring on the same object: (location, object)."""
     dg = bpy.context.evaluated_depsgraph_get()
-    hit, loc, nrm, _, ob, _ = sc.ray_cast(dg, Vector((x, y, z0 + 0.5)), Vector((0, 0, -1)), distance=1.0)
-    return (loc, ob) if hit and nrm.z > 0.9 else (None, None)
+    xs, ys = [], []
+    for ob in bpy.data.objects:
+        if ob.type == "MESH" and not ob.hide_render:
+            for c in ob.bound_box:
+                w = ob.matrix_world @ Vector(c)
+                xs.append(w.x)
+                ys.append(w.y)
+    x0, x1, y0, y1 = min(xs), max(xs), min(ys), max(ys)
+
+    def down(x, y):
+        hit, loc, nrm, _, ob, _ = sc.ray_cast(dg, Vector((x, y, 1.4)), Vector((0, 0, -1)), distance=1.2)
+        return (loc, ob) if hit and nrm.z > 0.95 and 0.4 < loc.z < 1.2 else (None, None)
+
+    out = []
+    nx, ny = int((x1 - x0) / step), int((y1 - y0) / step)
+    for i in range(nx):
+        for j in range(ny):
+            loc, ob = down(x0 + i * step, y0 + j * step)
+            if loc is None:
+                continue
+            ok = True
+            for dx, dy in ((ring, 0), (-ring, 0), (0, ring), (0, -ring)):
+                l2, o2 = down(loc.x + dx, loc.y + dy)
+                if l2 is None or o2 != ob or abs(l2.z - loc.z) > 0.01:
+                    ok = False
+                    break
+            if ok:
+                out.append((loc, ob))
+    return out
 
 
 def visible(sc, cam, target, skip):
@@ -89,6 +102,16 @@ def place_ycb(a, name, loc, rng):
     p = Path(a.ycb) / name / "textured_simple.obj"
     bpy.ops.wm.obj_import(filepath=str(p), forward_axis="Y", up_axis="Z")
     ob = bpy.context.selected_objects[0]
+    mat = bpy.data.materials.new(name)  # the .mtl import comes out untextured; build it from texture_map.png
+    mat.use_nodes = True
+    nt = mat.node_tree
+    tex = nt.nodes.new("ShaderNodeTexImage")
+    tex.image = bpy.data.images.load(str(p.parent / "texture_map.png"), check_existing=True)
+    bsdf = nt.nodes["Principled BSDF"]
+    bsdf.inputs["Roughness"].default_value = 0.5
+    nt.links.new(tex.outputs["Color"], bsdf.inputs["Base Color"])
+    ob.data.materials.clear()
+    ob.data.materials.append(mat)
     ob.rotation_euler = (0, 0, rng.uniform(0, 2 * math.pi))
     bpy.context.view_layer.update()
     zmin = min((ob.matrix_world @ Vector(c)).z for c in ob.bound_box)
@@ -101,15 +124,16 @@ def main():
     rng = random.Random(a.seed)
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
-    room = Path(bpy.data.filepath).parent.parent.name or "room"
+    d = Path(bpy.data.filepath).parent
+    room = d.parent.name if d.name == "coarse" else d.name  # Infinigen 1.0: <room>/coarse/scene.blend; 2.0: <room>/scene.blend
     sc = setup_render(a)
     own = [o for o in bpy.data.objects if o.type == "CAMERA"]
     if own:
         sc.camera = own[0]
         sc.render.filepath = str(out / f"{room}__own.png")
         bpy.ops.render.render(write_still=True)
-    surf = surfaces()
-    print(f"{len(surf)} support surfaces: {[s[0].name[:40] for s in surf[:8]]}", flush=True)
+    cand = spots(sc)
+    print(f"{len(cand)} tabletop spots on {len({id(o) for _, o in cand})} objects", flush=True)
     cam_data = bpy.data.cameras.new("tabletop")
     cam_data.lens_unit = "FOV"
     cam_data.angle = 2 * math.atan(320 / 616.0)
@@ -117,15 +141,9 @@ def main():
     cam = bpy.data.objects.new("tabletop", cam_data)
     sc.collection.objects.link(cam)
     n, tries = 0, 0
-    while surf and n < a.n_cams and tries < 40 * a.n_cams:
+    while cand and n < a.n_cams and tries < 40 * a.n_cams:
         tries += 1
-        ob, h, (x0, x1, y0, y1) = surf[(n + tries) % min(len(surf), 4)]
-        m = 0.12
-        if x1 - x0 < 2 * m or y1 - y0 < 2 * m:
-            continue
-        loc, hit_ob = top_hit(sc, rng.uniform(x0 + m, x1 - m), rng.uniform(y0 + m, y1 - m), h)
-        if loc is None:
-            continue
+        loc, hit_ob = rng.choice(cand)
         dist, elev, yaw = rng.uniform(0.55, 1.1), math.radians(rng.uniform(20, 55)), rng.uniform(0, 2 * math.pi)
         target = loc + Vector((0, 0, 0.08))
         c = target + dist * Vector((math.cos(elev) * math.cos(yaw), math.cos(elev) * math.sin(yaw), math.sin(elev)))
