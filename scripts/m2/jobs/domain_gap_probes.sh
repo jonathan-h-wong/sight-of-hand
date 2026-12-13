@@ -54,7 +54,7 @@ TW=$W/tw
 export CYC_THREADS=${CYC_THREADS:-8}
 (cd scripts/m2 && python3 twin_dexycb.py --data $S/data --npz $S/npz --ycb $S/ycb/models --calib $S/calibration \
   --mano-dir $S/mano/mano_v1_2/models --hdri $S/hdri --hand-tex $S/hand_tex --uv-dir $S/hand_tex --blender $BL \
-  --out $TW --workers ${WORKERS:-24} --samples ${SAMPLES:-64} --device ${DEVICE:-CPU} ${LIMIT:+--limit $LIMIT}) 2>&1 | grep -v libpng
+  --out $TW --workers ${WORKERS:-$(( $(nproc) / 8 ))} --samples ${SAMPLES:-64} --device ${DEVICE:-CPU} ${LIMIT:+--limit $LIMIT}) 2>&1 | grep -v libpng
 cp $TW/twins.parquet $OUT/
 # (3) camera statistics: fit on the DexYCB references (train split)
 python3 scripts/m2/camera_match.py fit --real $S/data/refs --out $OUT/dexycb_cam.parquet
