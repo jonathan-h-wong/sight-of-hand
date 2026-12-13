@@ -16,7 +16,7 @@ from pathlib import Path
 import bpy
 from mathutils import Vector
 
-SURF = ("table", "counter", "desk", "island", "sideboard", "dresser", "shelf", "cabinet")
+SURF = ("table", "counter", "desk", "island", "sideboard", "dresser", "cabinet")
 YCB = ["003_cracker_box", "004_sugar_box", "005_tomato_soup_can", "006_mustard_bottle", "010_potted_meat_can",
        "021_bleach_cleanser", "024_bowl", "025_mug", "035_power_drill", "019_pitcher_base"]
 
@@ -60,7 +60,8 @@ def surfaces():
     """(object, top z, world-space xy footprint) for support furniture, largest first."""
     out = []
     for ob in bpy.data.objects:
-        if ob.type != "MESH" or not any(s in ob.name.lower() for s in SURF) or ob.hide_render:
+        n = ob.name.lower()
+        if ob.type != "MESH" or "spawn_asset" not in n or not any(s in n for s in SURF) or ob.hide_render:
             continue
         bb = [ob.matrix_world @ Vector(c) for c in ob.bound_box]
         xs, ys, zs = [p.x for p in bb], [p.y for p in bb], [p.z for p in bb]

@@ -20,11 +20,11 @@ BL=$W/blender-$BV-linux-x64/blender
 mkdir -p $S/ycb $OUT/previews
 aws s3 cp --quiet s3://xray-hands/raw/dexycb/models.tar.gz - | tar -xzf - -C $S/ycb --wildcards '*textured_simple.obj*' '*texture_map.png'
 YCB=$(dirname $(find $S/ycb -name textured_simple.obj | head -1))/..
-ROOMS=${ROOMS:-"Kitchen DiningRoom LivingRoom Bedroom Kitchen DiningRoom LivingRoom Bathroom"}
+ROOMS=${ROOMS:-"Kitchen DiningRoom Kitchen DiningRoom LivingRoom Kitchen DiningRoom Bedroom"}
 gen() {  # i room
   local d=$W/ig/$(printf %02d $1)_$2 t0=$(date +%s)
   mkdir -p $d
-  (cd $W/infinigen && . $W/igv/bin/activate && timeout 5400 python -m infinigen_examples.generate_indoors --seed $1 \
+  (cd $W/infinigen && . $W/igv/bin/activate && timeout ${GEN_TIMEOUT:-9000} python -m infinigen_examples.generate_indoors --seed $1 \
      --task coarse --output_folder $d/coarse -g ${FAST:+fast_solve.gin} singleroom.gin \
      -p compose_indoors.terrain_enabled=False "restrict_solving.restrict_parent_rooms=[\"$2\"]") > $d/gen.log 2>&1
   echo "$(basename $d) exit $? $(( $(date +%s) - t0 )) s" >> $OUT/gen_times.txt
