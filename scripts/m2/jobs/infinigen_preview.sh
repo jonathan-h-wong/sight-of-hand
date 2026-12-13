@@ -8,7 +8,7 @@ set -ex
 W=/workspace; S=$W/s
 apt-get update -qq && apt-get install -y -qq wget cmake g++ libgles2-mesa-dev libglew-dev libglfw3-dev libglm-dev \
   zlib1g-dev libx11-6 libxi6 libxxf86vm1 libxfixes3 libxrender1 libgl1 libxkbcommon0 libsm6 libice6 libegl1 \
-  xz-utils git > /dev/null
+  xz-utils git libglib2.0-0 libgomp1 > /dev/null
 pip install -q uv
 git clone -q https://github.com/princeton-vl/infinigen $W/infinigen
 git -C $W/infinigen checkout -q ${IG_REV:-3a33ea7191a9cece395eb572ee6136643b3c2a80}
@@ -27,11 +27,14 @@ gen() {  # i room
   (cd $W/infinigen && . $W/igv/bin/activate && timeout ${GEN_TIMEOUT:-9000} python -m infinigen_examples.generate_indoors --seed $1 \
      --task coarse --output_folder $d/coarse -g ${FAST:+fast_solve.gin} singleroom.gin \
      -p compose_indoors.terrain_enabled=False "restrict_solving.restrict_parent_rooms=[\"$2\"]") > $d/gen.log 2>&1
-  echo "$(basename $d) exit $? $(( $(date +%s) - t0 )) s" >> $OUT/gen_times.txt
+  local rc=$?
+  echo "$(basename $d) exit $rc $(( $(date +%s) - t0 )) s" >> $OUT/gen_times.txt
+  [ $rc = 0 ] || tail -5 $d/gen.log
 }
 export -f gen; export W OUT FAST
 i=0; for r in $ROOMS; do echo "$i $r"; i=$((i+1)); done | xargs -P ${PAR:-8} -L 1 bash -c 'gen $0 $1'
 cat $OUT/gen_times.txt
+ls $W/ig/*/coarse/scene.blend  # fails the job when no room was generated
 for d in $W/ig/*/; do
   b=$d/coarse/scene.blend
   [ -f $b ] || { tail -20 $d/gen.log; continue; }
@@ -39,4 +42,4 @@ for d in $W/ig/*/; do
     --seed $(basename $d | cut -c1-2) 2>&1 | grep -vE "^Fra:|Sample [0-9]" | tail -15
   tar -cf - -C $d coarse | aws s3 cp --quiet - s3://xray-hands/work/m2/infinigen/scenes/$(basename $d).tar
 done
-ls $OUT/previews | wc -l
+[ $(ls $OUT/previews | wc -l) -gt 0 ]
