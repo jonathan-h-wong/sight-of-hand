@@ -15,10 +15,13 @@ set -ex
 W=/workspace; J=s3://xray-hands/work/b0/jobs; S=$W/s
 F=s3://xray-hands/work/m2/objv_filter; P=s3://xray-hands/work/m2/infinigen/twins
 have() { aws s3 ls $1 > /dev/null 2>&1; }
-for i in 1 2 3; do  # retried: a mirror once served a corrupt .deb (hash sum mismatch)
+for i in 1 2 3; do  # retried on other mirrors: archive.ubuntu.com served corrupt files (hash sum mismatch)
   apt-get update -qq && apt-get install -y -qq libx11-6 libxi6 libxxf86vm1 libxfixes3 libxrender1 libgl1 libxkbcommon0 \
     libsm6 libice6 libegl1 xz-utils libglib2.0-0 libgomp1 > /dev/null && break
   apt-get clean; rm -rf /var/lib/apt/lists/*; sleep 20; [ $i = 3 ] && exit 1
+  m=$([ $i = 1 ] && echo http://mirrors.edge.kernel.org/ubuntu || echo http://mirror.math.princeton.edu/pub/ubuntu)
+  sed -i -E "s#http://[a-z.]*(archive|security)\.ubuntu\.com/ubuntu/?#$m/#g; s#http://mirrors\.edge\.kernel\.org/ubuntu/#$m/#g" \
+    /etc/apt/sources.list /etc/apt/sources.list.d/*.list 2>/dev/null || true
 done
 python3 -c 'import torch' 2>/dev/null || pip install -q torch==2.7.1 torchvision==0.22.1 --index-url https://download.pytorch.org/whl/cu126
 pip install -q trimesh embreex rtree scipy libigl pillow opencv-python-headless pygltflib pandas pyarrow boto3 pyyaml \
