@@ -237,4 +237,5 @@ def main():
     print(f"{room}: {n} tabletop views", flush=True)
 
 
-main()
+if __name__ == "__main__":
+    main()

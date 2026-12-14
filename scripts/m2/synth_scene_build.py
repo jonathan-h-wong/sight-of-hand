@@ -477,11 +477,21 @@ def build_scene(rng, hand_V, hand_F, joints, obj_parts, Ro, to, V0, F0, rest_R, 
 def cycles_render(sc, env, K, R, t, rng, with_hand=True, transparent=False):
     """Render a built scene with Blender Cycles (cycles_worker.py): same geometry, cameras and masks as the Embree
     path; materials from the GLBs, the scanned skin, HDRI-only lighting."""
+    bw = _W["blender"]
+    spec, arrays = cycles_spec(sc, env, K, R, t, rng, bw.tmp / f"t{bw.n + 1}", with_hand, transparent)
+    return bw.render(spec, arrays)
+
+
+def cycles_spec(sc, env, K, R, t, rng, tmp_prefix, with_hand=True, transparent=False):
+    """The cycles_worker.py spec (meta, arrays) of a built scene; in-memory images go to <tmp_prefix>_<i>.png.
+    env=None: no world (a scene that brings its own, e.g. an Infinigen room)."""
     import cv2
-    bw, assets = _W["blender"], _W.get("assets")
+    assets = _W.get("assets")
     arrays = {"K": K, "R": R, "t": t}
-    spec = {"W": W, "H": H, "hdri": env.path, "yaw": float(env.yaw), "strength": float(env.k),
-            "seed": int(rng.integers(1 << 30)), "meshes": [], "glbs": [], "transparent": bool(transparent)}
+    spec = {"W": W, "H": H, "seed": int(rng.integers(1 << 30)), "meshes": [], "glbs": [],
+            "transparent": bool(transparent)}
+    if env is not None:
+        spec.update(hdri=env.path, yaw=float(env.yaw), strength=float(env.k))
     if with_hand and sc["hand_skin"] is not None:
         hs, uv, _ = sc["hand_skin"]
         hV, hF = sc["hand"]
@@ -495,13 +505,13 @@ def cycles_render(sc, env, K, R, t, rng, with_hand=True, transparent=False):
         if isinstance(m.get("image"), str):  # a texture file on disk (kept in Blender's image cache)
             d["image"] = m["image"]
         elif m.get("image") is not None:
-            p = bw.tmp / f"t{bw.n + 1}_{i}.png"
+            p = Path(f"{tmp_prefix}_{i}.png")
             cv2.imwrite(str(p), (np.clip(m["image"], 0, 1)[..., ::-1] * 255).astype(np.uint8))
             d["image"], d["image_tmp"] = str(p), True
         spec["meshes"].append(d)
     for uid, A, b in sc["glbs"]:
         spec["glbs"].append(assets.placement(uid, np.asarray(A, np.float64), np.asarray(b, np.float64)))
-    return bw.render(spec, arrays)
+    return spec, arrays
 
 
 def pick_camera(rng, sc, hand_V, ov, K, with_hand=True, tries=40, trunc=False):

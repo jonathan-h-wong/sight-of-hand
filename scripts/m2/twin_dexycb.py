@@ -10,6 +10,8 @@ b0_dexycb_s0_v1 sample (hand_v, obj_pose, K in the camera frame), the textured Y
          comp_match scaled so the hand + object region has the photo's mean luminance there.
   hdri   hand + object + synthetic arm + textured table, HDRI background: the synthetic pipeline's look with
          DexYCB's objects, grasps and cameras (vs the m2_scene_v3c Cycles val: Objaverse objects, ForeHOI grasps).
+  ig     (--ig-specs) only the scene specs (hand + object + arm in the tag frame, camera) for infinigen_twin.py,
+         which puts them on a table in an Infinigen room.
 
 Writes <out>/<mode>/queries/<key>.jpg for mode in comp_raw, comp_match, hdri (GT masks: copy from the box-test data).
 
@@ -45,7 +47,9 @@ def _init(a):
     import yaml
     import mano_np
     SB._W.update(hdris=sorted(str(p) for p in Path(a.hdri).glob("*.hdr")), indoor=SB._indoor(a.hdri),
-                 skins=SB.HandSkins(a.hand_tex, a.uv_dir), blender=SB.BlenderWorker(a.blender, a.samples, a.device))
+                 skins=SB.HandSkins(a.hand_tex, a.uv_dir))
+    if not a.ig_specs:
+        SB._W["blender"] = SB.BlenderWorker(a.blender, a.samples, a.device)
     cal = {}
     for p in sorted(glob.glob(f"{a.calib}/extrinsics_*/extrinsics.yml")):
         cal[p.split("extrinsics_")[1].split("/")[0]] = yaml.load(open(p), Loader=yaml.UnsafeLoader)
@@ -96,6 +100,13 @@ def one(row):
         c = np.concatenate([hV, oV])[:, :2].mean(0)
         TV = np.array([[c[0] - 1, c[1] - 1, 0], [c[0] + 1, c[1] - 1, 0], [c[0] + 1, c[1] + 1, 0], [c[0] - 1, c[1] + 1, 0]])
         TF = np.array([[0, 1, 2], [0, 2, 3]])
+        if a.ig_specs:  # Infinigen twins: hand + object + arm in the tag frame; the room brings table, light, camera
+            ap, ac, *_ = SB.arm_meshes(rng, hV, hF, J, SR.lin_to_srgb(skin[2]))
+            sc = {"hand_skin": skin, "hand": (hV, hF), "glbs": [], "cyc": [obj] + ac}
+            spec, arr = SB.cycles_spec(sc, None, K, R, t, rng, Path(a.out) / "ig_specs" / f"{key}_tex")
+            spec.update(key=key, n_obj_v=len(oV))
+            np.savez(Path(a.out) / "ig_specs" / f"{key}.npz", meta=__import__("json").dumps(spec), **arr)
+            return {"key": key, "ok": True}
         env = SR.Env(SB.pick_hdri(rng), rng)
         real = np.asarray(Image.open(Path(a.data) / "queries" / f"{key}.jpg").convert("RGB")).astype(np.float32) / 255
         out = {}
@@ -142,8 +153,11 @@ def main():
     ap.add_argument("--device", default="GPU")
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--ig-specs", action="store_true", help="only write <out>/ig_specs/<key>.npz (infinigen_twin.py)")
     a = ap.parse_args()
-    for m in ("comp_raw", "comp_match", "hdri"):
+    if a.ig_specs:
+        (Path(a.out) / "ig_specs").mkdir(parents=True, exist_ok=True)
+    for m in () if a.ig_specs else ("comp_raw", "comp_match", "hdri"):
         (Path(a.out) / m / "queries").mkdir(parents=True, exist_ok=True)
     q = pd.read_parquet(Path(a.data) / "queries.parquet")
     if a.limit:

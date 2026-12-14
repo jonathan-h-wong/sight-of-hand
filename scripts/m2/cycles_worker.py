@@ -266,9 +266,20 @@ def render(S, spec_path):
     sc = bpy.context.scene
     W, H = int(meta["W"]), int(meta["H"])
     sc.render.resolution_x, sc.render.resolution_y = W, H
-    # camera: OpenCV (x right, y down, z forward) world->camera R, t -> Blender camera (looks down -z, y up)
-    K, R, t = z["K"], z["R"], z["t"]
-    cam = S["cam"]
+    set_camera(S["cam"], z["K"], z["R"], z["t"], W, H)
+    # world
+    S["env"].image = image(S, meta["hdri"], "Linear Rec.709")
+    S["map"].inputs["Rotation"].default_value[2] = float(meta["yaw"])
+    S["bg"].inputs["Strength"].default_value = float(meta["strength"])
+    add_frame(S, z, meta)
+    sc.cycles.seed = int(meta.get("seed", 0))
+    sc.render.filepath = meta["out"]
+    bpy.ops.render.render(write_still=True)
+    return meta["out"]
+
+
+def set_camera(cam, K, R, t, W, H):
+    """OpenCV (x right, y down, z forward) world->camera R, t -> Blender camera (looks down -z, y up)."""
     cam.data.sensor_fit = "HORIZONTAL"
     cam.data.sensor_width = 36.0
     cam.data.lens = K[0, 0] * 36.0 / W
@@ -280,10 +291,10 @@ def render(S, spec_path):
     M = np.eye(4)
     M[:3, :3], M[:3, 3] = Rc, C
     cam.matrix_world = Matrix(M.tolist())
-    # world
-    S["env"].image = image(S, meta["hdri"], "Linear Rec.709")
-    S["map"].inputs["Rotation"].default_value[2] = float(meta["yaw"])
-    S["bg"].inputs["Strength"].default_value = float(meta["strength"])
+
+
+def add_frame(S, z, meta):
+    """The spec's hand, meshes and GLB placements, into S["frame"]."""
     # hand (MANO, scanned skin)
     if "hand_V" in z.files:
         hm = meta["hand"]
@@ -318,10 +329,6 @@ def render(S, spec_path):
         e.instance_collection = col
         e.matrix_world = Matrix(np.asarray(g["M"], np.float64).tolist()) @ GLTF_TO_BL.inverted()
         S["frame"].objects.link(e)
-    sc.cycles.seed = int(meta.get("seed", 0))
-    sc.render.filepath = meta["out"]
-    bpy.ops.render.render(write_still=True)
-    return meta["out"]
 
 
 def main():
@@ -342,4 +349,5 @@ def main():
             say("ERR " + (repr(e) + " " + traceback.format_exc()[-400:]).replace("\n", " | "))
 
 
-main()
+if __name__ == "__main__":
+    main()
