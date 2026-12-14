@@ -1,0 +1,18 @@
+Infinigen DexYCB twins (m2_igtw): 683/727 box-test frames placed in 24 Infinigen 2.0 rooms; INSID3-prompt box IoU, same 683 keys
+set             dexycb  twin_hdri  twin_ig  twin_ig_cam
+head      part                                         
+embree_v2 hand   0.690      0.875    0.831        0.784
+          obj    0.646      0.851    0.748        0.697
+embree_v3 hand   0.701      0.863    0.833        0.780
+          obj    0.660      0.802    0.699        0.646
+real      hand   0.816      0.758    0.753        0.720
+          obj    0.791      0.848    0.774        0.708
+
+Objaverse filter:
+2101 / 4971 kept (thr 0.5); by split:
+        sum  count
+split             
+train  1982   4707
+val     119    264
+drop reasons: {'clip': 2130, 'flat': 1119, 'meta': 245, 'heavy': 8, 'sheet': 3}
+p_good quantiles: {0.1: 0.06, 0.25: 0.23, 0.5: 0.61, 0.75: 0.91, 0.9: 0.99}
