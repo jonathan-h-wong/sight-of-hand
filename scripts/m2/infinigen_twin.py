@@ -13,8 +13,8 @@ object and the real frame's GT masks still apply. A placement is kept only if
   - (first half of the tries) the view ray through the hand + object centre runs on >= 0.6 m behind it.
 Clutter (Objaverse GLBs, M2 train pool) is scattered on the same surface, outside the hand + object footprint and
 the arm, and never in front of the hand / object in the image (no occlusion the real GT masks do not have).
-Walls, furniture and the table are the room's; the light too, unless --real: then overhead ceiling panels are added
-and the film exposure is set so the hand + object are as bright as in the real frame. Writes <out>/<key>.png and <out>/<room>_placements.jsonl.
+Walls, furniture and the table are the room's; the light too, unless --real: then the room gets office lighting (panels on its ceiling,
+1.5 m grid) and the film exposure is set so the hand is as bright as in the real frame. Writes <out>/<key>.png and <out>/<room>_placements.jsonl.
 """
 import argparse
 import json
@@ -45,8 +45,8 @@ def args():
     ap.add_argument("--device", default="GPU")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--tries", type=int, default=400)
-    ap.add_argument("--real", help="dir of the real frames <key>.jpg: an overhead light + exposure set so the twin's mean "
-                                   "brightness matches its real frame (a dim room otherwise)")
+    ap.add_argument("--real", help="dir of the real frames <key>.jpg + GT masks: ceiling panels + exposure set so the hand "
+                                   "is as bright as in its real frame (the room's own dim lights otherwise)")
     return ap.parse_args(sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else [])
 
 
@@ -168,34 +168,58 @@ def scatter(sc, a, loc, surf_ob, rng, keep, arm, cam, box, dmax):
     return out
 
 
-def overhead(sc, dg, loc, rng):
-    """Office-style ceiling lighting: a 2 x 2 grid of soft panels (1.2 m, 0.8-1.4 m apart, 4000-6000 K) centred near
-    the spot, just under the ceiling (or 1.8 m above the table when the ray up finds none)."""
-    hit, l2, *_ = cast(sc, dg, (loc.x, loc.y, loc.z + 0.05), (0, 0, 1), 4.0)
-    z = (l2.z - 0.05) if hit else loc.z + 1.8
+def ceiling_z(sc, dg, x, y, z0):
+    """The room's ceiling above (x, y): march a ray up through shelves, cabinets and lamps; the last surface facing
+    down. None outside the room (no ceiling)."""
+    z, top = z0, None
+    for _ in range(20):
+        hit, l2, n2, _ = cast(sc, dg, (x, y, z), (0, 0, 1), 8.0)
+        if not hit:
+            break
+        if n2.z < -0.5:
+            top = l2.z
+        z = l2.z + 0.01
+    return top
+
+
+def ceiling_lights(sc, dg, z_table, rng, step=1.5):
+    """Office-style lighting for the whole room: 0.6 x 1.2 m panels on the ceiling on a 1.5 m grid (4000-6000 K).
+    Returns the light objects."""
+    dg = bpy.context.evaluated_depsgraph_get()
+    xs, ys = [], []
+    for ob in bpy.data.objects:
+        if ob.type == "MESH" and not ob.hide_render:
+            for c in ob.bound_box:
+                w = ob.matrix_world @ Vector(c)
+                xs.append(w.x)
+                ys.append(w.y)
     k = rng.uniform(4000, 6000)  # rough black-body tint
     col = (1.0, min(1.0, 0.39 * math.log(k / 100) - 0.63), min(1.0, 0.54 * math.log(k / 100 - 10) - 1.19))
-    gap, cx, cy, e = rng.uniform(0.8, 1.4), loc.x + rng.uniform(-0.5, 0.5), loc.y + rng.uniform(-0.5, 0.5), \
-        rng.uniform(40, 120)
+    e = rng.uniform(80, 200)
     obs = []
-    for dx in (-0.5, 0.5):
-        for dy in (-0.5, 0.5):
-            li = bpy.data.lights.new("overhead", "AREA")
-            li.shape, li.size, li.size_y, li.energy, li.color = "RECTANGLE", 1.2, 1.2, e, col
-            ob = bpy.data.objects.new("overhead", li)
-            ob.location = (cx + dx * gap, cy + dy * gap, z)
+    for x in np.arange(min(xs) + step / 2, max(xs), step):
+        for y in np.arange(min(ys) + step / 2, max(ys), step):
+            z = ceiling_z(sc, dg, float(x), float(y), z_table)
+            if z is None or z < z_table + 0.8:
+                continue
+            li = bpy.data.lights.new("ceiling", "AREA")
+            li.shape, li.size, li.size_y, li.energy, li.color = "RECTANGLE", 0.6, 1.2, e, col
+            ob = bpy.data.objects.new("ceiling", li)
+            ob.location = (float(x), float(y), z - 0.02)  # area lights shine down (-z)
             sc.collection.objects.link(ob)
             obs.append(ob)
     return obs
 
 
 def expose(sc, a, key, rng, iters=3):
-    """Film exposure (EV) so the hand + object region (the real frame's GT masks) is as bright as in the real frame:
+    """Film exposure (EV) so the hand (the real frame's GT mask; hand + object if no hand) is as bright as in the real frame:
     low-res, low-sample probe renders. (The whole-frame mean is the wrong target: DexYCB's black tablecloth.)"""
     r = sc.render
     W, H = r.resolution_x // 4, r.resolution_y // 4
     real = img(Path(a.real) / f"{key}.jpg", W, H)
-    m = sum(img(Path(a.real) / f"{key}_{p}.png", W, H)[..., 0] > 0.5 for p in ("hand", "obj")) > 0
+    m = img(Path(a.real) / f"{key}_hand.png", W, H)[..., 0] > 0.5
+    if m.sum() < 4:
+        m = sum(img(Path(a.real) / f"{key}_{p}.png", W, H)[..., 0] > 0.5 for p in ("hand", "obj")) > 0
     if m.sum() < 4:
         m[:] = True
     target = luma(real[m])
@@ -247,6 +271,10 @@ def main():
     cam = bpy.data.objects.new("twin_cam", bpy.data.cameras.new("twin_cam"))
     sc.collection.objects.link(cam)
     sc.camera = cam
+    if a.real and cand:
+        z_tab = float(np.median([loc.z for loc, _ in cand]))
+        n = len(ceiling_lights(sc, bpy.context.evaluated_depsgraph_get(), z_tab, random.Random(f"{a.seed}:{room}")))
+        print(f"{room}: {n} ceiling panels", flush=True)
     keys = [k.strip() for k in open(a.keys) if k.strip()]
     log = open(out / f"{room}_placements.jsonl", "a")
     dg = bpy.context.evaluated_depsgraph_get()
@@ -282,7 +310,7 @@ def main():
                                  or [np.zeros((0, 3))])
             rad = float(np.linalg.norm(Pw[:, :2] - c, axis=1).max()) + 0.03
             clutter = scatter(sc, a, loc, surf, rng, [(c[0], c[1], rad)], arm[::7], (K, R2, t2), box, dep.max())
-        lamp, ev = (overhead(sc, dg, loc, rng), expose(sc, a, key, rng)) if a.real else (None, None)
+        ev = expose(sc, a, key, rng) if a.real else None
         sc.cycles.seed = rng.randrange(1 << 30)
         sc.render.filepath = str(out / f"{key}.png")
         t1 = time.time()
@@ -290,8 +318,6 @@ def main():
         for o in clutter:
             bpy.data.objects.remove(o, do_unlink=True)
         CW.clear_frame(S)
-        for o in lamp or []:
-            bpy.data.objects.remove(o, do_unlink=True)
         log.write(json.dumps({"key": key, "room": room, "ok": True, "tries": ntry, "spot": list(loc), "ev": ev,
                               "n_clutter": len(clutter), "render_s": round(time.time() - t1, 1)}) + "\n")
         log.flush()
