@@ -9,7 +9,7 @@
 #   (E) INSID3 box test + every head (real / embree_v2 / embree_v3) on twin_ig, twin_ig_cam, and twin_hdri for
 #       reference; real DexYCB is always in the eval.
 # Stages checkpoint to s3://xray-hands/work/m2/{objv_filter,infinigen/twins}/ so a rerun resumes.
-# Env: NROOMS (24), PAR_ROOMS (vCPU / 4), PAR_RENDER (Blenders sharing the GPU, 6), SAMPLES (64), LIMIT (keys),
+# Env: LIT=1 (overhead light + exposure matched to each real frame; with a new IGV), NROOMS (24), PAR_ROOMS (vCPU / 4), PAR_RENDER (Blenders sharing the GPU, 6), SAMPLES (64), LIMIT (keys),
 #      THR (CLIP p_good threshold, 0.5), NCLUTTER (GLBs in the clutter dir, 400).
 set -ex
 W=/workspace; J=s3://xray-hands/work/b0/jobs; S=$W/s
@@ -123,7 +123,8 @@ ls $W/rooms/*/scene.blend | wc -l
 
 # ---------------- (T) twins in the rooms: 3 passes, a key whose room has no placement for it moves on to another room
 TW=$W/tw; mkdir -p $TW/ig_png $TW/ig/queries
-if have $P/ig_png.tar; then aws s3 cp --quiet $P/ig_png.tar - | tar -xf - -C $TW; else
+IGV=${IGV:-ig_png}  # checkpoint name of the renders: a new name re-renders (e.g. IGV=ig_png_lit LIT=1)
+if have $P/$IGV.tar; then aws s3 cp --quiet $P/$IGV.tar - | tar -xf - -C $TW; else
 ls $W/rooms/*/scene.blend > $W/blends.txt
 for pass in 0 1 2; do
   python3 - $pass <<'PY'
@@ -149,11 +150,11 @@ PY
   [ -s $W/assign.txt ] || break
   xargs -P ${PAR_RENDER:-6} -L 1 bash -c '$0 -b $1 -P scripts/m2/infinigen_twin.py -- --specs /workspace/spec/ig_specs \
     --keys $2 --out /workspace/tw/ig_png --clutter /workspace/clutter --samples '"${SAMPLES:-64}"' --device GPU \
-    --seed '"$pass"' 2>&1 | grep -a "spots\|tries\|placement\|Error\|rror:" >> /workspace/tw/render.log' $BL < $W/assign.txt || true
+    --seed '"$pass"' '"${LIT:+--real /workspace/s/data/queries}"' 2>&1 | grep -a "spots\|tries\|placement\|Error\|rror:" >> /workspace/tw/render.log' $BL < $W/assign.txt || true
   echo "after pass $pass: $(ls $TW/ig_png/*.png | wc -l) twins"
 done
 cat $TW/ig_png/*_placements.jsonl > $OUT/placements.jsonl; cp $TW/render.log $OUT/
-(cd $TW && tar -cf - ig_png) | aws s3 cp --quiet - $P/ig_png.tar; fi
+(cd $TW && tar -cf - ig_png) | aws s3 cp --quiet - $P/$IGV.tar; fi
 # camera noise / blur + JPEG as twin_dexycb.py does for its twins
 python3 - <<'PY'
 import glob, zlib
