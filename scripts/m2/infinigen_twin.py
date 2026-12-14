@@ -13,8 +13,8 @@ object and the real frame's GT masks still apply. A placement is kept only if
   - (first half of the tries) the view ray through the hand + object centre runs on >= 0.6 m behind it.
 Clutter (Objaverse GLBs, M2 train pool) is scattered on the same surface, outside the hand + object footprint and
 the arm, and never in front of the hand / object in the image (no occlusion the real GT masks do not have).
-Walls, furniture and the table are the room's; the light too, unless --real: then an overhead ceiling panel is added
-and the film exposure is set so the twin's mean brightness matches its real frame's. Writes <out>/<key>.png and <out>/<room>_placements.jsonl.
+Walls, furniture and the table are the room's; the light too, unless --real: then overhead ceiling panels are added
+and the film exposure is set so the hand + object are as bright as in the real frame. Writes <out>/<key>.png and <out>/<room>_placements.jsonl.
 """
 import argparse
 import json
@@ -169,27 +169,36 @@ def scatter(sc, a, loc, surf_ob, rng, keep, arm, cam, box, dmax):
 
 
 def overhead(sc, dg, loc, rng):
-    """A ceiling panel (office-style area light) over the spot: 1-2 m square, 4000-6000 K, just under the ceiling
-    (or 1.6 m above the table when the ray up finds none)."""
+    """Office-style ceiling lighting: a 2 x 2 grid of soft panels (1.2 m, 0.8-1.4 m apart, 4000-6000 K) centred near
+    the spot, just under the ceiling (or 1.8 m above the table when the ray up finds none)."""
     hit, l2, *_ = cast(sc, dg, (loc.x, loc.y, loc.z + 0.05), (0, 0, 1), 4.0)
-    z = (l2.z - 0.05) if hit else loc.z + 1.6
-    li = bpy.data.lights.new("overhead", "AREA")
-    li.shape, li.size, li.size_y = "RECTANGLE", rng.uniform(1.0, 2.0), rng.uniform(1.0, 2.0)
-    li.energy = rng.uniform(60, 200)
+    z = (l2.z - 0.05) if hit else loc.z + 1.8
     k = rng.uniform(4000, 6000)  # rough black-body tint
-    li.color = (1.0, min(1.0, 0.39 * math.log(k / 100) - 0.63), min(1.0, 0.54 * math.log(k / 100 - 10) - 1.19))
-    ob = bpy.data.objects.new("overhead", li)
-    ob.location = (loc.x + rng.uniform(-0.4, 0.4), loc.y + rng.uniform(-0.4, 0.4), z)
-    sc.collection.objects.link(ob)
-    return ob
+    col = (1.0, min(1.0, 0.39 * math.log(k / 100) - 0.63), min(1.0, 0.54 * math.log(k / 100 - 10) - 1.19))
+    gap, cx, cy, e = rng.uniform(0.8, 1.4), loc.x + rng.uniform(-0.5, 0.5), loc.y + rng.uniform(-0.5, 0.5), \
+        rng.uniform(40, 120)
+    obs = []
+    for dx in (-0.5, 0.5):
+        for dy in (-0.5, 0.5):
+            li = bpy.data.lights.new("overhead", "AREA")
+            li.shape, li.size, li.size_y, li.energy, li.color = "RECTANGLE", 1.2, 1.2, e, col
+            ob = bpy.data.objects.new("overhead", li)
+            ob.location = (cx + dx * gap, cy + dy * gap, z)
+            sc.collection.objects.link(ob)
+            obs.append(ob)
+    return obs
 
 
 def expose(sc, a, key, rng, iters=3):
-    """Film exposure (EV) so the frame's mean sRGB luma matches the real frame's: low-res, low-sample probe renders."""
-    real = bpy.data.images.load(str(Path(a.real) / f"{key}.jpg"))
-    target = luma(real)
-    bpy.data.images.remove(real)
+    """Film exposure (EV) so the hand + object region (the real frame's GT masks) is as bright as in the real frame:
+    low-res, low-sample probe renders. (The whole-frame mean is the wrong target: DexYCB's black tablecloth.)"""
     r = sc.render
+    W, H = r.resolution_x // 4, r.resolution_y // 4
+    real = img(Path(a.real) / f"{key}.jpg", W, H)
+    m = sum(img(Path(a.real) / f"{key}_{p}.png", W, H)[..., 0] > 0.5 for p in ("hand", "obj")) > 0
+    if m.sum() < 4:
+        m[:] = True
+    target = luma(real[m])
     full = (r.resolution_percentage, sc.cycles.samples, sc.cycles.use_denoising, r.filepath)
     r.resolution_percentage, sc.cycles.samples, sc.cycles.use_denoising = 25, 16, True
     ev = 0.0
@@ -197,20 +206,26 @@ def expose(sc, a, key, rng, iters=3):
     for _ in range(iters):
         r.filepath = f"/tmp/igtw_probe_{os.getpid()}.png"  # not in --out (every png there is a twin)
         bpy.ops.render.render(write_still=True)
-        im = bpy.data.images.load(r.filepath)
-        m = luma(im)
-        bpy.data.images.remove(im)
-        ev = float(np.clip(ev + 2.2 * math.log2(max(target, 1e-3) / max(m, 1e-3)), -6, 6))
+        cur = luma(img(r.filepath, W, H)[m])
+        ev = float(np.clip(ev + 2.2 * math.log2(max(target, 1e-3) / max(cur, 1e-3)), -6, 6))
         sc.view_settings.exposure = ev
     r.resolution_percentage, sc.cycles.samples, sc.cycles.use_denoising, r.filepath = full
     return round(ev, 2)
 
 
-def luma(im):
+def img(path, W, H):
+    """An image file as (H, W, 3) floats (Blender's own loader: real frame, masks and probe read alike)."""
+    im = bpy.data.images.load(str(path))
+    im.scale(W, H)
     px = np.empty(len(im.pixels), np.float32)
     im.pixels.foreach_get(px)
-    px = px.reshape(-1, im.channels)[:, :3]
-    return float((px @ np.array([0.2126, 0.7152, 0.0722], np.float32)).mean())
+    out = px.reshape(H, W, im.channels)[..., :3].copy()
+    bpy.data.images.remove(im)
+    return out
+
+
+def luma(px):
+    return float((px.reshape(-1, 3) @ np.array([0.2126, 0.7152, 0.0722], np.float32)).mean())
 
 
 def main():
@@ -275,8 +290,8 @@ def main():
         for o in clutter:
             bpy.data.objects.remove(o, do_unlink=True)
         CW.clear_frame(S)
-        if lamp is not None:
-            bpy.data.objects.remove(lamp, do_unlink=True)
+        for o in lamp or []:
+            bpy.data.objects.remove(o, do_unlink=True)
         log.write(json.dumps({"key": key, "room": room, "ok": True, "tries": ntry, "spot": list(loc), "ev": ev,
                               "n_clutter": len(clutter), "render_s": round(time.time() - t1, 1)}) + "\n")
         log.flush()
