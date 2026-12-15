@@ -40,11 +40,25 @@ be merged.
 - `jobs/infinigen_scene.sh` (GPU render) and `jobs/orchestrate_m2ig.sh` (build → merge → INSID3 → `m2v0_ig1` head)
   → `s3://xray-hands/train/m2_scene_ig1`.
 
-## Key results (`figs/`)
+## Key results
 
-- `infinigen_twins_ceiling_eval.txt`: box IoU on 683 twinned DexYCB frames (real vs HDRI twin vs Infinigen
-  variants). The real head scores 0.826/0.821 (hand/obj, top-down) on DexYCB and 0.776/0.774 on ceiling-lit twins.
-  The Embree-trained heads score about 0.68/0.66 on DexYCB.
-- `stage1_twin_eval.txt`: Stage 1 on twin crops.
-- `domain_gap_probes*`: which appearance factor moves the real head.
-- `objv_filter_{keep,drop,border}.jpg`: asset-filter contact sheets. 2,101 of 4,971 GLBs are kept.
+Box IoU with INSID3 prompts on DexYCB box-test val (hand / object), top-down cameras = no person in view:
+
+| head | trained on | all | top-down | frontal |
+|---|---|---|---|---|
+| real (`prompted_amodal_v2`) | DexYCB train | 0.808 / 0.782 | 0.826 / 0.822 | 0.794 / 0.751 |
+| embree_v3 | Embree renders | 0.695 / 0.645 | 0.714 / 0.668 | 0.680 / 0.627 |
+| ig1 | Infinigen rooms (Cycles) | 0.685 / 0.620 | 0.680 / 0.620 | 0.688 / 0.621 |
+
+- Deployed crops pad boxes 1.5x. At that padding the ig1 hand crop contains the GT hand box as often as the real
+  head's (0.94; 0.98 top-down), at a 13 % wider crop. Objects lag (0.83 vs 0.91): about 19 % of frames merge a
+  neighbouring object or miss (`head_agreement.py`).
+- Cause found: the `--p-dup` augmentation (a second copy of the held object) makes INSID3 mark both copies, so 64 %
+  of those frames get a bad object prompt (19 % otherwise, 22 % on real) and the head learns to ignore the prompt
+  (`synth_prompt_quality.py`). Fix: `DROP_DUP` in `jobs/train_prompted_m2.sh`, `PDUP=0` for ig2 renders.
+- The real head was trained on the same 20 YCB objects, cameras and rooms as this val set, so its object score is
+  partly in-distribution.
+- `figs/infinigen_twins_ceiling_eval.txt`: twinned DexYCB frames (real vs HDRI vs Infinigen twin).
+  `figs/stage1_twin_eval.txt`: Stage 1 on twin crops. `figs/domain_gap_probes_eval.txt`: appearance probes.
+- Image figures (panels, contact sheets, previews) are kept on branch `claude/determined-faraday-6zvqq2` under
+  `scripts/m2/figs/`, not on the main line: they show DexYCB frames and MANO renders.
