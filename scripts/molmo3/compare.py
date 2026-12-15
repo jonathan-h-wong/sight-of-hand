@@ -11,6 +11,8 @@ rule the prompted head's prompts use):
   miss        iou < --miss (0.3): the prompt is effectively wrong or empty
   box_iou     bounding box IoU vs the GT modal box
   amodal_iou  mask IoU vs the GT amodal mask (for reference; neither model is asked for the hidden part)
+Grasp phase from the box-test index (approach / contact) gets its own table: a class-agnostic "held" prompt rightly
+returns nothing before contact.
 Occlusion per part: hand 1 - hand_visible_frac, object 1 - obj_visible_frac (hidden by the hand and anything else),
 binned 0-10 / 10-30 / 30-60 / >60 %.
 
@@ -75,7 +77,10 @@ def main():
     ap.add_argument("--insid3", help="box_test.py output dir (masks/)")
     ap.add_argument("--insid3-shots", default="1,5")
     ap.add_argument("--molmo", action="append", default=[], help="LABEL=DIR of a molmo3_seg.py run, repeatable")
+    ap.add_argument("--fallback", action="append", default=[],
+                    help="NAME=A,B: method A's mask, or B's where A's is empty (e.g. m8_text_or_ins=m8_text,insid3_k5)")
     ap.add_argument("--ref", default="insid3_k5")
+    ap.add_argument("--plot", help="comma list of methods to draw (default: all)")
     ap.add_argument("--miss", type=float, default=0.3)
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
@@ -107,10 +112,21 @@ def main():
                     raw = np.asarray(Image.fromarray(raw).resize(gm.shape[::-1], Image.NEAREST))
                 big = big_components(raw)
                 rec.append({"method": m, "key": q.key, "seq": q.seq, "part": part, "grasp_obj": q.grasp_obj,
+                            "phase": q.kind,
                             "occ": occ, "gt_px": int(gm.sum()), "empty": not raw.any(),
                             "iou_raw": iou(raw, gm), "iou": iou(big, gm), "amodal_iou": iou(big, ga),
                             "box_iou": box_iou(box_of(big), gb)})
     df = pd.DataFrame(rec)
+    for spec in a.fallback:
+        nm, ab = spec.split("=", 1)
+        ma, mb = ab.split(",")
+        x, y = df[df.method == ma].set_index(["part", "key"]), df[df.method == mb].set_index(["part", "key"])
+        y = y.loc[y.index.intersection(x.index)]
+        x = x.loc[y.index]
+        z = x.copy()
+        z.loc[x["empty"].values] = y.loc[x["empty"].values]
+        df = pd.concat([df, z.assign(method=nm).reset_index()])
+        meth[nm] = lambda key, part, ma=ma, mb=mb, x=x: meth[mb if x.loc[(part, key), "empty"] else ma](key, part)
     df["occ_bin"] = pd.Categorical(pd.cut(df.occ, BINS, labels=LABELS, right=False).astype(str), LABELS, ordered=True)
     df["miss"] = df.iou < a.miss
     df["miss_raw"] = df.iou_raw < a.miss
@@ -139,6 +155,10 @@ def main():
                                     miss_raw=("miss_raw", "mean"), empty=("empty", "mean"), box_iou=("box_iou", "mean"),
                                     amodal_iou=("amodal_iou", "mean"), n=("iou", "size")).reindex(order)
         table(f"{part}: overall", o)
+        t = g.pivot_table(index="method", columns="phase", values=["iou", "miss", "empty"], aggfunc="mean").reindex(order)
+        t.columns = [f"{p} {m}" for m, p in t.columns]
+        table(f"{part}: by grasp phase (approach: before contact, nothing held yet; contact: in hand)",
+              t[sorted(t.columns)])
         n = g[g.method == order[0]].groupby("occ_bin", observed=False).size().rename("n")
         t = g.pivot_table(index="method", columns="occ_bin", values="iou", aggfunc="mean", observed=False).reindex(order)
         table(f"{part}: mean IoU by occlusion bin (n per bin: {', '.join(f'{k} {v}' for k, v in n.items())})", t)
@@ -168,7 +188,7 @@ def main():
         table("obj: mean IoU by category", t)
     (out / "summary.md").write_text("\n".join(lines))
     print("\n".join(lines))
-    plot(df, order, a.miss, out / "occlusion.png")
+    plot(df, a.plot.split(",") if a.plot else order, a.miss, out / "occlusion.png")
     examples(df, d, meth, a.ref, out)
 
 
@@ -177,7 +197,7 @@ def plot(df, order, thr, path):
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
     pal = ["#4a6fa5", "#9db4d6", "#c2185b", "#e57399", "#f2a541", "#6aa84f", "#7e57c2", "#8d6e63"]
-    fig, ax = plt.subplots(2, 2, figsize=(11, 7.5), sharex=True)
+    fig, ax = plt.subplots(2, 2, figsize=(11, 7.5), sharex="col")
     for j, part in enumerate(("hand", "obj")):
         g = df[df.part == part]
         n = g[g.method == order[0]].groupby("occ_bin", observed=False).size()
