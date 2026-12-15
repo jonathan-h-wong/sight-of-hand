@@ -1,0 +1,64 @@
+# M2: synthetic hand–object data
+
+Synthetic training data for the prompted amodal head and Pixal3D Stage 1/2. Hands and grasps come from GraspXL
+and ForeHOI; objects are Objaverse. DexYCB is used **only** as an eval monitor, never for training.
+
+The Embree-era scene sets (m2_scene_v1..v3), their orchestrators, the Cycles diagnostics, the domain-gap probes and
+their figures are archived on branch `claude/m2-embree-archive`. That branch is kept for history and is not meant to
+be merged.
+
+## Pipeline
+
+| step | script | notes |
+|---|---|---|
+| grasps | `graspxl_subset.py`, `forehoi_build.py` (+ `jobs/*.sh`) | split by object id; GraspXL E4 test objects excluded |
+| assets | `objv_thumbs.py` → `objv_filter.py` | CLIP + mesh-stat filter over Objaverse GLBs → `s3://xray-hands/work/m2/objv_filter/` |
+| hand textures | `bake_hand_textures.py` | MANO UV bakes; private bucket only (MANO licence) |
+| scenes | `synth_scene_build.py` (+ `cycles_worker.py`, `scene_render.py`) | per clip: scene, camera, occluder, Embree-raycast GT masks, render (`--renderer embree\|cycles`) |
+| prompts | `jobs/insid3_m2.sh` (`prep_prompted_m2.py`) | INSID3 5-shot refs per clip |
+| head | `jobs/train_prompted_m2.sh` | frozen DINOv3 + prompted amodal head |
+| boxes, Stage 1/2 | `jobs/orchestrate_m2s12.sh` (`predict_boxes_m2.py`, `make_boxes_m2.py`) | deployed-head boxes → encode → Stage 1/2 |
+| eval | `jobs/orchestrate_m2eval.sh`, `camera_match.py` | DexYCB box test, top-down vs frontal split |
+
+## Infinigen rooms and DexYCB twins
+
+- `infinigen_tabletop.py`: tabletop spots and GLB import inside an Infinigen 2.0 room (`pip install infinigen==1.27.0`).
+- `twin_dexycb.py --ig-specs` + `infinigen_twin.py`: re-stage DexYCB hand/object/camera in an Infinigen room. The tag
+  frame is placed rigidly on a table spot, filtered Objaverse clutter is scattered without occluding the hand or
+  object, office panels go on the actual ceiling, and exposure is matched on the hand mask.
+- `jobs/infinigen_twins.sh`: rooms, filter, twins and eval on one pod.
+
+## Infinigen training set (ig1)
+
+- `jobs/infinigen_rooms.sh` (CPU pod): 160 train rooms (seeds 2000+) → `s3://xray-hands/work/m2/infinigen/rooms_v1/train/`;
+  val reuses the 24 twin rooms (`.../val/`), so train and val rooms are disjoint.
+- `synth_scene_build.py --renderer infinigen --keep <objv scores>`: the same GraspXL/ForeHOI scenes, restricted to
+  filter-kept objects (1,967 train / 114 val clips). Each Blender worker (`cycles_worker.py --room`) opens a room and
+  switches room every 6 clips. It moves the scene rigidly onto a free tabletop (the camera moves too, so the masks are
+  unchanged), adds ceiling panels and filtered clutter from the clip's split, and exposes for a random hand luma
+  (0.27–0.55). The scene's own table is not rendered.
+- `jobs/infinigen_scene.sh` (GPU render) and `jobs/orchestrate_m2ig.sh` (build → merge → INSID3 → `m2v0_ig1` head)
+  → `s3://xray-hands/train/m2_scene_ig1`.
+
+## Key results
+
+Box IoU with INSID3 prompts on DexYCB box-test val (hand / object), top-down cameras = no person in view:
+
+| head | trained on | all | top-down | frontal |
+|---|---|---|---|---|
+| real (`prompted_amodal_v2`) | DexYCB train | 0.808 / 0.782 | 0.826 / 0.822 | 0.794 / 0.751 |
+| embree_v3 | Embree renders | 0.695 / 0.645 | 0.714 / 0.668 | 0.680 / 0.627 |
+| ig1 | Infinigen rooms (Cycles) | 0.685 / 0.620 | 0.680 / 0.620 | 0.688 / 0.621 |
+
+- Deployed crops pad boxes 1.5x. At that padding the ig1 hand crop contains the GT hand box as often as the real
+  head's (0.94; 0.98 top-down), at a 13 % wider crop. Objects lag (0.83 vs 0.91): about 19 % of frames merge a
+  neighbouring object or miss (`head_agreement.py`).
+- Cause found: the `--p-dup` augmentation (a second copy of the held object) makes INSID3 mark both copies, so 64 %
+  of those frames get a bad object prompt (19 % otherwise, 22 % on real) and the head learns to ignore the prompt
+  (`synth_prompt_quality.py`). Fix: `DROP_DUP` in `jobs/train_prompted_m2.sh`, `PDUP=0` for ig2 renders.
+- The real head was trained on the same 20 YCB objects, cameras and rooms as this val set, so its object score is
+  partly in-distribution.
+- `figs/infinigen_twins_ceiling_eval.txt`: twinned DexYCB frames (real vs HDRI vs Infinigen twin).
+  `figs/stage1_twin_eval.txt`: Stage 1 on twin crops. `figs/domain_gap_probes_eval.txt`: appearance probes.
+- Image figures (panels, contact sheets, previews) are kept on branch `claude/determined-faraday-6zvqq2` under
+  `scripts/m2/figs/`, not on the main line: they show DexYCB frames and MANO renders.
