@@ -6,7 +6,7 @@ cd "$(dirname "$0")/../../.."
 V=${V:-ig1}  # ig1: ForeHOI grasps; ig2: contact-audited GraspXL tabletop grasps (gxl_tabletop.sh first) + arm clearance
 W=s3://xray-hands/work/b0/jobs; D=s3://xray-hands/train/m2_scene_$V; PR=s3://xray-hands/work/m2/prompted_$V
 if [ $V = ig1 ]; then X=m2ig; GX=""; else X=m2$V
-  GX="GRASPS=gxl SRC=s3://xray-hands/train/m2_gxltab_v1 KEEP=s3://xray-hands/work/m2/objv_filter_gxltab/scores.parquet DEST=$D PDUP=0 ARGS=--p-occ=0"; fi
+  GX="GRASPS=gxl SRC=s3://xray-hands/train/m2_gxltab_v1 KEEP=s3://xray-hands/work/m2/objv_filter_gxltab/scores.parquet DEST=$D PDUP=0 PFAR=0.25 FARR=0.06,0.4 ARGS=--p-occ=0"; fi
 ROOMS=s3://xray-hands/work/m2/infinigen/rooms_v1
 NB=${NB:-3}; NPARTS=${NPARTS:-3}; M=${M:-/tmp/m2orch_ig}; mkdir -p $M
 state() { aws s3 cp --quiet $W/$1/status/STATE - 2>/dev/null; }
@@ -50,7 +50,7 @@ while true; do
     submit ${X}_ins_val scripts/m2/jobs/insid3_m2.sh "$LIGHT" 28800 80 SRC=$D DST=$PR AS_IS=1 DROP_OCC=1 SPLIT=val PART=0 NPARTS=1 MAX_FRAMES=1500
   fi
   INS=1; for j in $(seq -f "${X}_ins_train_%g" 0 $((NPARTS - 1))) ${X}_ins_val; do done_ $j || INS=""; done
-  [ -n "$INS" ] && submit ${X}_prompted scripts/m2/jobs/train_prompted_m2.sh "$LIGHT" 28800 120 SRC=$PR RUN_NAME=m2v0_${V}_prompted_amodal
+  [ -n "$INS" ] && submit ${X}_prompted scripts/m2/jobs/train_prompted_m2.sh "$LIGHT" 28800 120 SRC=$PR RUN_NAME=m2v0_${V}_prompted_amodal ${PREG:+PREG=$PREG}
   for j in $BUILDS ${X}_ins_val ${X}_prompted $(seq -f "${X}_ins_train_%g" 0 $((NPARTS - 1))); do
     s=$(state $j); case "$s" in FAILED*|DEADLINE*) log "$j $s"; exit 1;; esac
   done

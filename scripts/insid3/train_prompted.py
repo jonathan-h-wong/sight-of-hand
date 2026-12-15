@@ -243,6 +243,11 @@ def main():
                     help="training prompts: real INSID3 masks (<key>_ins.png) or corrupted GT visible masks")
     ap.add_argument("--synth-val", help="held-out synthetic frames with INSID3 masks (M2): evaluated at every eval, "
                     "and the final box errors written as jitter.json")
+    ap.add_argument("--prompt-reg", type=float, default=0.0,
+                    help="weight of the prompt-consistency term (prompt_reg: cover the INSID3 prompt, stay within it "
+                    "grown by --prompt-margin, or under the other part's); 0 = off")
+    ap.add_argument("--prompt-margin", type=int, default=8, help="prompt growth, output px (256 x 192)")
+    ap.add_argument("--prompt-reg-parts", default="obj", help="parts the term applies to: obj | hand | hand,obj")
     ap.add_argument("--wandb", action="store_true")
     ap.add_argument("--run-name", default="prompted_amodal")
     a = ap.parse_args()
@@ -298,6 +303,25 @@ def main():
         dice = 1 - (2 * inter + 1) / (p.sum((2, 3)) + t.sum((2, 3)) + 1)
         return bce + dice.mean(), bce, dice.mean()
 
+    PARTS = torch.tensor([float(x in a.prompt_reg_parts.split(",")) for x in ("hand", "obj")], device="cuda")
+
+    def prompt_reg(logits, p):
+        """Prompt-consistency term (--prompt-reg): the amodal hand / object should cover its INSID3 prompt and stay
+        within the prompt grown by --prompt-margin px, or under the other part's grown prompt (an object behind the
+        fingers, a hand behind the object). Trades some amodal extent under heavy occlusion for following the
+        prompt instead of whatever sits next to the hand. Channels with an empty prompt are skipped. Default: the object
+        only (INSID3's hand prompt often runs up the forearm, and the hand already transfers)."""
+        lf, pb = logits[:, :2].float(), (p > 0.5).float()
+        k = 2 * a.prompt_margin + 1
+        grown = torch.nn.functional.max_pool2d(pb, k, stride=1, padding=a.prompt_margin)
+        allowed = torch.maximum(grown, grown.flip(1))  # own or the other part's grown prompt
+        has = (pb.sum((2, 3)) > 0).float() * PARTS  # B, 2: parts with a prompt and in --prompt-reg-parts
+        neg = torch.nn.functional.binary_cross_entropy_with_logits(lf, torch.zeros_like(lf), reduction="none")
+        pos = torch.nn.functional.binary_cross_entropy_with_logits(lf, torch.ones_like(lf), reduction="none")
+        out_ = (neg * (1 - allowed)).sum((2, 3)) / ((1 - allowed).sum((2, 3)) + 1)
+        in_ = (pos * pb).sum((2, 3)) / (pb.sum((2, 3)) + 1)
+        return ((out_ + in_) * has).sum() / (has.sum() + 1e-6)
+
     if a.bench:
         res = {}
         for bs in [int(b) for b in a.bench.split(",")]:
@@ -350,7 +374,10 @@ def main():
             x, p, t = next(it)
         x, p, t = x.cuda(non_blocking=True), p.cuda(non_blocking=True), t.cuda(non_blocking=True)
         with torch.autocast("cuda", torch.bfloat16):
-            loss, bce, dice = loss_fn(model(x, p), t)
+            logits = model(x, p)
+            loss, bce, dice = loss_fn(logits, t)
+            reg = prompt_reg(logits, p) if a.prompt_reg > 0 else torch.zeros((), device=x.device)
+            loss = loss + a.prompt_reg * reg
         opt.zero_grad(set_to_none=True)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.head.parameters(), 1.0)
@@ -359,11 +386,13 @@ def main():
         step += 1
         if step % 50 == 0:
             el = time.time() - t0
-            print(f"step {step}/{a.steps} loss {loss.item():.4f} (bce {bce.item():.4f} dice {dice.item():.4f}) "
+            print(f"step {step}/{a.steps} loss {loss.item():.4f} (bce {bce.item():.4f} dice {dice.item():.4f} "
+                  f"prompt_reg {reg.item():.4f}) "
                   f"lr {sched.get_last_lr()[0]:.2e} {step / el:.2f} it/s ETA {(a.steps - step) / (step / el) / 60:.0f} min",
                   flush=True)
             if wb:
-                wb.log({"loss": loss.item(), "bce": bce.item(), "dice": dice.item(), "lr": sched.get_last_lr()[0]}, step=step)
+                wb.log({"loss": loss.item(), "bce": bce.item(), "dice": dice.item(), "prompt_reg": reg.item(),
+                        "lr": sched.get_last_lr()[0]}, step=step)
         if step % a.save_every == 0 or step == a.steps:
             torch.save({"head": model.head.state_dict(), "step": step, "args": vars(a)}, out / "ckpt.pt")
         if step % a.eval_every == 0 or step == a.steps:

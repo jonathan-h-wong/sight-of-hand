@@ -695,7 +695,7 @@ def work(job):
         def shoot(f, with_hand=True, need_vis=0.0, aug=True):
             for _ in range(4):
                 ds = distractors(aug)
-                # far: the hand pulled back 15-40 cm from the object along the approach (DexYCB's first frames have
+                # far: the hand pulled back --far-range (15-40 cm) from the object along the approach (DexYCB's first frames have
                 # the hand entering, well away from anything); such frames are flagged and not for stage 1 / 2
                 far = aug and with_hand and rng.random() < cfg["p_far"]
                 dv = np.zeros(3)
@@ -705,8 +705,11 @@ def work(job):
                     a = a / np.linalg.norm(a)
                     th = rng.normal(0, 0.4)
                     a = np.array([[np.cos(th), -np.sin(th)], [np.sin(th), np.cos(th)]]) @ a
-                    dv = np.array([*(a * rng.uniform(0.15, 0.4)), rng.uniform(0.0, 0.12)])
+                    dv = np.array([*(a * rng.uniform(*cfg["far_range"])), rng.uniform(0.0, 0.12)])
                 Vf, Jf = Vh[f] + dv, Jh[f] + dv
+                if far:  # the hand not yet shaped to the grasp: the motion's first-frame pose at the same place
+                    c0 = Vh[f].mean(0) - Vh[0].mean(0)
+                    Vf, Jf = Vh[0] + c0 + dv, Jh[0] + c0 + dv
                 sc = build_scene(rng, Vf, hF, Jf, obj_parts, Ro[f], to[f], V0, F0, Ro[0], to[0], ds,
                                  _W["hdris"], with_hand, obj_uid=uid)
                 trunc = aug and with_hand and rng.random() < cfg["p_trunc"]
@@ -835,7 +838,9 @@ def main():
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--p-dup", type=float, default=0.3, help="frames with a copy of the held object as a distractor")
     ap.add_argument("--p-trunc", type=float, default=0.15, help="frames with the hand running out of the image")
-    ap.add_argument("--p-far", type=float, default=0.0, help="frames with the hand pulled 15-40 cm back from the object")
+    ap.add_argument("--p-far", type=float, default=0.0, help="frames with the hand pulled --far-range back from the "
+                    "object, in the motion's first-frame (open) pose: the head must find an object the hand is not touching")
+    ap.add_argument("--far-range", default="0.15,0.4", help="far pull-back, metres (lo,hi)")
     ap.add_argument("--p-occ", type=float, default=0.25, help="frames with an object between the camera and the hand")
     ap.add_argument("--clips", default="", help="only these clips (comma-separated), for debugging")
     ap.add_argument("--split", default="", help="only clips of this split")
@@ -892,7 +897,7 @@ def main():
         jobs = jobs[:a.limit]
     print(f"part {a.part}: {len(jobs)} clips, {sum(len(j[3]) for j in jobs)} images", flush=True)
     paths = obj_paths()
-    cfg = {"p_far": a.p_far, "p_dup": a.p_dup, "p_trunc": a.p_trunc, "p_occ": a.p_occ, "dpool": a.dpool, "refs": a.refs, "ss": a.ss, "max_chamfer": a.max_chamfer, "seed": a.seed, "hdri": a.hdri,
+    cfg = {"p_far": a.p_far, "far_range": tuple(float(v) for v in a.far_range.split(",")), "p_dup": a.p_dup, "p_trunc": a.p_trunc, "p_occ": a.p_occ, "dpool": a.dpool, "refs": a.refs, "ss": a.ss, "max_chamfer": a.max_chamfer, "seed": a.seed, "hdri": a.hdri,
            "renderer": a.renderer, "blender": a.blender, "samples": a.samples, "device": a.device,
            "hand_tex": a.hand_tex, "uv_dir": a.uv_dir, "glb_dir": a.glb_dir, "rooms": a.rooms,
            "room_clips": a.room_clips, "clutter_dir": a.clutter_dir, "n_clutter": a.n_clutter,
