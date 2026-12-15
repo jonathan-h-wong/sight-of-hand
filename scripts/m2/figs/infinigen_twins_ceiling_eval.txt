@@ -1,0 +1,29 @@
+Infinigen twins: dim (twin_ig) vs spot panels (panels) vs ceiling grid + hand exposure match (ceil; ceil_cam = camera-matched). Box IoU, INSID3 prompts, same 683 keys; topdown = 4 cameras without the person. Hand mean luma real 92.5 / ceil 89.9
+683 keys
+== all 683
+set             dexycb  twin_hdri  twin_ig  panels   ceil  ceil_cam
+head      part                                                     
+embree_v2 hand   0.690      0.875    0.831   0.849  0.852     0.813
+          obj    0.646      0.851    0.748   0.777  0.770     0.735
+embree_v3 hand   0.701      0.863    0.833   0.849  0.852     0.809
+          obj    0.660      0.802    0.699   0.721  0.723     0.668
+real      hand   0.816      0.758    0.753   0.774  0.769     0.750
+          obj    0.791      0.848    0.774   0.810  0.786     0.752
+== topdown 319
+set             dexycb  twin_hdri  twin_ig  panels   ceil  ceil_cam
+head      part                                                     
+embree_v2 hand   0.680      0.869    0.811   0.833  0.840     0.798
+          obj    0.661      0.813    0.717   0.746  0.730     0.693
+embree_v3 hand   0.714      0.860    0.827   0.838  0.853     0.798
+          obj    0.668      0.768    0.675   0.691  0.700     0.640
+real      hand   0.826      0.736    0.754   0.777  0.776     0.748
+          obj    0.821      0.810    0.759   0.793  0.774     0.735
+== frontal 364
+set             dexycb  twin_hdri  twin_ig  panels   ceil  ceil_cam
+head      part                                                     
+embree_v2 hand   0.698      0.880    0.848   0.864  0.862     0.826
+          obj    0.632      0.884    0.775   0.803  0.805     0.772
+embree_v3 hand   0.689      0.865    0.839   0.858  0.851     0.819
+          obj    0.654      0.832    0.719   0.748  0.743     0.693
+real      hand   0.807      0.777    0.752   0.772  0.763     0.753
+          obj    0.764      0.881    0.786   0.825  0.796     0.768
