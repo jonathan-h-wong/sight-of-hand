@@ -41,8 +41,9 @@ def main():
     enc = torch.hub.load(a.dinov3, "dinov3_vitl16", source="local", weights=a.weights)
     model = INSID3(encoder=enc, image_size=a.image_size, resize_to_orig_size=True, device=a.device).to(a.device).eval()
     refs = pd.read_parquet(rd / "refs.parquet")
-    idx = pd.read_parquet(fr / "index.parquet")
+    idx = pd.concat([pd.read_parquet(f) for f in sorted(fr.glob("index*.parquet"))]).drop_duplicates("key")
     idx = idx[~idx.key.isin(set(refs.key))]
+    idx = idx.sort_values(["grasp_obj", "key"])  # frames of one class together (reference cache)
     todo = [k for k in idx.key if not (fr / f"{k}_ins.png").exists()]
     print(f"{len(idx)} frames, {len(todo)} to do, device {torch.cuda.get_device_name() if a.device == 'cuda' else a.device}", flush=True)
 
@@ -52,6 +53,9 @@ def main():
 
     def ref_tensors(cls):
         if cls not in ref_t:
+            for c in [c for c in ref_t if c != "hand"]:  # many classes (M2: one per object): keep hand + current
+                ref_t.pop(c)
+                ref_feat.pop(c)
             from utils.data import load_image, load_mask
             r = refs[refs.cls == cls].sort_values("shot").head(a.shots)
             part = "hand" if cls == "hand" else "obj"
