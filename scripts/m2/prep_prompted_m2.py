@@ -179,12 +179,15 @@ def main():
     ap.add_argument("--part", default="0/1", help="i/n: this pod's shard tars (round-robin)")
     ap.add_argument("--workers", type=int, default=os.cpu_count())
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--drop-occluder", action="store_true", help="leave out frames with the occluder augmentation")
     a = ap.parse_args()
     if a.as_is:
         a.hdri = ""
     idx = read_table(a.src, "index.parquet")
     refs = read_table(a.src, "refs.parquet")
     x = idx[(idx.split == a.split) & (idx.hand_modal_px > 0) & (idx.obj_modal_px > 0) & idx.uid.isin(set(refs.cls))]
+    if a.drop_occluder and "aug_occluder" in x:  # a foreign object between camera and hand: rare in egocentric
+        x = x[~x.aug_occluder.astype(bool)]           # video, and it teaches nothing about hand-object occlusion
     if len(x) > a.max_frames:  # whole objects first: every object, fewer frames each
         x = x.sample(frac=1, random_state=a.seed).groupby("uid").head(
             max(1, a.max_frames // x.uid.nunique())).head(a.max_frames)

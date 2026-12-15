@@ -2,7 +2,7 @@
 # scripts/m2/prep_prompted_m2.py (renders composited over HDRI crops, 4:3 window; each object's own frame-0 views as
 # INSID3 references) -> scripts/insid3/insid3_train_masks.py (INSID3 as M1's box test: pinned repo, DINOv3 ViT-L at
 # 1024 px, 5 shots per class; classes 'hand' and the frame's object). Uploads $DST/<split>_part_$PART.tar.
-# Env: SPLIT (train | val), PART, NPARTS, MAX_FRAMES (30000), DST, SRC, NHDRI (200), AS_IS (1: scene renders, frames
+# Env: DROP_OCC (1: no occluder-augmented frames), SPLIT (train | val), PART, NPARTS, MAX_FRAMES (30000), DST, SRC, NHDRI (200), AS_IS (1: scene renders, frames
 # used as they are, no HDRI composite).
 set -ex
 W=/workspace; SRC=${SRC:-s3://xray-hands/train/m2_forehoi_v1}; DST=${DST:-s3://xray-hands/work/m2/prompted_v1}
@@ -19,7 +19,7 @@ if [ -z "${AS_IS:-}" ]; then
     awk 'NR % 5 == 0' | head -${NHDRI:-200} | xargs -P 16 -I{} aws s3 cp --quiet s3://xray-hands/raw/polyhaven/hdri_2k/{} $W/hdri/{}
 fi
 python3 scripts/m2/prep_prompted_m2.py --src $SRC --split $SP --max-frames ${MAX_FRAMES:-30000} $([ -n "${AS_IS:-}" ] && echo --as-is || echo --hdri $W/hdri) \
-  --out $W/pa --refs-out $W/pa_refs --part $P/$N --workers $(nproc)
+  --out $W/pa --refs-out $W/pa_refs --part $P/$N --workers $(nproc) ${DROP_OCC:+--drop-occluder}
 python3 scripts/insid3/insid3_train_masks.py --frames $W/pa --refs $W/pa_refs --insid3 $W/insid3 --dinov3 $W/dinov3 \
   --weights $WF --shots ${SHOTS:-5} --check 4 2> >(grep -v '%' >&2)
 cp $W/pa_refs/refs.parquet $W/pa/refs_part$P.parquet
