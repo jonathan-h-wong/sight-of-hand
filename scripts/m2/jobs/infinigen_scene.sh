@@ -4,7 +4,7 @@
 # GPU pod (scripts/runpod/b0_submit.sh with BOOT=light_gpu_bootstrap.sh). Rooms: infinigen_rooms.sh
 # (rooms_v1/<split>/, train and val rooms disjoint); clutter: kept GLBs of the clip's own split.
 # Env: DEST (s3://xray-hands/train/m2_scene_ig1), SPLIT (train | val), PART (i/n), TAG, LIMIT, WORKERS (Blenders
-# sharing the GPU, 6), SAMPLES (64), NCLUTTER (GLBs per split, 300), ARGS; ig2: GRASPS=gxl SRC=<gxl_tabletop.py index>
+# sharing the GPU, 6), SAMPLES (64), NCLUTTER (GLBs per split, 300), PDUP (duplicate-object rate; 0 for ig2), ARGS; ig2: GRASPS=gxl SRC=<gxl_tabletop.py index>
 # KEEP=<its objv_filter scores>.
 set -ex
 W=/workspace; SPLIT=${SPLIT:-train}
@@ -48,4 +48,4 @@ python3 scripts/m2/synth_scene_build.py --out $W/warm --workers 1 --limit 1 --re
   2>&1 | tail -3
 python3 scripts/m2/synth_scene_build.py --out ${DEST:-s3://xray-hands/train/m2_scene_ig1} --part ${PART:-0/1} \
   --split $SPLIT --workers ${WORKERS:-6} ${LIMIT:+--limit $LIMIT} ${TAG:+--tag $TAG} --seed ${SEED:-0} \
-  --samples ${SAMPLES:-64} $B ${ARGS:-}
+  --samples ${SAMPLES:-64} $B ${PDUP:+--p-dup=$PDUP} ${ARGS:-}

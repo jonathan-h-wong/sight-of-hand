@@ -6,7 +6,7 @@ cd "$(dirname "$0")/../../.."
 V=${V:-ig1}  # ig1: ForeHOI grasps; ig2: contact-audited GraspXL tabletop grasps (gxl_tabletop.sh first) + arm clearance
 W=s3://xray-hands/work/b0/jobs; D=s3://xray-hands/train/m2_scene_$V; PR=s3://xray-hands/work/m2/prompted_$V
 if [ $V = ig1 ]; then X=m2ig; GX=""; else X=m2$V
-  GX="GRASPS=gxl SRC=s3://xray-hands/train/m2_gxltab_v1 KEEP=s3://xray-hands/work/m2/objv_filter_gxltab/scores.parquet DEST=$D ARGS=--p-occ=0"; fi
+  GX="GRASPS=gxl SRC=s3://xray-hands/train/m2_gxltab_v1 KEEP=s3://xray-hands/work/m2/objv_filter_gxltab/scores.parquet DEST=$D PDUP=0 ARGS=--p-occ=0"; fi
 ROOMS=s3://xray-hands/work/m2/infinigen/rooms_v1
 NB=${NB:-3}; NPARTS=${NPARTS:-3}; M=${M:-/tmp/m2orch_ig}; mkdir -p $M
 state() { aws s3 cp --quiet $W/$1/status/STATE - 2>/dev/null; }

@@ -2,7 +2,8 @@
 # pod. Training prompts: real INSID3 masks on the composited renders (insid3_m2.sh parts). Held out: the M2 val
 # objects (synthetic, --synth-val; its INSID3 box errors -> jitter.json for the training crops) and, as a
 # real-image transfer check only, M1's DexYCB box-test val frames with their INSID3 masks.
-# Env: SRC (insid3_m2.sh DST), SAMPLES (192000, as v2), BENCH, RUN_NAME (m2v0_prompted_amodal).
+# Env: SRC (insid3_m2.sh DST), SAMPLES (192000, as v2), BENCH, RUN_NAME (m2v0_prompted_amodal), DROP_DUP (scene
+# index.parquet: drop the aug_dup frames, whose INSID3 object prompts span both copies).
 set -ex
 W=/workspace; SRC=${SRC:-s3://xray-hands/work/m2/prompted_v1}
 python3 -c 'import torch' 2>/dev/null || pip install -q torch==2.7.1 torchvision==0.22.1 --index-url https://download.pytorch.org/whl/cu126
@@ -12,6 +13,18 @@ aws s3 cp --quiet s3://xray-hands/work/insid3/box_test_v1/data.tar - | tar -xf -
 aws s3 sync --quiet s3://xray-hands/work/b0/jobs/insid3_box_v1/out/s1024/masks $W/insid3_masks
 for t in $(aws s3 ls $SRC/ | awk '/train_part_.*\.tar/{print $4}'); do aws s3 cp --quiet $SRC/$t - | tar -xf - -C $W/pa/train; done
 for t in $(aws s3 ls $SRC/ | awk '/val_part_.*\.tar/{print $4}'); do aws s3 cp --quiet $SRC/$t - | tar -xf - -C $W/pa/val; done
+if [ -n "${DROP_DUP:-}" ]; then  # DROP_DUP=<scene index.parquet>: drop frames with a duplicate copy of the object (aug_dup)
+  aws s3 cp --quiet $DROP_DUP $W/scene_index.parquet
+  python3 - $W/scene_index.parquet $W/pa/train $W/pa/val <<'EOF'
+import sys, pandas as pd
+from pathlib import Path
+dup = set(pd.read_parquet(sys.argv[1]).query("aug_dup").key)
+for d in sys.argv[2:]:
+    for f in Path(d).glob("index*.parquet"):
+        x = pd.read_parquet(f); y = x[~x.key.isin(dup)]; y.to_parquet(f)
+        print(f"{f}: {len(x)} -> {len(y)} frames (dropped {len(x) - len(y)} aug_dup)")
+EOF
+fi
 echo "train $(ls $W/pa/train | grep -c _ins.png) val $(ls $W/pa/val | grep -c _ins.png)"
 A="--train $W/pa/train --val-data $W/data --insid3-masks $W/insid3_masks --synth-val $W/pa/val --workers ${WORKERS:-16} --prompts insid3"
 python3 scripts/insid3/train_prompted.py $A --out $W/bench --bench ${BENCH:-16,32,48} | tee $OUT/bench.txt
