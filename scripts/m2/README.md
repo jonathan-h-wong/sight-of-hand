@@ -49,13 +49,16 @@ Box IoU with INSID3 prompts on DexYCB box-test val (hand / object), top-down cam
 | real (`prompted_amodal_v2`) | DexYCB train | 0.808 / 0.782 | 0.826 / 0.822 | 0.794 / 0.751 |
 | embree_v3 | Embree renders | 0.695 / 0.645 | 0.714 / 0.668 | 0.680 / 0.627 |
 | ig1 | Infinigen rooms (Cycles) | 0.685 / 0.620 | 0.680 / 0.620 | 0.688 / 0.621 |
+| ig1, no dup frames | same, `DROP_DUP` | 0.705 / 0.624 | 0.708 / 0.636 | 0.703 / 0.614 |
 
 - Deployed crops pad boxes 1.5x. At that padding the ig1 hand crop contains the GT hand box as often as the real
   head's (0.94; 0.98 top-down), at a 13 % wider crop. Objects lag (0.83 vs 0.91): about 19 % of frames merge a
   neighbouring object or miss (`head_agreement.py`).
 - Cause found: the `--p-dup` augmentation (a second copy of the held object) makes INSID3 mark both copies, so 64 %
   of those frames get a bad object prompt (19 % otherwise, 22 % on real) and the head learns to ignore the prompt
-  (`synth_prompt_quality.py`). Fix: `DROP_DUP` in `jobs/train_prompted_m2.sh`, `PDUP=0` for ig2 renders.
+  (`synth_prompt_quality.py`). `DROP_DUP` in `jobs/train_prompted_m2.sh` (and `PDUP=0` for ig2 renders) removes it,
+  but only helps a little: hand +0.02, object disagreement 19 % -> 16 %, object IoU with a good prompt 0.73 -> 0.75
+  (real head 0.91). The duplicates were a minor cause.
 - The real head was trained on the same 20 YCB objects, cameras and rooms as this val set, so its object score is
   partly in-distribution.
 - `figs/infinigen_twins_ceiling_eval.txt`: twinned DexYCB frames (real vs HDRI vs Infinigen twin).
