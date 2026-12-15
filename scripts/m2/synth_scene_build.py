@@ -710,6 +710,8 @@ def work(job):
                 if far:  # the hand not yet shaped to the grasp: the motion's first-frame pose at the same place
                     c0 = Vh[f].mean(0) - Vh[0].mean(0)
                     Vf, Jf = Vh[0] + c0 + dv, Jh[0] + c0 + dv
+                    up = max(0.0, (V0 @ Ro[0].T + to[0])[:, 2].min() + 0.005 - Vf[:, 2].min())  # >= 5 mm over the table
+                    Vf, Jf = Vf + [0, 0, up], Jf + [0, 0, up]
                 sc = build_scene(rng, Vf, hF, Jf, obj_parts, Ro[f], to[f], V0, F0, Ro[0], to[0], ds,
                                  _W["hdris"], with_hand, obj_uid=uid)
                 trunc = aug and with_hand and rng.random() < cfg["p_trunc"]
