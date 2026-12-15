@@ -30,6 +30,14 @@ the visible (modal) mask of the hand and of the grasped object. Nothing is train
 
 ![IoU and miss rate by occlusion](figs/molmo3_vs_insid3_occlusion.png)
 
+**Examples.** Random frames, 3 per occlusion bin (`scripts/molmo3/gallery.py`). Left: INSID3 k5. Right: Molmo3-8B text.
+Predicted hand masks are orange and object masks blue. GT visible outlines are green (hand) and yellow (object).
+![gallery](figs/molmo3_vs_insid3_gallery.jpg)
+
+The largest disagreements, 3 each way, against the INSID3 fallback combination:
+- [hand](figs/molmo3_vs_insid3_disagree_hand.jpg)
+- [object](figs/molmo3_vs_insid3_disagree_obj.jpg)
+
 **Hand.** Molmo3 text is clearly better below 60% occlusion and ties INSID3 above it.
 
 | method | IoU | miss | 0-10 | 10-30 | 30-60 | >60 | miss 0-10 | miss 10-30 | miss 30-60 | miss >60 |
