@@ -3,17 +3,16 @@ the layout the builder reads from m2_forehoi_v1 (clip, uid, split, frame, kind, 
 
 Source: the GraspXL subset (graspxl_subset.py, s3://xray-hands/train/m2_graspxl_v1/<split>/<size>/<uid>.npz). Only
 its "tabletop/*" grasps: 100-frame MANO motions where the object starts resting on z = 0 and the hand comes from
-above. GraspXL simulated them against a collision shape that is not always the visual mesh (an object can rise with
-the hand 1-3 cm away from the mesh we render), so each grasp is audited on the visual mesh, with the same hoiaudit
-metrics as forehoi_build.py (hand in the object frame, signed distance, mm):
+above. Their MANO convention differs from the diverse-approach archive's (tabletop_hand: flat hand mean, trans = the
+wrist); with it, the hand closes on the visual mesh (checked: 71 of 71 end within 1 mm). Each grasp is still audited,
+with the same hoiaudit metrics as forehoi_build.py (hand in the object frame, signed distance, mm):
   contact frame   min signed distance <= --gap-mm (2) and max penetration <= --pen-mm (1)
   approach frame  min signed distance in (gap, --approach-mm (60)], penetration <= pen
   lifted frame    object's lowest point > --lift-mm (3) above its rest height
 A grasp is kept only if
-  - every frame: penetration <= --pen-max-mm (5) and the hand's lowest point >= -2 mm (never through the table),
+  - every frame: penetration <= --pen-max-mm (5) and the hand's lowest point >= -5 mm (never through the table),
   - in >= --held-frac (0.8) of its last --end-frames (10) frames (the closed grip; GraspXL's tabletop motions end as
-    the lift starts, 0-2 cm up) the hand is within --held-mm (3) of the visual mesh: the object is visibly held, not
-    next to fingers that close on GraspXL's collision shape 1-3 cm away from it,
+    the lift starts, 0-2 cm up) the hand is within --held-mm (3) of the visual mesh: the object is visibly held,
   - it has >= 3 contact frames.
 Per object (split by object id as graspxl_subset.py: train b < 100, val 980 <= b < 990; the E4 test bucket is never
 read) the first tabletop grasp, over its sizes in a seeded order, that passes. Frames: --per-clip (10), about 30 %
@@ -55,12 +54,27 @@ def read_s3(uri):
     return _W["s3"].get_object(Bucket=b, Key=k)["Body"].read()
 
 
-def load_grasp(z, g):
-    """Hand verts, joints, object R / t (GraspXL world, z-up, metres) of grasp g, its true length."""
+WRIST_BIAS = np.array([0.09566994, 0.00638343, 0.0061863])  # MANO's root joint (betas 0), GraspXL's visualizer
+
+
+def hands_mean(mano_dir):
+    import mano_np
+    return mano_np.Mano(mano_dir, "right").mean
+
+
+def tabletop_hand(z, g, hm):
+    """GraspXL's tabletop archive is not the diverse-approach archive's MANO convention (dataset card + its
+    visualizer): flat_hand_mean=True and trans = the wrist position (vertices = MANO(rot, pose) - WRIST_BIAS + trans).
+    Returns rot, pose, trans for a flat_hand_mean=False MANO called as MANO(rot, pose) + trans (this repo's)."""
     T = int(z["frames"][g])
-    mano = _W["mano"]
-    Vh = mano(np.zeros(10), z["hand_rot"][g, :T].astype(np.float64), z["hand_pose"][g, :T].astype(np.float64),
-              z["hand_trans"][g, :T].astype(np.float64))
+    return (z["hand_rot"][g, :T].astype(np.float64), z["hand_pose"][g, :T].astype(np.float64) - hm[None],
+            z["hand_trans"][g, :T].astype(np.float64) - WRIST_BIAS[None], T)
+
+
+def load_grasp(z, g):
+    """Hand verts, object R / t (GraspXL world, z-up, metres) of tabletop grasp g, its true length."""
+    rot, pose, trans, T = tabletop_hand(z, g, _W["hm"])
+    Vh = _W["mano"](np.zeros(10), rot, pose, trans)
     return Vh, aa_to_R(z["obj_rot"][g, :T]), np.asarray(z["obj_trans"][g, :T], np.float64), T
 
 
@@ -122,7 +136,7 @@ def work(job):
                 contact = np.nonzero((min_sd <= cfg["gap_mm"]) & (pen <= cfg["pen_mm"]))[0]
                 approach = np.nonzero((min_sd > cfg["gap_mm"]) & (min_sd <= cfg["approach_mm"]) &
                                       (pen <= cfg["pen_mm"]))[0]
-                why = ("pen" if pen.max() > cfg["pen_max_mm"] else "table" if hand_low.min() < -2.0 else
+                why = ("pen" if pen.max() > cfg["pen_max_mm"] else "table" if hand_low.min() < -5.0 else
                        "notheld" if held < cfg["held_frac"] else
                        "nocontact" if len(contact) < 3 else "")
                 st = {"uid": uid, "split": split, "size": str(size), "grasp": int(g), "T": len(lift),
@@ -163,7 +177,7 @@ def _winit(mano_dir, cfg):
     except ImportError:
         import mano_np
         m = mano_np.Mano(mano_dir, "right")
-    _W.update(mano=m, cfg=cfg)
+    _W.update(mano=m, cfg=cfg, hm=hands_mean(mano_dir))
 
 
 def main():

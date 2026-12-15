@@ -641,8 +641,10 @@ def work(job):
             size, _, g = clip.rsplit("_", 2)
             g = int(g[1:])
             z = np.load(io.BytesIO(GT.read_s3(GT.npz_key(split, size, uid))))
-            NF = int(z["frames"][g])
-            h = {"rot": z["hand_rot"][g], "pose": z["hand_pose"][g], "trans": z["hand_trans"][g]}
+            if "hm" not in _W:
+                _W["hm"] = GT.hands_mean(_W["cfg"]["mano_dir"])
+            rot, pose, trans, NF = GT.tabletop_hand(z, g, _W["hm"])  # tabletop MANO convention -> this repo's
+            h = {"rot": rot, "pose": pose, "trans": trans}
             o = {"rot": z["obj_rot"][g], "trans": z["obj_trans"][g]}
         else:
             md = np.load(io.BytesIO(FB.fetch(f"{FB.HF}/{clip}/metadata.npy")), allow_pickle=True).item()
@@ -894,7 +896,8 @@ def main():
            "renderer": a.renderer, "blender": a.blender, "samples": a.samples, "device": a.device,
            "hand_tex": a.hand_tex, "uv_dir": a.uv_dir, "glb_dir": a.glb_dir, "rooms": a.rooms,
            "room_clips": a.room_clips, "clutter_dir": a.clutter_dir, "n_clutter": a.n_clutter,
-           "luma": tuple(map(float, a.luma.split(","))), "place_tries": a.place_tries, "grasps": a.grasps}
+           "luma": tuple(map(float, a.luma.split(","))), "place_tries": a.place_tries, "grasps": a.grasps,
+           "mano_dir": a.mano_dir}
     if a.renderer in ("cycles", "infinigen"):
         Path(a.glb_dir).mkdir(parents=True, exist_ok=True)
     tag = a.tag or f"p{pi}"
