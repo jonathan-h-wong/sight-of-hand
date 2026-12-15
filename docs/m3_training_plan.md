@@ -1,143 +1,119 @@
-# M3 ("everything") full training run: plan
+# M3 ("everything") training run: plan, v2
 
 Status: **plan, awaiting approval.** Nothing has been run or spent.
 
+Changes from v1, after your review:
+- **Real images only for now.** M2 is not yet shown to cross the sim-to-real gap, so it is deferred. GRAB renders come
+  out of the same renderer, so they are deferred too. Both can join later as added sources (see "Adding sources
+  later").
+- **Pay as you go.** Training runs in chunks with a checkpoint and a check after each. Nothing beyond the next chunk is
+  committed.
+
 ## Goal
 
-M3 is defined in the Research Overview (§7, "Training data: M1, M2, M3"):
+M3 is defined in the Research Overview (§7): the pair_s0 recipe, trained on all usable clean data. This run is
+**M3-real**: every real dataset with clean labels. It answers "what does more real data buy?". "Does synthetic data
+add to it?" is then a later chunk, not a separate run from scratch.
 
-- **Question:** what does all usable data buy?
-- **Recipe:** pair_s0, the same as M1 and M2. Paired stage 1 trained from the base model, plus one stage 2 LoRA per
-  part, also from the base model.
-- **Data:** M2 synthetic + DexYCB + ARCTIC (other subjects) + GRAB renders + HO3D + HOI4D, all clean.
-- **Evaluation:** the frozen, penetration-audited eval sets, scored like M1 and M2.
+## Training data (real only)
 
-The overview also mentions an optional second checkpoint, "GraspXL pretraining then a small real-data mix". It is
-listed under *Optional* below and not costed into the main plan.
+**Clean** means the `grounded_v1/original_pen2_gap2` contact frames, plus about 30% approach frames from the
+penetration audit, as B0. Left hands are mirrored to right hands: image, K and mesh, with triangle order reversed.
+In two-hand frames, each contacting hand is its own sample.
 
-## Training data
-
-**Clean** means the `grounded_v1/original_pen2_gap2` contact frames (penetration ≤ 2 mm, gap ≤ 2 mm). Approach frames
-are added from the penetration audit at about 30% of each set, as B0 does. Left hands are mirrored to right hands:
-image, K and mesh, with triangle order reversed, as in the benchmark protocol. In two-hand frames, each contacting hand
-is its own sample.
-
-| source | clean hand-frames available | views to build (target) | status | held out |
+| source | clean hand-frames | views to build (target) | status | held out |
 |---|---|---|---|---|
-| DexYCB s0 train | 7.8K (8 cameras) | 35K | **built and encoded** (`b0_dexycb_s0_v1`, pair_s0's data) | s0 val/test (E1) |
-| M2 ForeHOI renders | n/a | 47K train | **built and encoded** (`m2_forehoi_v1`, p15) | GraspXL E4 objects |
-| M2 Infinigen scenes | n/a | about 19K | ig2 build **running now** (your other session) | same |
-| ARCTIC | 60.5K | about 25K (8 allocentric + egocentric cameras, stride ~10) | raw images in S3, **builder needed** | subject s05 entirely (E2) |
-| HO3D v3 train | 19.1K | about 8K (stride 2–3; neighbouring frames nearly identical) | raw zip in S3, **builder needed** | evaluation split (S1) |
-| HOI4D (7 rigid categories) | 42.6K | about 20K (stride 2) | raw zip in S3, **builder needed**; filter dim_ratio 0.9–1.1 | — |
-| GRAB | 246K (mocap only, no images) | about 15K renders (about 12 frames per sequence, 1335 sequences) | **renders needed** through the M2 Cycles/Infinigen pipeline | — |
+| DexYCB s0 train | 7.8K (8 cameras) | 35K | **built and encoded** (pair_s0's data) | s0 val/test (E1) |
+| ARCTIC | 60.5K | about 25K (8 allocentric + egocentric cameras, stride ~10) | raw images in S3; **builder needed** | subject s05 entirely (E2) |
+| HO3D v3 train | 19.1K | about 8K (stride 2–3) | raw zip in S3; **builder needed** | evaluation split (S1) |
+| HOI4D (7 rigid categories) | 42.6K | about 20K (stride 2) | raw zip in S3; **builder needed**; filter dim_ratio 0.9–1.1 | — |
 | OakInk | — | **never trained on** | | E3 |
 
-That gives about 170K hand–object pairs, against 35K for M1. Splits are by subject or sequence, never by frame, and
-each source keeps a small val split for per-source loss tracking.
+That gives about 88K pairs, against 35K for M1. Splits are by subject or sequence, and each source keeps a small val
+split for per-source loss tracking.
 
-## What gets reused and what is new
+## New code (`scripts/m3/` unless noted)
 
-**Reused unchanged:**
-- The encoder: `scripts/b0/encode_b0.py`. It is dataset-agnostic through `--prefix`, and a sample can carry its own
-  mesh (`obj_v`/`obj_f`, the M2 convention).
-- The stage 1 trainer `train_pair.py`, the stage 2 trainer `train.sh`, the bench orchestrator for E1, MANO fitting,
-  and the RunPod job and bootstrap scripts.
-
-**New code**, all under `scripts/m3/` unless noted:
 1. **`build_arctic.py`, `build_ho3d.py`, `build_hoi4d.py`.**
-   - Write `train/m3_<ds>_v1` shards in the M2 sample format: jpg, png label map, and an npz with hand_v, joints,
-     the posed object mesh, K and side. The index holds the `sight_of_hand.b0.geometry` fields.
-   - Modal and amodal masks are Embree ray casts (`sight_of_hand.amodal.raycast`).
-   - Hand and object geometry come from the audited `hoiaudit` loaders, with their conventions already checked: the
-     HO3D OpenGL axis flip, HOI4D's flat_hand_mean and XYZ Euler order, and ARCTIC's articulated object.
-2. **A GRAB grasp source** in `scripts/m2/synth_scene_build.py`. GRAB frames are staged into the same scene and room
-   renderer as M2. GRAB has the full SMPL-X body, so the forearm is real rather than missing.
-3. **`make_boxes_m3.py`.** Training boxes are the GT box plus the empirical error of the deployed (v2) boxes, as
-   pair_s0's training boxes were. No INSID3 run is needed on the new training sets.
-4. **Mixture sampling** in `train_pair.py` and stage 2's `train.py`, with matching changes in the job scripts:
-   - Several encoded roots, one per source, with per-source sampling weights.
-   - Per-source val loss.
-   - Proposed weights: DexYCB 0.20, ARCTIC 0.20, M2 0.25, HOI4D 0.15, HO3D 0.10, GRAB 0.10.
-5. **`jobs/orchestrate_m3.sh`.** An idempotent chain like `orchestrate_m2s12.sh`: build → boxes → encode → train →
-   eval, with a RunPod balance gate before training.
-6. **E2 eval set.** ARCTIC s05 egocentric clean frames, from the same builder. Deployed boxes come from INSID3 plus the
-   current prompted head (`prompted_amodal_v2`), and the GT is exported for the bench scorer.
+   - Write `train/m3_<ds>_v1` shards in the sample format the encoder already reads: jpg, png label map, and an npz
+     with hand_v, joints, the posed object mesh, K and side. The index holds the `sight_of_hand.b0.geometry` fields.
+   - Masks are Embree ray casts.
+   - Geometry comes from the audited `hoiaudit` loaders, with their conventions already checked.
+2. **`make_boxes_m3.py`.** Training boxes are the GT box plus the empirical error of the deployed (v2) boxes, as
+   pair_s0's were.
+3. **Mixture sampling** in `train_pair.py` (stage 1) and `train_b0.py` (stage 2), plus the job scripts:
+   - Several encoded roots with per-source weights, and per-source val loss.
+   - Proposed weights: DexYCB 0.35, ARCTIC 0.30, HOI4D 0.20, HO3D 0.15.
+4. **A constant learning-rate schedule for stage 1** (`--schedule wsd`).
+   - Today's cosine is tied to the planned total (`--steps`), so a run can't be extended without the learning rate
+     jumping back up.
+   - The new schedule is warmup, then constant, then an optional short decay that runs only when you call a run done.
+   - Stage 2 already trains at a fixed learning rate, so it needs no change.
+5. **`jobs/orchestrate_m3.sh`.** An idempotent chain: build → boxes → encode, then one training chunk per call.
+6. **E2 eval set.** ARCTIC s05 egocentric, from the same builder, with deployed boxes (INSID3 + `prompted_amodal_v2`)
+   and the GT exported for the bench scorer.
 
-## Training
+## Pay-as-you-go training
 
-| piece | M1 pair_s0 | M3 (proposed) |
-|---|---|---|
-| stage 1, paired, from base | 20K steps, 8 pairs/step, adapter LR 1e-3, about 24 h on H100 | **40K steps** (about 1.9 passes over 170K pairs), about 48 h on H100 |
-| stage 2 hand / object (512), from base | 10K steps each, about 4.5 h | **20K steps each**, about 9 h, run in parallel with stage 1 |
+The run is one stage 1 job and two stage 2 jobs. Each job is resumed chunk by chunk from its S3 checkpoint, which
+holds the adapters, the EMA and the optimizer state. Both trainers already support `--resume`; extending a run means
+resubmitting the same job with a larger `STEPS`.
 
-Everything else is unchanged: rank 32, exchange every 4th block, CFG drop, crop pad 1.5, GT crop depth. Checkpoints
-are saved every 1K steps and synced to S3. Pods resume from S3 if they restart.
+| chunk | stage 1 (paired) | stage 2 (hand + object) | then you get |
+|---|---|---|---|
+| 1 | 0 → 10K steps, about 12 H100-h | 0 → 5K each, about 2 × 2.3 h | per-source val loss and a quick E1 (100 views, EMA weights) next to pair_s0 at 10K |
+| 2 | → 20K | → 10K | the same, plus full E1 at pair_s0's step counts for a like-for-like comparison |
+| 3+ | +10K per chunk | +5K | the same report |
+| final | optional decay: 2K steps at a falling learning rate | — | full E1 + E2 + E4 |
 
-## Evaluation
+Each chunk ends in a report, and nothing runs until you say go. Checkpoints are written every 1K steps, so a stopped
+or restarted pod loses at most about an hour.
 
-| set | what | how |
-|---|---|---|
-| E1 | DexYCB lcd_v1 (495 views) | existing bench orchestrator: F@2, Chamfer, contact F1, penetration, PA-MPJPE; next to M1 pair_s0 and M2 |
-| E2 | ARCTIC s05 egocentric | new set (see above); same metrics |
-| E4 | GraspXL held-out objects | M2's existing eval path |
-| per-source val | velocity MSE per source | logged in training |
-| E3 OakInk, E5 MOW | — | **not in this run**: OakInk needs its own builder. Proposed as a follow-up, using the same builder pattern |
+## Adding sources later (M2, GRAB, anything else)
 
-## Gates (stop and report instead of spending more)
+After any chunk, a new source can join the mixture: build it, encode it, add it with a weight, and resume. Comparing
+against the same checkpoint continued *without* the new source measures what the source adds. That is cheaper and
+cleaner than a second run from scratch. M2 ForeHOI is already encoded, so adding it costs only the training steps.
 
-- **G0, builders:** a 50-sample smoke test per source, with overlays of the projected hand and object on the image.
-  - For HO3D, modal-mask IoU against the released rendered segmentations must be at least 0.85.
-  - The encoder's round-trip decode (P1) must be in line with DexYCB.
-  - A source that fails is dropped from M3, not patched under time pressure.
-- **G1, encodes:** skip rate under 5% per source, and per-source counts close to the targets.
-- **G2, smoke training:** 200 steps on the full mixture. Every source is sampled, losses are finite, and the
-  batch-split benchmark is recorded.
-- **G3, midpoint:** at 20K stage 1 steps, compare per-source val and a 100-view E1 quick eval against pair_s0. You get
-  a report and decide whether to continue to 40K.
+## Gates (stop and report)
 
-## Cost and time
+- **G0, builders:** a 50-sample smoke test per source, with projected hand and object overlays.
+  - For HO3D, modal-mask IoU against the released segmentations must be at least 0.85.
+  - The encoder's round-trip decode must be in line with DexYCB.
+  - A failing source is dropped, not patched under time pressure.
+- **G1, encodes:** skip rate under 5% per source.
+- **G2, smoke training:** 200 steps on the mixture. Every source is sampled, losses are finite, and the resume test
+  passes: stop at 100, resume, and confirm the learning rate and loss carry on.
+- **After every chunk:** report, then wait for your go.
 
-| step | GPU / pod | estimate |
-|---|---|---|
-| builders: ARCTIC, HO3D, HOI4D, plus the E2 set | 4 CPU pods, 6–10 h each | about $20 |
-| GRAB renders, about 15K images | L40S, about 15 GPU-h | about $20 |
-| encodes for about 90K new views × 2 parts | A100/H100, about 18 GPU-h | about $45 |
-| stage 1, 40K steps | H100, about 48 h | about $145 |
-| stage 2, 2 × 20K steps | H100, 2 × about 9 h | about $55 |
-| eval: E1 bench (4 shards + MANO) and E2/E4 | H100 | about $55 |
-| smoke tests and reruns (15%) | | about $50 |
-| **total** | | **about $390** |
+## Cost
 
-The cheaper variant keeps pair_s0's step counts (20K / 10K): about $260, at the risk of under-training on 5× the
-data. Wall time is about 5 days: builders and smoke tests on day 1, renders and encodes on day 2, training on days 3–4,
-eval on day 5.
+| step | estimate |
+|---|---|
+| builders: ARCTIC, HO3D, HOI4D, plus the E2 set (CPU pods) | about $20 |
+| encodes, about 53K new views × 2 parts (A100/H100, about 10 GPU-h) | about $25 |
+| G2 smoke training | about $5 |
+| **committed up front** | **about $50** |
+| each chunk: 10K stage 1 + 2 × 5K stage 2 + quick eval | about $60 |
+| final: decay + full E1/E2/E4 | about $60 |
 
-**Blocker:** the RunPod balance is about $17 today, and an M2 ig2 build is spending from it. Builders and smoke tests
-(G0–G2) fit in about $40. Training needs a top-up first; the orchestrator waits at the balance gate.
+Two chunks reach pair_s0's step counts, for about $50 + 2 × $60 = **$170** so far. Each further chunk is about $60.
+
+The RunPod balance is about $17, and the M2 ig2 build is drawing on it. The $50 data phase needs a small top-up, and
+each chunk is gated on the balance.
 
 ## Risks and things to verify
 
-- **ARCTIC egocentric images:** check whether they are distorted. If so, undistort before cropping, or use the
-  allocentric cameras only.
-- **ARCTIC objects are articulated:** each frame ships its posed mesh, so the model sees a rigid object per frame. The
-  second hand in the image is a distractor, as in real use.
-- **HOI4D:** the RGB comes from video, so frames are decoded from it. The object scale mismatch (dim_ratio) is
-  filtered.
-- **GRAB renders are synthetic:** their realism is bounded by the M2 renderer, which is still being tuned (ig2).
-- **Mixture weights are a guess.** Per-source val at G3 is where they get corrected.
-- **The deployed box head stays at v2 (trained on DexYCB) for E1 and E2,** so E1 boxes are comparable with M1.
-  Retraining the head on the M3 mixture is follow-up work.
+- **ARCTIC egocentric images:** check whether they are distorted. If so, undistort, or train on allocentric views
+  only.
+- **ARCTIC objects are articulated:** each frame ships its posed mesh, so the model sees a rigid object per frame.
+- **HOI4D:** the RGB comes from video, so frames are decoded from it; the object scale mismatch is filtered.
+- **Mixture weights are a first guess,** checked against per-source val after chunk 1 and adjustable between chunks.
+- **The deployed box head stays at v2 for eval,** so E1 boxes are comparable with M1.
 
 ## Decisions for you
 
-1. **M2 component:** ForeHOI v1 plus ig2 once it finishes (recommended), or ForeHOI only, which would start sooner.
-2. **Step counts:** 40K / 20K (recommended, about $390), or pair_s0's 20K / 10K (about $260).
-3. **Mixture weights** as proposed, or your own.
-4. **Eval scope:** E1 + E2 + E4 now and E3 OakInk later (recommended), or build E3 now (about +$20 and a day).
-5. **Budget:** top up RunPod by about $400 before G2 finishes.
-
-## Optional, not costed: M3b
-
-Fine-tune the M2 checkpoint (`m2v0_pair_scene`) on a small real-only mix (DexYCB + ARCTIC + HO3D + HOI4D) for 10K
-steps, at about $60 extra. This tests the "synthetic pretrain → real fine-tune" variant from the overview.
+1. Approve the real-only source list: DexYCB, ARCTIC, HO3D, HOI4D.
+2. Mixture weights as proposed, or your own.
+3. Eval: quick E1 after each chunk, with full E1 + E2 + E4 at the end (OakInk later), or another scope.
+4. Go ahead with the about $50 data phase, which ends at G2. Training chunks follow one approval at a time.
