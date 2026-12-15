@@ -6,8 +6,10 @@
 #      DATA (prep_box_test.py tar), INSID3_RUN (box_test.py output with masks/), ARGS (extra molmo3_seg.py flags).
 set -ex
 W=/workspace
-pip install -q "torch==2.11.*" "torchvision==0.26.*" --index-url https://download.pytorch.org/whl/cu126
-pip install -q "transformers==5.26.*" accelerate "huggingface_hub[hf_xet]" pandas pyarrow scipy pillow matplotlib tabulate
+# transformers >= 5.26 (Molmo3 support) needs Python >= 3.11; the CUDA image's Python is 3.10
+pip install -q uv && uv venv -q -p 3.11 $W/venv && . $W/venv/bin/activate
+uv pip install -q "torch==2.11.*" "torchvision==0.26.*" --index-url https://download.pytorch.org/whl/cu126
+uv pip install -q "transformers==5.26.*" accelerate "huggingface_hub[hf_xet]" pandas pyarrow scipy pillow matplotlib tabulate
 python3 -c "import torch, transformers; print(torch.__version__, transformers.__version__, torch.cuda.is_available())"
 mkdir -p $W/data && aws s3 cp --quiet ${DATA:-s3://xray-hands/work/insid3/box_test_v1/data.tar} - | tar -xf - -C $W/data
 aws s3 sync --quiet --exclude 'vis/*' ${INSID3_RUN:-s3://xray-hands/work/b0/jobs/insid3_box_v1/out/s1024} $W/insid3_run
