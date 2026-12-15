@@ -100,7 +100,7 @@ dl < $S/clutter_urls.txt || true
 for u in $(awk '{print $2}' $S/clutter_urls.txt); do [ -s $W/glb/$u.glb ] && ln -sf $W/glb/$u.glb $W/clutter/$u.glb; done
 echo "$(ls $W/clutter | wc -l) clutter GLBs"
 
-# ---------------- DexYCB box-test data, twin specs (as domain_gap_probes.sh)
+# ---------------- DexYCB box-test data, twin specs (domain_gap_probes.sh, on branch claude/m2-embree-archive)
 mkdir -p $S/mano $S/hand_tex $S/data $S/ycb $S/npz $S/ck $S/hdri
 aws s3 cp --quiet s3://xray-hands/raw/mano/mano_v1_2.zip $S/mano/ && (cd $S/mano && python3 -m zipfile -e mano_v1_2.zip .)
 aws s3 sync --quiet s3://xray-hands/work/m2/hand_tex_v2/ $S/hand_tex/

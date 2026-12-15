@@ -1,6 +1,6 @@
 #!/bin/bash
-# M2 stage 1 / 2 on the v2 scene renders (synth_scene_build.py), with deployed boxes, idempotent like
-# orchestrate_m2.sh (job states from S3; re-run any time):
+# M2 stage 1 / 2 on the scene renders (synth_scene_build.py), with deployed boxes, idempotent
+# (job states from S3; re-run any time):
 #   3. boxes      predict_boxes_m2.sh: the m2v2 synthetic prompted head + INSID3 prompts on every prompted frame
 #                 (probability 0.3) -> boxes + meta; no GT boxes, no jitter
 #   4. encode     hand and object box crops, pad 1.5 (encode.sh): val + ESHARDS train shards each

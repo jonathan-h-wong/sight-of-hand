@@ -1,5 +1,5 @@
 #!/bin/bash
-# M2 head v3 chain, as orchestrate_m2v2.sh, on the v3 scene renders (varied arms, look-alike distractors, edge-cut
+# M2 head v3 chain on the v3 scene renders (varied arms, look-alike distractors, edge-cut
 # hands, occluders): m2sc3_build_{0,1} -> merge -> INSID3 (AS_IS) -> m2v3_prompted. Stops after the head.
 cd "$(dirname "$0")/../../.."
 W=s3://xray-hands/work/b0/jobs; D=s3://xray-hands/train/m2_scene_v3; PR=s3://xray-hands/work/m2/prompted_v3
