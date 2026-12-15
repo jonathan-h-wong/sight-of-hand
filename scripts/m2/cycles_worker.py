@@ -400,7 +400,10 @@ def render_room(S, spec_path):
     P = z["place_P"] - up  # tag-frame-like: the scene's table plane at z = 0
     C = -R.T @ t - up
     dg = bpy.context.evaluated_depsgraph_get()
-    res = IGT.place(sc, dg, S["cand"], P, C, rng, int(meta.get("tries", 300))) if S["cand"] else None
+    arm = z["arm_P"] - up if "arm_P" in z.files and len(z["arm_P"]) else None
+    if arm is not None:
+        arm = arm[:: max(1, len(arm) // 24)]  # ~24 points along forearm / upper arm
+    res = IGT.place(sc, dg, S["cand"], P, C, rng, int(meta.get("tries", 300)), arm=arm) if S["cand"] else None
     if res is None:
         raise RuntimeError("NOPLACE")
     loc, surf, A, b, ntry = res

@@ -72,8 +72,14 @@ class Assets:
         if uid in self.c:
             return self.c[uid]
         import trimesh
-        om = trimesh.load(io.BytesIO(FB.fetch(f"{FB.HF}/{self.clip_of[uid]}/object_mesh.obj")), file_type="obj",
-                          process=False, force="mesh")
+        gx = self.clip_of[uid]
+        if isinstance(gx, tuple):  # GraspXL tabletop (--grasps gxl): the mesh in the subset's npz of (split, size)
+            import gxl_tabletop as GT
+            z = np.load(io.BytesIO(GT.read_s3(GT.npz_key(*gx, uid))))
+            om = trimesh.load(io.BytesIO(z["obj"].tobytes()), file_type="obj", process=False, force="mesh")
+        else:
+            om = trimesh.load(io.BytesIO(FB.fetch(f"{FB.HF}/{gx}/object_mesh.obj")), file_type="obj",
+                              process=False, force="mesh")
         V0, F0 = np.asarray(om.vertices, np.float64), np.asarray(om.faces, np.int64)
         data = FB.fetch(f"{OBJV}/{self.paths[uid]}")
         parts = SR.load_glb(data)
@@ -440,7 +446,11 @@ def build_scene(rng, hand_V, hand_F, joints, obj_parts, Ro, to, V0, F0, rest_R, 
     if with_hand:
         parts.append(SR.Part(hand_V, hand_F, "hand", "vcol", vcol=np.clip(tone[None] * vnoise(hand_V, rng)[:, None],
                                                                              0, 1), spec=0.08))
-        ap, ac, fa, ua, sl = arm_meshes(rng, hand_V, hand_F, joints, tone)
+        rest_z = (V0 @ rest_R.T + rest_t)[:, 2].min()
+        for _ in range(8 if _W["cfg"].get("grasps") == "gxl" else 1):  # tabletop grasps: a forearm above the table
+            ap, ac, fa, ua, sl = arm_meshes(rng, hand_V, hand_F, joints, tone)
+            if fa[:, 2].min() >= rest_z - 0.003:
+                break
         parts += ap
         cyc += ac
         ho += [hand_V, fa, ua] + ([sl[0]] if sl is not None else [])
@@ -454,7 +464,7 @@ def build_scene(rng, hand_V, hand_F, joints, obj_parts, Ro, to, V0, F0, rest_R, 
         off += len(V)
     rest = V0 @ rest_R.T + rest_t
     tz = rest[:, 2].min()
-    if with_hand:
+    if with_hand:  # lowered under a hand / forearm that would pass through it (ForeHOI: hands come from anywhere)
         low = min(hand_V[:, 2].min(), fa[:, 2].min())
         tz = min(tz, low - 0.003)
     centre = np.concatenate([hand_V, ov]).mean(0) if with_hand else ov.mean(0)
@@ -626,13 +636,22 @@ def work(job):
         if bw.clips % cfg["room_clips"] == 0:
             bw.restart()
     try:
-        md = np.load(io.BytesIO(FB.fetch(f"{FB.HF}/{clip}/metadata.npy")), allow_pickle=True).item()
+        if cfg.get("grasps") == "gxl":  # <size>_<uid>_t<grasp>: a GraspXL tabletop grasp (gxl_tabletop.py)
+            import gxl_tabletop as GT
+            size, _, g = clip.rsplit("_", 2)
+            g = int(g[1:])
+            z = np.load(io.BytesIO(GT.read_s3(GT.npz_key(split, size, uid))))
+            NF = int(z["frames"][g])
+            h = {"rot": z["hand_rot"][g], "pose": z["hand_pose"][g], "trans": z["hand_trans"][g]}
+            o = {"rot": z["obj_rot"][g], "trans": z["obj_trans"][g]}
+        else:
+            md = np.load(io.BytesIO(FB.fetch(f"{FB.HF}/{clip}/metadata.npy")), allow_pickle=True).item()
+            h = md["right_hand"]
+            o = md[[k for k in md if k != "right_hand"][0]]
+            NF = FB.NF
         obj_parts, V0, F0, ch = assets.get(uid)
         if ch > cfg["max_chamfer"]:
             raise RuntimeError(f"GLB does not match object_mesh.obj (chamfer {ch:.3f} of the diagonal)")
-        h = md["right_hand"]
-        o = md[[k for k in md if k != "right_hand"][0]]
-        NF = FB.NF
         Vh = mano(np.zeros(10), h["rot"][:NF].astype(np.float64), h["pose"][:NF].astype(np.float64),
                   h["trans"][:NF].astype(np.float64))
         Jh = np.einsum("jv,nvc->njc", mano.J_regressor, Vh)
@@ -827,6 +846,8 @@ def main():
     ap.add_argument("--n-clutter", default="2,8")
     ap.add_argument("--luma", default="0.27,0.55", help="target mean luma (sRGB 0-1) of the visible hand, uniform")
     ap.add_argument("--place-tries", type=int, default=300)
+    ap.add_argument("--grasps", default="forehoi", choices=["forehoi", "gxl"],
+                    help="gxl: --src is a gxl_tabletop.py index (GraspXL tabletop grasps, contact-audited)")
     ap.add_argument("--keep", default="", help="objv_filter.py scores.parquet: only clips (and distractors) whose "
                     "object it keeps")
     ap.add_argument("--blender", default="blender", help="Blender executable (--renderer cycles)")
@@ -852,7 +873,10 @@ def main():
         n0 = idx["clip"].nunique()
         idx = idx[idx.uid.isin(set(sc_[sc_.keep].uid))]
         print(f"--keep: {idx['clip'].nunique()} of {n0} clips", flush=True)
-    clip_of = idx.groupby("uid").clip.first().to_dict()
+    if a.grasps == "gxl":  # uid -> (split, size) of its npz
+        clip_of = {u: (g.split.iloc[0], g["size"].iloc[0]) for u, g in idx.groupby("uid")}
+    else:
+        clip_of = idx.groupby("uid").clip.first().to_dict()
     pool = {s: sorted(g.uid.unique()) for s, g in idx.groupby("split")}
     jobs = [(c, g.uid.iloc[0], g.split.iloc[0], g[["frame", "kind", "min_sd_mm", "pen_max_mm"]])
             for c, g in idx.groupby("clip", sort=True)]
@@ -870,7 +894,7 @@ def main():
            "renderer": a.renderer, "blender": a.blender, "samples": a.samples, "device": a.device,
            "hand_tex": a.hand_tex, "uv_dir": a.uv_dir, "glb_dir": a.glb_dir, "rooms": a.rooms,
            "room_clips": a.room_clips, "clutter_dir": a.clutter_dir, "n_clutter": a.n_clutter,
-           "luma": tuple(map(float, a.luma.split(","))), "place_tries": a.place_tries}
+           "luma": tuple(map(float, a.luma.split(","))), "place_tries": a.place_tries, "grasps": a.grasps}
     if a.renderer in ("cycles", "infinigen"):
         Path(a.glb_dir).mkdir(parents=True, exist_ok=True)
     tag = a.tag or f"p{pi}"

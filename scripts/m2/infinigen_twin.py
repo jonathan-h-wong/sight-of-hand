@@ -66,8 +66,9 @@ def cast(sc, dg, o, d, dist):
     return hit, loc, nrm, ob
 
 
-def place(sc, dg, cand, P, C, rng, tries, min_bg=0.6):
-    """A (spot, yaw, A, b) taking the tag frame onto a free tabletop (x -> A x + b), or None."""
+def place(sc, dg, cand, P, C, rng, tries, min_bg=0.6, arm=None):
+    """A (spot, yaw, A, b) taking the tag frame onto a free tabletop (x -> A x + b), or None. arm: points along the
+    forearm / upper arm; the room must leave the segments from the hand to them free (no arm through a wall)."""
     c0 = np.r_[P[:, :2].mean(0), 0.0]
     top = P[:, 2].max()
     dirs = [(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)]
@@ -99,6 +100,15 @@ def place(sc, dg, cand, P, C, rng, tries, min_bg=0.6):
             if hit:
                 ok = False
                 break
+        if ok and arm is not None and len(arm):
+            hc = Pw.mean(0)
+            for p in arm @ A.T + b:
+                v = p - hc
+                n = np.linalg.norm(v)
+                hit, *_ = cast(sc, dg, hc, v / max(n, 1e-6), n)
+                if hit:
+                    ok = False
+                    break
         if ok and i < tries // 2:  # first half of the tries: open space behind the hand / object (not a wall)
             v = Pw.mean(0) - Cw
             n = np.linalg.norm(v)
