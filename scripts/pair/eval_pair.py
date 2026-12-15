@@ -88,7 +88,9 @@ def penetration(hv, V, F):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--meta", required=True, help="prep meta_val.parquet: key, box_hand, box_obj, side")
-    ap.add_argument("--obj-geo", required=True, help="prep obj_geo_val.parquet (object crop records)")
+    ap.add_argument("--obj-geo", help="prep obj_geo_val.parquet (object crop records); without it, the object crop is "
+                    "box_crop(meta box_obj, oracle depth, --obj-pad), as the hand's")
+    ap.add_argument("--obj-pad", type=float, default=1.5)
     ap.add_argument("--keys", required=True)
     ap.add_argument("--hand-pad", type=float, default=1.5)
     ap.add_argument("--pair", help="train_pair.py checkpoint (trainable tensors)")
@@ -115,6 +117,8 @@ def main():
     ap.add_argument("--save-every", type=int, default=7)
     ap.add_argument("--no-pen", action="store_true", help="skip the predicted-penetration score (trimesh ray parity: "
                     "minutes per frame on large object meshes; the benchmark scorer measures it instead)")
+    ap.add_argument("--image-dir", help="replacement RGB frames <dir>/<key>.jpg (same camera and size, e.g. the Cycles "
+                    "twins of scripts/m2/twin_dexycb.py); the label matte, geometry and boxes stay DexYCB's")
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
     faulthandler.dump_traceback_later(900, repeat=True)  # setup stuck for 15 min (seen on some hosts) dumps stacks
@@ -131,10 +135,12 @@ def main():
     si, sn = map(int, a.shard.split("/"))
     keys = keys[si::sn]
     meta = pd.read_parquet(a.meta).set_index("key")
-    geo_o_tab = pd.read_parquet(a.obj_geo).set_index("key")
+    geo_o_tab = pd.read_parquet(a.obj_geo).set_index("key") if a.obj_geo else None
     idx = pd.read_parquet(io.BytesIO(s3.get_object(Bucket=BUCKET, Key=f"{a.prefix}/index.parquet")["Body"].read()))
     idx = idx.set_index("key")
-    keys = [k for k in keys if k in meta.index and k in geo_o_tab.index and k in idx.index]
+    keys = [k for k in keys if k in meta.index and (geo_o_tab is None or k in geo_o_tab.index) and k in idx.index]
+    if a.image_dir:
+        keys = [k for k in keys if (Path(a.image_dir) / f"{k}.jpg").exists()]
     print(f"{len(keys)} frames in this shard", flush=True)
 
     pipe = build_pipeline(argparse.Namespace(lora_ss=None, lora_512=a.lora_512_hand, lora_1024=None, rank=a.rank,
@@ -186,11 +192,17 @@ def main():
             m = meta.loc[key]
             base = {"key": key, "grasp_obj": row.grasp_obj, "d": float(row.d), "row": a.row, "side": m["side"],
                     "box_src_hand": m.get("box_src_hand"), "box_src_obj": m.get("box_src_obj")}
-            geos = {"obj": C.from_record(geo_o_tab.loc[key].to_dict())}
+            if geo_o_tab is not None:
+                geos = {"obj": C.from_record(geo_o_tab.loc[key].to_dict())}
+            else:
+                go = BC.box_crop(m["box_obj"], K, BC.part_distance(ov), a.obj_pad, 512)
+                go.update(pad=a.obj_pad, side_mm=float(go["L_n"] * go["r"] * 1000))
+                geos = {"obj": go}
             gh = BC.box_crop(m["box_hand"], K, BC.part_distance(hv_gt), a.hand_pad, 512)
             gh.update(pad=a.hand_pad, side_mm=float(gh["L_n"] * gh["r"] * 1000))
             geos["hand"] = gh
-            rgba = full_rgba(raw[key]["jpg"], raw[key]["png"])
+            jpg = (Path(a.image_dir) / f"{key}.jpg").read_bytes() if a.image_dir else raw[key]["jpg"]
+            rgba = full_rgba(jpg, raw[key]["png"])
             imgs, cams, conds = {}, {}, {}
             for p in ("hand", "obj"):
                 im = C.crop_image(rgba, K, geos[p]).astype(np.float32)
