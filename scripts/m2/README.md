@@ -28,6 +28,18 @@ be merged.
   object, office panels go on the actual ceiling, and exposure is matched on the hand mask.
 - `jobs/infinigen_twins.sh`: rooms, filter, twins and eval on one pod.
 
+## Infinigen training set (ig1)
+
+- `jobs/infinigen_rooms.sh` (CPU pod): 160 train rooms (seeds 2000+) → `s3://xray-hands/work/m2/infinigen/rooms_v1/train/`;
+  val reuses the 24 twin rooms (`.../val/`), so train and val rooms are disjoint.
+- `synth_scene_build.py --renderer infinigen --keep <objv scores>`: the same GraspXL/ForeHOI scenes, restricted to
+  filter-kept objects (1,967 train / 114 val clips). Each Blender worker (`cycles_worker.py --room`) opens a room and
+  switches room every 6 clips. It moves the scene rigidly onto a free tabletop (the camera moves too, so the masks are
+  unchanged), adds ceiling panels and filtered clutter from the clip's split, and exposes for a random hand luma
+  (0.27–0.55). The scene's own table is not rendered.
+- `jobs/infinigen_scene.sh` (GPU render) and `jobs/orchestrate_m2ig.sh` (build → merge → INSID3 → `m2v0_ig1` head)
+  → `s3://xray-hands/train/m2_scene_ig1`.
+
 ## Key results (`figs/`)
 
 - `infinigen_twins_ceiling_eval.txt`: box IoU on 683 twinned DexYCB frames (real vs HDRI twin vs Infinigen
