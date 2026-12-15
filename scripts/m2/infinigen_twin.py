@@ -324,4 +324,5 @@ def main():
         print(f"{room} {key}: tries {ntry}, clutter {len(clutter)}, {time.time() - t1:.1f}s", flush=True)
 
 
-main()
+if __name__ == "__main__":
+    main()

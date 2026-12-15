@@ -109,13 +109,14 @@ def _winit(mano_dir, cfg, paths, clip_of, pool_uids):
     except ImportError:  # local development only (see mano_np.py)
         import mano_np
         mano = mano_np.Mano(mano_dir, "right")
-    cyc = cfg.get("renderer") == "cycles"
+    cyc = cfg.get("renderer") in ("cycles", "infinigen")
     _W.update(mano=mano, cfg=cfg, assets=Assets(paths, clip_of, glb_dir=cfg.get("glb_dir") if cyc else None),
               pool=pool_uids, hdris=sorted(str(p) for p in Path(cfg["hdri"]).glob("*.hdr")),
               indoor=_indoor(cfg["hdri"]))
     if cyc:
         _W["skins"] = HandSkins(cfg["hand_tex"], cfg["uv_dir"])
-        _W["blender"] = BlenderWorker(cfg["blender"], cfg["samples"], cfg["device"])
+        rooms = sorted(str(p) for p in Path(cfg["rooms"]).glob("*.blend")) if cfg["renderer"] == "infinigen" else None
+        _W["blender"] = BlenderWorker(cfg["blender"], cfg["samples"], cfg["device"], rooms)
 
 
 class HandSkins:
@@ -180,21 +181,38 @@ class HandSkins:
 class BlenderWorker:
     """One persistent Blender (cycles_worker.py) per builder worker; specs in on stdin, '@@CYCLES@@' replies out."""
 
-    def __init__(self, blender, samples, device):
+    def __init__(self, blender, samples, device, rooms=None):
+        import random
         import tempfile
         self.tmp = Path(tempfile.mkdtemp(prefix="cyc_"))
         th = ["-t", os.environ["CYC_THREADS"]] if os.environ.get("CYC_THREADS") else []  # Blender's own thread cap
-        self.cmd = [blender, "-b", "-noaudio", *th, "--python", str(HERE / "cycles_worker.py"), "--", "--device",
-                    device, "--samples", str(samples)]
-        self.n = 0
+        self.blender, self.th = blender, th
+        self.args = ["--python", str(HERE / "cycles_worker.py"), "--", "--device", device, "--samples", str(samples)]
+        self.rooms, self.rr = rooms, random.Random(os.getpid() * 7919 + int(time.time()))
+        self.n, self.first, self.clips, self.room = 0, True, 0, None
         self._start()
 
     def _start(self):
         import subprocess
-        self.p = subprocess.Popen(self.cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                  text=True, bufsize=1)
-        self.buf = b""  # stdout is read raw (os.read): a buffered readline() can hold a reply select() never sees
-        self._wait("READY", 300)
+        for _ in range(8):  # --renderer infinigen: a random room per Blender; one with too few tabletops is skipped
+            cmd = [self.blender, "-b"]
+            if self.rooms:
+                self.room = self.rooms[self.rr.randrange(len(self.rooms))]
+                cmd += [self.room]
+            cmd += ["-noaudio", *self.th, *self.args]
+            if self.rooms:
+                cmd += ["--room", str(self.rr.randrange(1 << 20))]
+            self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                      text=True, bufsize=1)
+            self.buf = b""  # stdout is read raw (os.read): a buffered readline() can hold a reply select() never sees
+            msg = self._wait("READY", 600)
+            self.first = True
+            if not self.rooms or (msg.startswith("READY") and int((msg.split() + ["0"])[1]) >= 30):
+                return
+            print(f"[cyc] {os.getpid()} room {Path(self.room).stem}: {msg[:80]}; another room", flush=True)
+            self.p.kill()
+            self.p.wait(30)
+        raise RuntimeError("no usable room")
 
     def restart(self):
         """After a timeout or a crash: a fresh Blender, so a late reply can never answer a later request."""
@@ -249,8 +267,9 @@ class BlenderWorker:
 
     def _render(self, spec, arrays, timeout):
         import cv2
-        if self.n == 0:
-            timeout = max(timeout, 300)  # this worker's first frame: GPU kernels may still be loading
+        if self.first:
+            timeout = max(timeout, 300)  # this Blender's first frame: GPU kernels / the room's BVH may still be loading
+            self.first = False
         self.n += 1
         sp, out = self.tmp / f"s{self.n}.npz", self.tmp / f"r{self.n}.png"
         spec["out"] = str(out)
@@ -308,6 +327,8 @@ def table_texture(rng, hdris):
         img = base * (0.8 + 0.2 * np.sin(x)[..., None])
     elif k < 0.85:  # plain colour
         img = np.ones((n, n, 3)) * rng.uniform(0.15, 0.9, 3)
+    elif not hdris:
+        img = np.ones((n, n, 3)) * 0.5
     else:  # a patch of a photo (tone-mapped HDRI)
         hdr = cv2.imread(hdris[int(rng.integers(len(hdris)))], cv2.IMREAD_ANYDEPTH | cv2.IMREAD_COLOR)[..., ::-1]
         hdr = hdr / max(float(np.median(hdr)), 1e-6) * 0.25
@@ -468,8 +489,9 @@ def build_scene(rng, hand_V, hand_F, joints, obj_parts, Ro, to, V0, F0, rest_R, 
     TF = np.array([[0, 1, 2], [0, 2, 3]])
     timg = table_texture(rng, hdris)
     parts.append(SR.Part(TV, TF, "table", "tex", uv=TV[:, :2] / tile, image=timg, spec=0.03, smooth=False))
-    cyc.append({"name": "table", "V": TV, "F": TF, "UV": (TV[:, :2] / tile)[TF].reshape(-1, 2), "image": timg,
-                "colour": [0.5, 0.5, 0.5], "rough": float(rng.uniform(0.35, 0.9)), "spec": 0.4, "smooth": False})
+    if _W["cfg"].get("renderer") != "infinigen":  # an Infinigen room brings its own table (masks keep this plane)
+        cyc.append({"name": "table", "V": TV, "F": TF, "UV": (TV[:, :2] / tile)[TF].reshape(-1, 2), "image": timg,
+                    "colour": [0.5, 0.5, 0.5], "rough": float(rng.uniform(0.35, 0.9)), "spec": 0.4, "smooth": False})
     return {"parts": parts, "ov": ov, "glb": (np.concatenate(gV), np.concatenate(gF)), "centre": centre, "table_z": tz,
             "others": others, "ho": ho, "glbs": glbs, "cyc": cyc, "hand_skin": hand_skin, "hand": (hand_V, hand_F)}
 
@@ -480,6 +502,38 @@ def cycles_render(sc, env, K, R, t, rng, with_hand=True, transparent=False):
     bw = _W["blender"]
     spec, arrays = cycles_spec(sc, env, K, R, t, rng, bw.tmp / f"t{bw.n + 1}", with_hand, transparent)
     return bw.render(spec, arrays)
+
+
+def infinigen_render(sc, K, R, t, rng, ms, split, with_hand=True):
+    """Render a built scene inside an Infinigen room (cycles_worker.py --room): the worker moves it rigidly onto a free
+    tabletop (camera too, so `ms` stay valid), adds clutter and sets the exposure for a random hand luma. Raises
+    RuntimeError("... NOPLACE ...") when the room has no place for it."""
+    import cv2
+    bw, cfg = _W["blender"], _W["cfg"]
+    spec, arrays = cycles_spec(sc, None, K, R, t, rng, bw.tmp / f"t{bw.n + 1}", with_hand)
+    ov = sc["ov"]
+    vis = [ov[:: max(1, len(ov) // 30)]] + ([sc["hand"][0][::26]] if with_hand else [])
+    vis_P = np.concatenate(vis)
+    c = vis_P[:, :2].mean(0)
+    keep = [(c[0], c[1], float(np.linalg.norm(vis_P[:, :2] - c, axis=1).max()) + 0.03)]
+    for o in sc["others"]:
+        oc = o[:, :2].mean(0)
+        keep.append((oc[0], oc[1], float(np.ptp(o[:, :2], 0).max()) / 2 + 0.02))
+    arm = [a[::7] for a in sc["ho"][1:]]
+    arrays.update(place_P=np.concatenate([vis_P] + [o[:: max(1, len(o) // 15)] for o in sc["others"]]), vis_P=vis_P,
+                  keep=np.array(keep, np.float64), arm_P=np.concatenate(arm) if arm else np.zeros((0, 3)))
+    m = ms["hand_modal"] if with_hand else ms["obj_modal"]
+    q = cv2.resize(m.astype(np.float32), (W // 4, H // 4), interpolation=cv2.INTER_AREA) > 0.5
+    if q.sum() < 4:
+        q = cv2.resize((ms["hand_modal"] | ms["obj_modal"]).astype(np.float32) if with_hand else
+                       ms["obj_modal"].astype(np.float32), (W // 4, H // 4), interpolation=cv2.INTER_AREA) > 0.25
+    if q.sum() >= 2:
+        arrays["expo_mask"] = q
+    lo, hi = cfg["luma"]
+    cd = Path(cfg["clutter_dir"]) / split if cfg.get("clutter_dir") else None
+    spec.update(tz=float(sc["table_z"]), luma=float(rng.uniform(lo, hi)), tries=cfg["place_tries"],
+                clutter=str(cd) if cd is not None and cd.is_dir() else "", n_clutter=cfg["n_clutter"])
+    return bw.render(spec, arrays, timeout=240)
 
 
 def cycles_spec(sc, env, K, R, t, rng, tmp_prefix, with_hand=True, transparent=False):
@@ -566,6 +620,11 @@ def work(job):
     clip, uid, split, rows = job
     cfg, mano, assets = _W["cfg"], _W["mano"], _W["assets"]
     t0 = time.time()
+    if cfg.get("renderer") == "infinigen":  # a new room every room_clips clips
+        bw = _W["blender"]
+        bw.clips += 1
+        if bw.clips % cfg["room_clips"] == 0:
+            bw.restart()
     try:
         md = np.load(io.BytesIO(FB.fetch(f"{FB.HF}/{clip}/metadata.npy")), allow_pickle=True).item()
         obj_parts, V0, F0, ch = assets.get(uid)
@@ -653,6 +712,15 @@ def work(job):
                        if f"{p}_amodal" in ms}
                 if min(vis.values()) < need_vis or ms["obj_modal"].sum() < 30 or (with_hand and ms["hand_modal"].sum() < 30):
                     continue
+                if cfg.get("renderer") == "infinigen":
+                    try:
+                        img = SR.degrade(infinigen_render(sc, K, R, t, rng, ms, split, with_hand), rng)
+                    except RuntimeError as e:
+                        if "NOPLACE" not in str(e):
+                            raise
+                        _W["noplace"] = _W.get("noplace", 0) + 1
+                        continue
+                    return img, ms, vis, R, t, hv, ovc, flags, Jf
                 env = SR.Env(pick_hdri(rng), rng)
                 if cfg.get("renderer") == "cycles":
                     img = SR.degrade(cycles_render(sc, env, K, R, t, rng, with_hand), rng)
@@ -752,7 +820,15 @@ def main():
     ap.add_argument("--split", default="", help="only clips of this split")
     ap.add_argument("--tag", default="", help="part tag for shards / parts (default p<part index>)")
     ap.add_argument("--clip-timeout", type=int, default=1200, help="stop waiting (and write what is done) after this")
-    ap.add_argument("--renderer", default="embree", choices=["embree", "cycles"])
+    ap.add_argument("--renderer", default="embree", choices=["embree", "cycles", "infinigen"])
+    ap.add_argument("--rooms", default="/workspace/rooms", help="Infinigen room .blend files (--renderer infinigen)")
+    ap.add_argument("--room-clips", type=int, default=6, help="clips per room before a Blender moves to another")
+    ap.add_argument("--clutter-dir", default="", help="<dir>/<split>/*.glb: Objaverse clutter for the rooms")
+    ap.add_argument("--n-clutter", default="2,8")
+    ap.add_argument("--luma", default="0.27,0.55", help="target mean luma (sRGB 0-1) of the visible hand, uniform")
+    ap.add_argument("--place-tries", type=int, default=300)
+    ap.add_argument("--keep", default="", help="objv_filter.py scores.parquet: only clips (and distractors) whose "
+                    "object it keeps")
     ap.add_argument("--blender", default="blender", help="Blender executable (--renderer cycles)")
     ap.add_argument("--samples", type=int, default=64)
     ap.add_argument("--device", default="GPU", choices=["GPU", "CPU"])
@@ -771,6 +847,11 @@ def main():
     src = a.src.rstrip("/")
     idx = pd.read_parquet(io.BytesIO(rd_s3(f"{src}/index.parquet"))) if src.startswith("s3://") \
         else pd.read_parquet(f"{src}/index.parquet")
+    if a.keep:
+        sc_ = pd.read_parquet(io.BytesIO(rd_s3(a.keep))) if a.keep.startswith("s3://") else pd.read_parquet(a.keep)
+        n0 = idx["clip"].nunique()
+        idx = idx[idx.uid.isin(set(sc_[sc_.keep].uid))]
+        print(f"--keep: {idx['clip'].nunique()} of {n0} clips", flush=True)
     clip_of = idx.groupby("uid").clip.first().to_dict()
     pool = {s: sorted(g.uid.unique()) for s, g in idx.groupby("split")}
     jobs = [(c, g.uid.iloc[0], g.split.iloc[0], g[["frame", "kind", "min_sd_mm", "pen_max_mm"]])
@@ -787,8 +868,10 @@ def main():
     paths = obj_paths()
     cfg = {"p_far": a.p_far, "p_dup": a.p_dup, "p_trunc": a.p_trunc, "p_occ": a.p_occ, "dpool": a.dpool, "refs": a.refs, "ss": a.ss, "max_chamfer": a.max_chamfer, "seed": a.seed, "hdri": a.hdri,
            "renderer": a.renderer, "blender": a.blender, "samples": a.samples, "device": a.device,
-           "hand_tex": a.hand_tex, "uv_dir": a.uv_dir, "glb_dir": a.glb_dir}
-    if a.renderer == "cycles":
+           "hand_tex": a.hand_tex, "uv_dir": a.uv_dir, "glb_dir": a.glb_dir, "rooms": a.rooms,
+           "room_clips": a.room_clips, "clutter_dir": a.clutter_dir, "n_clutter": a.n_clutter,
+           "luma": tuple(map(float, a.luma.split(","))), "place_tries": a.place_tries}
+    if a.renderer in ("cycles", "infinigen"):
         Path(a.glb_dir).mkdir(parents=True, exist_ok=True)
     tag = a.tag or f"p{pi}"
     store = FB.Store(a.out, tag)

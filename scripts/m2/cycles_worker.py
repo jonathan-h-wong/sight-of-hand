@@ -27,6 +27,8 @@ import bpy
 import numpy as np
 from mathutils import Matrix
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
 ARGS = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
 
 
@@ -49,6 +51,36 @@ def setup():
     for o in list(bpy.data.objects):
         bpy.data.objects.remove(o, do_unlink=True)
     sc = bpy.context.scene
+    cycles_settings(sc)
+    S = collections_and_camera(sc)
+    w = bpy.data.worlds.new("world")
+    sc.world = w
+    w.use_nodes = True
+    nt = w.node_tree
+    env = nt.nodes.new("ShaderNodeTexEnvironment")
+    mp = nt.nodes.new("ShaderNodeMapping")
+    tc = nt.nodes.new("ShaderNodeTexCoord")
+    nt.links.new(tc.outputs["Generated"], mp.inputs["Vector"])
+    nt.links.new(mp.outputs["Vector"], env.inputs["Vector"])
+    nt.links.new(env.outputs["Color"], nt.nodes["Background"].inputs["Color"])
+    S.update(env=env, map=mp, bg=nt.nodes["Background"])
+    return S
+
+
+def collections_and_camera(sc):
+    lib = bpy.data.collections.new("LIB")
+    sc.collection.children.link(lib)
+    bpy.context.view_layer.layer_collection.children["LIB"].exclude = True
+    frame = bpy.data.collections.new("FRAME")
+    sc.collection.children.link(frame)
+    cam = bpy.data.cameras.new("cam")
+    co = bpy.data.objects.new("cam", cam)
+    sc.collection.objects.link(co)
+    sc.camera = co
+    return {"lib": lib, "frame": frame, "cam": co, "glb": {}, "img": {}, "skin": {}, "tmpimg": []}
+
+
+def cycles_settings(sc):
     sc.render.engine = "CYCLES"
     cy = sc.cycles
     if DEVICE == "GPU":
@@ -86,27 +118,6 @@ def setup():
     sc.render.image_settings.color_mode = "RGB"
     sc.render.image_settings.color_depth = "8"
     sc.render.resolution_percentage = 100
-    lib = bpy.data.collections.new("LIB")
-    sc.collection.children.link(lib)
-    bpy.context.view_layer.layer_collection.children["LIB"].exclude = True
-    frame = bpy.data.collections.new("FRAME")
-    sc.collection.children.link(frame)
-    w = bpy.data.worlds.new("world")
-    sc.world = w
-    w.use_nodes = True
-    nt = w.node_tree
-    env = nt.nodes.new("ShaderNodeTexEnvironment")
-    mp = nt.nodes.new("ShaderNodeMapping")
-    tc = nt.nodes.new("ShaderNodeTexCoord")
-    nt.links.new(tc.outputs["Generated"], mp.inputs["Vector"])
-    nt.links.new(mp.outputs["Vector"], env.inputs["Vector"])
-    nt.links.new(env.outputs["Color"], nt.nodes["Background"].inputs["Color"])
-    cam = bpy.data.cameras.new("cam")
-    co = bpy.data.objects.new("cam", cam)
-    sc.collection.objects.link(co)
-    sc.camera = co
-    return {"lib": lib, "frame": frame, "env": env, "map": mp, "bg": nt.nodes["Background"], "cam": co,
-            "glb": {}, "img": {}, "skin": {}, "tmpimg": []}
 
 
 def alive(x):
@@ -331,9 +342,124 @@ def add_frame(S, z, meta):
         S["frame"].objects.link(e)
 
 
+# ------------------------------------------------------------------------------------------- Infinigen room mode
+ROOM_DOC = """--room <seed>: Blender was started on an Infinigen room (blender -b room.blend --python cycles_worker.py -- --room 7):
+the room is kept (walls, furniture, its world), lit with office panels on its ceiling (infinigen_twin.ceiling_lights),
+and each spec's scene (built in synth_scene_build's world, the table plane at z = meta["tz"]) is moved rigidly onto a
+free tabletop of the room (infinigen_twin.place: the room has only the table under the scene's points, the camera is
+in free space and sees every hand / object point). The camera moves with it, so the builder's masks (raycast in the
+camera frame) are unchanged. The scene's own table is not sent. Then filtered Objaverse clutter is scattered on the
+same surface, never in front of the hand / object in the image, and the film exposure is set so the hand (the
+builder's visible-hand mask) has the spec's target luma. No placement: "ERR NOPLACE"."""
+
+
+class _A:  # infinigen_twin.scatter's args
+    def __init__(self, clutter, n_clutter):
+        self.clutter, self.n_clutter = clutter, n_clutter
+
+
+def setup_room(seed):
+    import random
+    import infinigen_twin as IGT
+    import infinigen_tabletop as IT
+    sc = bpy.context.scene
+    cycles_settings(sc)
+    sc.render.use_persistent_data = True  # the exposure probes and the frames reuse the room's BVH
+    S = collections_and_camera(sc)
+    t0 = time.time()
+    S["cand"] = IT.spots(sc, step=0.05, ring=0.1)
+    S["room"] = os.path.splitext(os.path.basename(bpy.data.filepath))[0]
+    S["clutter"], S["nf"], S["ev"] = [], 0, 0.0
+    S["rng"] = random.Random(f"{seed}:{S['room']}")
+    n = 0
+    if S["cand"]:
+        z_tab = float(np.median([loc.z for loc, _ in S["cand"]]))
+        n = len(IGT.ceiling_lights(sc, bpy.context.evaluated_depsgraph_get(), z_tab, S["rng"]))
+    print(f"room {S['room']}: {len(S['cand'])} spots, {n} panels, {time.time() - t0:.0f}s", flush=True)
+    return S
+
+
+def render_room(S, spec_path):
+    import infinigen_twin as IGT
+    z = np.load(spec_path, allow_pickle=False)
+    meta = json.loads(str(z["meta"]))
+    sc = bpy.context.scene
+    for o in S["clutter"]:
+        bpy.data.objects.remove(o, do_unlink=True)
+    S["clutter"] = []
+    clear_frame(S)
+    S["nf"] += 1
+    if S["nf"] % 20 == 0:  # clutter imports leave meshes / materials / images behind
+        bpy.data.orphans_purge(do_recursive=True)
+    rng = S["rng"]
+    W, H = int(meta["W"]), int(meta["H"])
+    sc.render.resolution_x, sc.render.resolution_y = W, H
+    K, R, t = z["K"], z["R"], z["t"]
+    tz = float(meta["tz"])
+    up = np.array([0, 0, tz])
+    P = z["place_P"] - up  # tag-frame-like: the scene's table plane at z = 0
+    C = -R.T @ t - up
+    dg = bpy.context.evaluated_depsgraph_get()
+    res = IGT.place(sc, dg, S["cand"], P, C, rng, int(meta.get("tries", 300))) if S["cand"] else None
+    if res is None:
+        raise RuntimeError("NOPLACE")
+    loc, surf, A, b, ntry = res
+    b = b - up  # x' = A (x - up) + b, with A a rotation about z
+    T = np.eye(4)
+    T[:3, :3], T[:3, 3] = A, b
+    Zt = {k: z[k] for k in z.files}
+    for k in z.files:
+        if k == "hand_V" or (k.startswith("m") and k.endswith("_V")):
+            Zt[k] = np.asarray(z[k], np.float64) @ A.T + b
+    for g in meta["glbs"]:
+        g["M"] = (T @ np.asarray(g["M"], np.float64)).tolist()
+    R2, t2 = R @ A.T, t - R @ A.T @ b
+    add_frame(S, IGT.Z(Zt), meta)
+    set_camera(S["cam"], K, R2, t2, W, H)
+    if meta.get("clutter"):
+        keep = z["keep"].copy()  # (x, y, r) footprints of the hand / object / distractors
+        keep[:, :2] = keep[:, :2] @ A[:2, :2].T + b[:2]
+        Pw = z["vis_P"] @ A.T + b
+        uv, dep = IGT.project(K, R2, t2, Pw)
+        box = (*(uv.min(0) - 12), *(uv.max(0) + 12))
+        arm = z["arm_P"] @ A.T + b if len(z["arm_P"]) else np.zeros((0, 3))
+        S["clutter"] = IGT.scatter(sc, _A(meta["clutter"], meta.get("n_clutter", "2,8")), loc, surf, rng,
+                                   [tuple(map(float, c)) for c in keep], arm, (K, R2, t2), box, float(dep.max()))
+    ev = expose_mask(sc, S, z["expo_mask"], float(meta["luma"])) if "expo_mask" in z.files else 0.0
+    sc.cycles.seed = int(meta.get("seed", 0))
+    sc.render.filepath = meta["out"]
+    bpy.ops.render.render(write_still=True)
+    print(f"[room] {S['room']} tries {ntry} clutter {len(S['clutter'])} ev {ev:.2f}", flush=True)
+    return meta["out"]
+
+
+def expose_mask(sc, S, mask, target, iters=2):
+    """Film exposure (EV) so the mean luma of the masked pixels (quarter-res mask, sRGB 0-1) is `target`: low-res,
+    low-sample probe renders, starting from the last frame's EV."""
+    import infinigen_twin as IGT
+    r = sc.render
+    h, w = mask.shape
+    m = mask.astype(bool)
+    full = (r.resolution_percentage, sc.cycles.samples, r.filepath)
+    r.resolution_percentage, sc.cycles.samples = 25, 16
+    ev = float(np.clip(S["ev"], -3, 3))
+    for _ in range(iters):
+        sc.view_settings.exposure = ev
+        r.filepath = f"/tmp/cyc_probe_{os.getpid()}.png"
+        bpy.ops.render.render(write_still=True)
+        cur = IGT.luma(IGT.img(r.filepath, w, h)[m])
+        ev = float(np.clip(ev + 2.2 * math.log2(max(target, 1e-3) / max(cur, 1e-3)), -6, 6))
+    sc.view_settings.exposure = ev
+    r.resolution_percentage, sc.cycles.samples, r.filepath = full
+    S["ev"] = ev
+    return ev
+
+
 def main():
-    S = setup()
-    say("READY")
+    room = arg("--room", None)
+    S = setup_room(room) if room is not None else setup()
+    say(f"READY {len(S['cand'])}" if room is not None else "READY")
+    fn = render_room if room is not None else render
     for line in sys.stdin:
         p = line.strip()
         if not p:
@@ -342,7 +468,7 @@ def main():
             break
         try:
             t0 = time.time()
-            out = render(S, p)
+            out = fn(S, p)
             say(f"OK {out} {time.time() - t0:.2f}")
         except Exception as e:
             import traceback
