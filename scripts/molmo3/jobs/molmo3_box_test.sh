@@ -1,12 +1,12 @@
 # Molmo3 zero-shot segmentation on the INSID3 box-test queries, then the INSID3 vs Molmo3 comparison, on a light GPU
 # pod (scripts/runpod/light_gpu_bootstrap.sh; PyTorch and Transformers installed here).
-#   BOOT=scripts/runpod/light_gpu_bootstrap.sh IMAGE=nvidia/cuda:12.8.1-cudnn-devel-ubuntu22.04 \
-#     bash scripts/runpod/b0_submit.sh molmo3_box_v1 scripts/molmo3/jobs/molmo3_box_test.sh "NVIDIA H100 80GB HBM3" 21600 200
+#   BOOT=scripts/runpod/light_gpu_bootstrap.sh \
+#     bash scripts/runpod/b0_submit.sh molmo3_box_v1 scripts/molmo3/jobs/molmo3_box_test.sh "NVIDIA L40S" 14400 200
 # Env: MODES (8B prompt modes), MODES_4B ("" skips the 4B run), CROPS24 (modes rerun with 24 crops on the 8B; "" skips),
 #      DATA (prep_box_test.py tar), INSID3_RUN (box_test.py output with masks/), ARGS (extra molmo3_seg.py flags).
 set -ex
 W=/workspace
-pip install -q "torch==2.11.*" "torchvision==0.26.*" --index-url https://download.pytorch.org/whl/cu128
+pip install -q "torch==2.11.*" "torchvision==0.26.*" --index-url https://download.pytorch.org/whl/cu126
 pip install -q "transformers==5.26.*" accelerate "huggingface_hub[hf_xet]" pandas pyarrow scipy pillow matplotlib tabulate
 python3 -c "import torch, transformers; print(torch.__version__, transformers.__version__, torch.cuda.is_available())"
 mkdir -p $W/data && aws s3 cp --quiet ${DATA:-s3://xray-hands/work/insid3/box_test_v1/data.tar} - | tar -xf - -C $W/data
