@@ -83,8 +83,11 @@ def main():
     from trellis2.pipelines import Trellis2ImageTo3DPipeline
     from trellis2.renderers import EnvMap
     from trellis2.utils import render_utils
-    env = EnvMap(torch.tensor(cv2.cvtColor(cv2.imread(f"{a.trellis}/assets/hdri/forest.exr", cv2.IMREAD_UNCHANGED),
-                                           cv2.COLOR_BGR2RGB), dtype=torch.float32, device="cuda"))
+    # simple studio environment (bright sky, grey floor): the repo's example HDRI is a Git LFS pointer in a plain clone
+    el = np.linspace(1, -1, 256)[:, None, None]
+    sky = np.clip(0.35 + 0.9 * np.clip(el, 0, 1) ** 0.5, 0, None) * np.ones((256, 512, 3))
+    sky[el[:, 0, 0] < 0] = 0.25
+    env = EnvMap(torch.tensor(sky.astype(np.float32), device="cuda"))
     pipe = Trellis2ImageTo3DPipeline.from_pretrained(a.pipeline)
     pipe.cuda()
     rows = []

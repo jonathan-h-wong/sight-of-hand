@@ -10,7 +10,7 @@ apt-get update -qq && apt-get install -y -qq python3-pip python3-dev git libjpeg
 python3 -m pip install -q --upgrade pip setuptools wheel  # nvdiffrast's pyproject needs setuptools>=64 (Ubuntu ships 59)
 python3 -m pip install -q torch==2.6.0 torchvision==0.21.0 --index-url https://download.pytorch.org/whl/cu124
 python3 -m pip install -q xformers==0.0.29.post2 --index-url https://download.pytorch.org/whl/cu124
-python3 -m pip install -q imageio imageio-ffmpeg tqdm easydict opencv-python-headless ninja trimesh transformers==4.57.3 \
+python3 -m pip install -q imageio imageio-ffmpeg tqdm easydict 'opencv-python-headless<5' ninja trimesh transformers==4.57.3 \
   pandas pyarrow zstandard kornia timm diffusers accelerate safetensors httpx huggingface_hub boto3
 python3 -m pip install -q git+https://github.com/EasternJournalist/utils3d.git@9a4eb15e4021b67b12c460c7057d642626897ec8
 export TORCH_CUDA_ARCH_LIST=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader | head -1)
