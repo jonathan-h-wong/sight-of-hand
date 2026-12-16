@@ -50,6 +50,7 @@ Box IoU with INSID3 prompts on DexYCB box-test val (hand / object), top-down cam
 | embree_v3 | Embree renders | 0.695 / 0.645 | 0.714 / 0.668 | 0.680 / 0.627 |
 | ig1 | Infinigen rooms (Cycles) | 0.685 / 0.620 | 0.680 / 0.620 | 0.688 / 0.621 |
 | ig1, no dup frames | same, `DROP_DUP` | 0.705 / 0.624 | 0.708 / 0.636 | 0.703 / 0.614 |
+| ig2 | GraspXL tabletop, 21 % far hands, `--prompt-reg 0.5` | 0.695 / 0.582 | 0.720 / 0.572 | 0.676 / 0.589 |
 
 - Deployed crops pad boxes 1.5x. At that padding the ig1 hand crop contains the GT hand box as often as the real
   head's (0.94; 0.98 top-down), at a 13 % wider crop. Objects lag (0.83 vs 0.91): about 19 % of frames merge a
@@ -59,6 +60,11 @@ Box IoU with INSID3 prompts on DexYCB box-test val (hand / object), top-down cam
   (`synth_prompt_quality.py`). `DROP_DUP` in `jobs/train_prompted_m2.sh` (and `PDUP=0` for ig2 renders) removes it,
   but only helps a little: hand +0.02, object disagreement 19 % -> 16 %, object IoU with a good prompt 0.73 -> 0.75
   (real head 0.91). The duplicates were a minor cause.
+- ig2: 97.5 % of ig1 frames had the hand touching the object, and ig1 scored 0.26 object IoU when the hand was
+  > 1.5 hand sizes away (real 0.79). With far-hand frames (`--p-far`) and the object prompt term, ig2 is flat over
+  distance (0.55-0.59), and its 1.5x object crop holds the GT box in 0.92 of frames (real 0.91; top-down 0.96 vs
+  0.93), at crops 1.10x wider (median). It still merges look-alike neighbours on real tables (the term is near zero
+  on renders, where that never happens), and with a bad INSID3 prompt it follows it (0.33 vs 0.48).
 - The real head was trained on the same 20 YCB objects, cameras and rooms as this val set, so its object score is
   partly in-distribution.
 - `figs/infinigen_twins_ceiling_eval.txt`: twinned DexYCB frames (real vs HDRI vs Infinigen twin).
