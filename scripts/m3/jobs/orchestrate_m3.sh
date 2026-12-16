@@ -29,7 +29,7 @@ submit() {  # name script gpu-list deadline disk [KEY=VAL...]
   done
   log "no capacity for $name ($gpus); retry next round"; return 1
 }
-BIGGPUS="NVIDIA A100-SXM4-80GB|NVIDIA A100 80GB PCIe|NVIDIA H100 80GB HBM3|NVIDIA H100 PCIe|NVIDIA H100 NVL|NVIDIA H200"
+BIGGPUS="NVIDIA A100-SXM4-80GB|NVIDIA A100 80GB PCIe|NVIDIA H100 80GB HBM3|NVIDIA H100 PCIe"
 while true; do
   ALL=1
   for ds in $DATASETS; do
