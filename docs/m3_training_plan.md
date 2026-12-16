@@ -117,3 +117,26 @@ each chunk is gated on the balance.
 2. Mixture weights as proposed, or your own.
 3. Eval: quick E1 after each chunk, with full E1 + E2 + E4 at the end (OakInk later), or another scope.
 4. Go ahead with the about $50 data phase, which ends at G2. Training chunks follow one approval at a time.
+
+## Data phase log (approved; written as it runs)
+
+| | builder | selected | built | builder skips | G0 (labels vs released masks) |
+|---|---|---|---|---|---|
+| HO3D v3 train | `build_ho3d.py` | 8,240 | 8,167 (train 7,667 / val 500) | 0.9% (hand not visible) | modal IoU vs HO3D rendered segmentations: hand 0.98, object 0.97 (40 frames) |
+| HOI4D rigid, dim_ratio 0.9-1.1 | `build_hoi4d.py` | 17,146 | 17,122 (train 16,758 / val 364) | 0.1% | vs HOI4D human 2D masks: object IoU 0.81, hand precision 0.95 (their hand mask includes the forearm, so hand IoU is not meaningful; 11 frames) |
+| ARCTIC s01-s04, s06-s10 (s10 = val) | `build_arctic.py` | 24,235 | 22,577 (train 21,556 / val 1,021) | 6.8%: the drawn view does not see the target hand (hidden by the other hand / body or out of frame); correct behaviour, above the 5% G1 line as written | overlays (no released masks): allocentric and egocentric (undistorted) views align |
+| E2: ARCTIC s05 egocentric (eval only) | `build_arctic.py --e2` | 2,783 | 2,395 test | 13.9% (same cause; egocentric) | as ARCTIC |
+
+Encode ("outside cube" = the part leaves its jittered box crop): HO3D hand 6-8%, object 11%; DexYCB's own box-crop
+encodes drop 9% (hand) and 11% (object) the same way, so this is the jitter design, not a data problem.
+
+Findings while building:
+- ARCTIC `meta/object_vtemplates/<obj>/parts.json` holds a part id per vertex, **0 = top** (the hinged part; its
+  vertices match `top.obj`), 1 = bottom. `sight-of-hand-eval` `hoiaudit/sources/arctic.py` reads it as a bool top flag,
+  i.e. inverted: for any frame with a non-zero hinge angle the eval rotates the *base* instead of the lid, so ARCTIC
+  penetration / contact / grounding numbers for opened articulated objects are computed on a wrong mesh (frames at
+  angle ~0 are unaffected). The M3 builder uses the correct convention; its frame *selection* still comes from the
+  grounded table, so some ARCTIC "contact" frames may not be in contact (the samples themselves are correct images +
+  meshes). Worth fixing in the eval repo and re-running the ARCTIC audit.
+- RunPod plan limits: 64 concurrent CPU vCPUs and 8 concurrent GPUs (3 are taken by the M2 ig2 build pods), so encodes
+  run 5 at a time and a training chunk (3 GPUs) fits alongside them.
