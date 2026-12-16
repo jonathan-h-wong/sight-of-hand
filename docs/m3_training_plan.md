@@ -153,3 +153,29 @@ G2 (smoke, resume across a chunk boundary):
   `tee` hid the exit status; jobs now run with pipefail and grep for the resume and final-step lines.
 - Data phase spend ~$37 on RunPod. Per chunk estimate at H100 $4.39/h: pair ~$53 + stage 2 hand/obj ~$26 = ~$80
   (above the ~$60 first estimated, which assumed A100 for stage 2).
+
+### Deployed-box check: frozen `prompted_amodal_v2` (DexYCB-trained) on the M3 datasets
+
+`scripts/m3/prep_head_check.py` (904 query frames, per-dataset INSID3 references, amodal masks ray-cast from each
+sample's meshes) → `jobs/head_check.sh` (INSID3 5-shot → head → box at p=0.3) → `analyze_head_check.py`.
+Report: `s3://xray-hands/work/b0/jobs/m3_head_check/out/report.md`. Cost ~$2.6 (A100 PCIe, ~70 min).
+
+| set | hand box IoU | hand cov@1.2 | obj box IoU | obj cov@1.2 | n |
+|---|---|---|---|---|---|
+| DexYCB val (reference) | 0.81 | 0.88 | 0.78 | 0.83 | 727 |
+| HO3D | 0.75 | 0.81 | 0.87 | 0.92 | 215 |
+| HOI4D | 0.51 | 0.87 | 0.55 | 0.55 | 112 |
+| ARCTIC (allocentric + ego) | 0.15 | 0.38 | 0.46 | 0.45 | 300 |
+| E2 (ARCTIC s05 ego) | 0.29 | 0.81 | 0.84 | 0.79 | 277 |
+
+- HO3D transfers (single hand, close-up, like DexYCB).
+- Bimanual frames fail on the hand: INSID3's "hand" class has no notion of *which* hand, and the head has no input that
+  says which one is the target. E2 boxes are ~1.8x too large (median log-scale +0.6: both hands in one box);
+  allocentric ARCTIC often boxes the other hand. This is a pipeline design gap, not only domain shift.
+- HOI4D hand: INSID3 includes the forearm (egocentric), the head keeps it (boxes ~1.2x too large). HOI4D object:
+  INSID3 with category-level references is weak (box IoU 0.53, 7% empty).
+- ARCTIC allocentric object: INSID3 is fine (0.74-0.80) but the head makes it worse (0.46): small, far subjects
+  unlike DexYCB close-ups (small-object half 0.39, large half 0.52).
+- Consequence for M3 as planned: training boxes jittered with DexYCB error understate deployed error on ARCTIC/HOI4D
+  by a wide margin (far-miss rate 0.8% DexYCB vs 30-81% hands on HOI4D/ARCTIC/E2), and E2 with deployed boxes would
+  mostly measure the box failure. Retraining the head on all four datasets needs a target-hand definition first.
