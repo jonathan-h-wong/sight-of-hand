@@ -4,7 +4,7 @@
 # job synced to s3://xray-hands/work/b0/jobs/$JOB/out/ and the WSD schedule keeps its LR (constant until DECAY_START).
 # Env: SOURCES ("dexycb ho3d arctic hoi4d"), MIX (name=w,...), STEPS, DECAY_START / DECAY_STEPS (final chunk only),
 #      RUN_NAME, TRAIN_ARGS, SMOKE=1 (G2: 200 steps with a stop and resume at 100; nothing kept).
-set -ex
+set -ex -o pipefail
 T=s3://xray-hands/train; WM=s3://xray-hands/work/m3; J=s3://xray-hands/work/b0/jobs/$JOB; Wd=/workspace
 SOURCES=${SOURCES:-"dexycb ho3d arctic hoi4d"}
 MIX=${MIX:-"dexycb=0.35,arctic=0.30,hoi4d=0.20,ho3d=0.15"}
@@ -60,7 +60,8 @@ if [ -n "${SMOKE:-}" ]; then  # G2: 100 steps, stop, resume to 200 (checkpoint e
   ls $OUT/$SUB/ckpts
   $CMD --out $OUT/$SUB --steps 200 --save-every 50 --log-every 10 --resume --run-name ${RUN_NAME:-m3_smoke_$SUB} \
     $( [ "$MODE" = pair ] && echo "--val-every 50" ) ${TRAIN_ARGS:-} 2>&1 | tee $OUT/${SUB}_resume.log
-  grep -q "Step: 101\|step 101\|Step 101" $OUT/${SUB}_resume.log || echo "WARNING: could not confirm the resume started at 101"
+  grep -q "Loading checkpoint from step 100... Done" $OUT/${SUB}_resume.log || { echo "G2 FAIL: no resume from step 100"; exit 1; }
+  grep -q "Step: 200/200" $OUT/${SUB}_resume.log || { echo "G2 FAIL: resumed run did not reach 200"; exit 1; }
   exit 0
 fi
 aws s3 sync --quiet $J/out/$SUB $OUT/$SUB || true

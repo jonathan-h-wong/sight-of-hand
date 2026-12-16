@@ -92,6 +92,15 @@ def lora_only_checkpoints(trainer_cls):
         return {n: {k: v for k, v in sd.items() if "lora_A" in k or "lora_B" in k} for n, sd in sds.items()}
 
     trainer_cls._master_params_to_state_dicts = to_sd
+    if hasattr(trainer_cls, "_fill_denoiser_proj_linear_from_image_cond"):  # resume: the checkpoints hold only the
+        orig_fill = trainer_cls._fill_denoiser_proj_linear_from_image_cond     # LoRA tensors, so the stock proj_linear
+                                                                                # back-fill must not run (as train_pair)
+        def fill(self, denoiser_ckpt, *args, **kw):
+            if denoiser_ckpt and all(("lora_A" in k or "lora_B" in k) for k in denoiser_ckpt):
+                return denoiser_ckpt
+            return orig_fill(self, denoiser_ckpt, *args, **kw)
+
+        trainer_cls._fill_denoiser_proj_linear_from_image_cond = fill
 
 
 def patch_partial_load(model):
