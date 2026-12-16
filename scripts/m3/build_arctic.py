@@ -206,10 +206,17 @@ def main():
     ap.add_argument("--seqs", help="test: comma-separated sXX/<seq> to keep")
     ap.add_argument("--work", default="/tmp/m3_arctic")
     ap.add_argument("--dry", action="store_true")
+    ap.add_argument("--e2", action="store_true", help="the E2 eval set instead: held-out subject s05, egocentric view "
+                    "only, split 'test', every --val-stride-th contact frame (+ approach)")
+    ap.add_argument("--val-stride", type=int, default=8)
     a = ap.parse_args()
     import boto3
     s3 = boto3.client("s3")
-    sel = M.select_frames(s3, "arctic", split_of, a.stride, a.approach_frac, a.approach_mm)
+    sp = split_of
+    if a.e2:
+        sp = lambda q: "test" if q.split("/")[0] in HELD else None  # noqa: E731
+        a.views, a.out_prefix = "0", a.out_prefix if a.out_prefix != "train/m3_arctic_v1" else "eval/m3_e2_arctic_s05_ego_v1"
+    sel = M.select_frames(s3, "arctic", sp, a.stride, a.approach_frac, a.approach_mm, val_stride=a.val_stride)
     if a.seqs:
         sel = sel[sel.seq.isin(a.seqs.split(","))]
     if a.max_frames:

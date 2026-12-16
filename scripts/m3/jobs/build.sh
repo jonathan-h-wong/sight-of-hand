@@ -16,4 +16,4 @@ esac
 W=${WORKERS:-$(nproc)}
 PYTHONPATH=$PWD:$R/eval python3 scripts/m3/build_$DS.py --data $D --out-prefix train/m3_${DS}_v1 --workers $W \
   --work $R/work ${BUILD_ARGS:-} 2>&1 | tee $OUT/build_$DS.log
-aws s3 cp --quiet s3://xray-hands/train/m3_${DS}_v1/p0_summary.json $OUT/p0_summary_$DS.json
+aws s3 cp --quiet s3://xray-hands/train/m3_${DS}_v1/p0_summary.json $OUT/p0_summary_$DS.json || true
