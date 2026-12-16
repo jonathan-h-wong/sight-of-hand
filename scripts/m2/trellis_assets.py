@@ -123,6 +123,7 @@ def main():
         im = np.asarray(Image.open(out / "images" / f"{r['name']}.png").convert("RGB").resize((512, 512)))
         v = out / "views" / f"{r['name']}.jpg"
         vv = np.asarray(Image.open(v).convert("RGB")) if v.exists() else np.zeros((512, 2048, 3), np.uint8)
+        vv = np.asarray(Image.fromarray(vv).resize((vv.shape[1] * 512 // vv.shape[0], 512)))
         line = np.concatenate([im, vv], 1)
         cv2.putText(line, r["name"], (10, 40), cv2.FONT_HERSHEY_SIMPLEX, 1.2, (255, 0, 0), 3)
         lines.append(line)
