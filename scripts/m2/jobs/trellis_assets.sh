@@ -7,7 +7,7 @@ set -ex
 W=/workspace
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq && apt-get install -y -qq python3-pip python3-dev git libjpeg-dev libgl1 libglib2.0-0 > /dev/null
-python3 -m pip install -q --upgrade pip
+python3 -m pip install -q --upgrade pip setuptools wheel  # nvdiffrast's pyproject needs setuptools>=64 (Ubuntu ships 59)
 python3 -m pip install -q torch==2.6.0 torchvision==0.21.0 --index-url https://download.pytorch.org/whl/cu124
 python3 -m pip install -q xformers==0.0.29.post2 --index-url https://download.pytorch.org/whl/cu124
 python3 -m pip install -q imageio imageio-ffmpeg tqdm easydict opencv-python-headless ninja trimesh transformers==4.57.3 \
@@ -35,6 +35,7 @@ git clone -q -b renderutils https://github.com/JeffreyXiang/nvdiffrec.git /tmp/e
 git clone -q --recursive https://github.com/JeffreyXiang/CuMesh.git /tmp/ext/CuMesh && python3 -m pip install -q /tmp/ext/CuMesh --no-build-isolation
 git clone -q --recursive https://github.com/JeffreyXiang/FlexGEMM.git /tmp/ext/FlexGEMM && python3 -m pip install -q /tmp/ext/FlexGEMM --no-build-isolation
 cp -r $W/TRELLIS.2/o-voxel /tmp/ext/o-voxel && python3 -m pip install -q /tmp/ext/o-voxel --no-build-isolation
+python3 -c 'import nvdiffrast.torch, o_voxel; print("extensions ok")'
 nvidia-smi --query-gpu=name,memory.total --format=csv
 python3 scripts/m2/trellis_assets.py --trellis $W/TRELLIS.2 --pipeline $W/tr2_4b --pipeline-type ${PTYPE:-1024_cascade} \
   ${LIMIT:+--limit $LIMIT} --out $OUT 2> >(grep -v '%|' >&2)

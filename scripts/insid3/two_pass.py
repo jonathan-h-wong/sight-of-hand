@@ -105,9 +105,11 @@ def main():
         H, W = img.shape[:2]
         for cls, part in (("hand", "hand"), (q.grasp_obj, "obj")):
             gvis, gab = rd(d / "queries" / f"{q.key}_{part}.png"), box_of(rd(d / "queries" / f"{q.key}_{part}_amodal.png"))
-            if gab is None:
-                continue
             m1 = rd(p1 / f"{q.key}_{part}_k{a.shots}.png")
+            if gab is None:  # nothing to score, but the head eval still reads a mask for every frame: keep pass 1
+                for name, _, _ in variants:
+                    Image.fromarray(m1.astype(np.uint8) * 255).save(out / name / "masks" / f"{q.key}_{part}_k{a.shots}.png")
+                continue
             base = {"key": q.key, "part": part, "occ_bin": q.occ_bin, "gt_amodal_box": list(gab)}
             rows.append({**base, "pass": "p1", **score(m1, gvis, gab)})
             b1 = box_of(big_components(m1)) if m1.any() else None
