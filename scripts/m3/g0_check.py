@@ -53,11 +53,12 @@ def main():
     ap.add_argument("--n", type=int, default=50)
     ap.add_argument("--ho3d-seg")
     ap.add_argument("--data")
+    ap.add_argument("--hoi4d-cd", help="build_hoi4d.py --cd-cache dir: score HOI4D samples vs released 2D masks")
     a = ap.parse_args()
     from PIL import Image
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
-    ious, k = [], 0
+    ious, hoi, k, zp = [], [], 0, None
     for key, f in samples(a.shards):
         z = np.load(io.BytesIO(f["npz"]))
         if k < a.n:
@@ -76,6 +77,26 @@ def main():
                 m = lab == li
                 r[name] = float((g & m).sum() / max(1, (g | m).sum()))
             ious.append(r)
+        if a.hoi4d_cd and key.startswith("hoi4d__"):
+            if zp is None:
+                import build_hoi4d as BH
+                zp = BH.Zips(a.hoi4d_cd)
+            _, q, fr, _s = key.split("__")
+            parts = q.split("_", 1)
+            q = parts[0] + "/" + parts[1].replace("_", "/")
+            raw = zp.read("ann", f"HOI4D_annotations/{q}/2Dseg/mask/{int(fr):05d}.png")
+            if raw is None:
+                continue
+            seg = np.asarray(Image.open(io.BytesIO(raw)).convert("RGB"))
+            lab = np.asarray(Image.open(io.BytesIO(f["png"])).resize(seg.shape[1::-1], Image.NEAREST))
+            r = {"key": key}
+            for cname, col in (("c_0_128_0", (0, 128, 0)), ("c_128_0_0", (128, 0, 0))):
+                g = np.all(seg == col, -1)
+                for name, li in (("hand", 1), ("obj", 2)):
+                    m = lab == li
+                    r[f"{name}_vs_{cname}"] = float((g & m).sum() / max(1, (g | m).sum()))
+                    r[f"{name}_prec_{cname}"] = float((g & m).sum() / max(1, m.sum()))  # HOI4D hand masks hold the forearm
+            hoi.append(r)
     if ious:
         import pandas as pd
         d = pd.DataFrame(ious)
@@ -83,6 +104,13 @@ def main():
         s = {"n": len(d), "hand_iou_median": float(d.hand.median()), "obj_iou_median": float(d.obj.median()),
              "hand_iou_mean": float(d.hand.mean()), "obj_iou_mean": float(d.obj.mean())}
         (out / "ho3d_iou.json").write_text(json.dumps(s, indent=1))
+        print(s)
+    if hoi:
+        import pandas as pd
+        d = pd.DataFrame(hoi)
+        d.to_csv(out / "hoi4d_iou.csv", index=False)
+        s = {"n": len(d), **{c: float(d[c].median()) for c in d.columns if c != "key"}}
+        (out / "hoi4d_iou.json").write_text(json.dumps(s, indent=1))
         print(s)
     print("overlays:", k)
 

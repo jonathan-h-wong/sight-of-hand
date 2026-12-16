@@ -333,7 +333,15 @@ def load_frozen(path, grad_params=False):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--stage", choices=list(STAGES), required=True)
-    ap.add_argument("--data", required=True, help="encode_b0.py output root holding <split>/")
+    ap.add_argument("--data", required=True, help="encode_b0.py output root holding <split>/, or a mixture "
+                    "'name=root,name=root' (sight_of_hand.b0.mix)")
+    ap.add_argument("--mix-weights", help="'name=w,...' per --data source (default: equal weight per sample)")
+    ap.add_argument("--mix-seed", type=int, default=0)
+    ap.add_argument("--schedule", choices=["constant", "wsd"], default="constant",
+                    help="wsd: LambdaLR warmup / constant / linear decay (sight_of_hand.b0.mix); resumable across chunks")
+    ap.add_argument("--warmup", type=int, default=0)
+    ap.add_argument("--decay-start", type=int)
+    ap.add_argument("--decay-steps", type=int, default=0)
     ap.add_argument("--split", default="train")
     ap.add_argument("--out", required=True)
     ap.add_argument("--steps", type=int, default=20000)
@@ -381,9 +389,15 @@ def main():
 
     cfg = build_cfg(a, px)
     os.makedirs(a.out, exist_ok=True)
-    root = Path(a.data) / a.split
-    roots = {"dexycb": {"render_cond": str(root / "renders_cond"),
-                        **{k: str(root / v) for k, v in STAGES[a.stage]["roots"].items()}}}
+    from sight_of_hand.b0 import mix
+    srcs = mix.parse_sources(a.data)
+    roots = {}
+    for name, d in srcs.items():
+        root = Path(d) / a.split
+        roots[name] = {"render_cond": str(root / "renders_cond"),
+                       **{k: str(root / v) for k, v in STAGES[a.stage]["roots"].items()}}
+    cfg["b0"]["mix"] = {"sources": srcs, "weights": a.mix_weights, "schedule": a.schedule, "warmup": a.warmup,
+                        "decay_start": a.decay_start, "decay_steps": a.decay_steps}
     json.dump(cfg, open(Path(a.out) / "config.json", "w"), indent=1)
 
     wandb_run = None
@@ -408,6 +422,10 @@ def main():
         ds.instances = [x for x in ds.instances if x[1] in keep]
         if hasattr(ds, "loads"):
             ds.loads = [ds.loads[0]] * len(ds.instances)
+    if len(srcs) > 1 or a.mix_weights:
+        st = mix.reweight_instances(ds, mix.parse_weights(a.mix_weights, list(srcs)), seed=a.mix_seed)
+        print(f"mixture: {json.dumps(st)}", flush=True)
+        json.dump(st, open(Path(a.out) / "mixture.json", "w"), indent=1)
     print(f"dataset {cfg['dataset']['name']}: {len(ds)} samples", flush=True)
 
     mcfg = cfg["models"]["denoiser"]
@@ -442,6 +460,16 @@ def main():
         import glob
         f = glob.glob(os.path.join(a.out, "ckpts", "misc_step*.pt"))
         step = max(int(Path(x).stem.split("step")[-1]) for x in f) if f else None
+    if a.schedule == "wsd":  # LambdaLR over the stage's fixed LR; in every chunk, so resumes find its state
+        f = mix.lr_multiplier("wsd", a.warmup, a.steps, a.decay_start, a.decay_steps)
+        orig_init = tcls.init_models_and_more
+
+        def init_models_and_more(self, **kw):
+            orig_init(self, **kw)
+            self.lr_scheduler = torch.optim.lr_scheduler.LambdaLR(self.optimizer, f)
+            self.lr_scheduler_config = {"name": "LambdaLR"}
+
+        tcls.init_models_and_more = init_models_and_more
     trainer = tcls({"denoiser": model}, ds, **copy.deepcopy(cfg["trainer"]["args"]), output_dir=a.out,
                    load_dir=a.out, step=step, wandb_run=wandb_run)
     if trainer.is_master and trainer.writer is None:

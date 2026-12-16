@@ -49,7 +49,7 @@ def central_dir(cache):
     from hoiaudit import s3zip
     if cache and Path(cache).exists():
         return pickle.load(open(cache, "rb"))
-    cd = s3zip.central_dir(M.BUCKET, ZIP)
+    cd = M.retry(s3zip.central_dir, M.BUCKET, ZIP)
     if cache:
         pickle.dump(cd, open(cache, "wb"))
     return cd
@@ -82,8 +82,8 @@ def process(args):
     def fetch(r):
         base = f"{r.seq}/{{}}/{int(r.frame):04d}"
         try:
-            jpg = s3zip.read_entry(M.BUCKET, ZIP, es[base.format("rgb") + ".jpg"], cd["shift"])
-            meta = s3zip.read_entry(M.BUCKET, ZIP, es[base.format("meta") + ".pkl"], cd["shift"])
+            jpg = M.retry(s3zip.read_entry, M.BUCKET, ZIP, es[base.format("rgb") + ".jpg"], cd["shift"])
+            meta = M.retry(s3zip.read_entry, M.BUCKET, ZIP, es[base.format("meta") + ".pkl"], cd["shift"])
         except KeyError:
             return r, None, None
         return r, jpg, meta
@@ -122,7 +122,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--data", required=True)
     ap.add_argument("--out-prefix", default="train/m3_ho3d_v1")
-    ap.add_argument("--stride", type=int, default=2)
+    ap.add_argument("--stride", type=int, default=3)
     ap.add_argument("--approach-frac", type=float, default=0.3)
     ap.add_argument("--approach-mm", type=float, default=60.0)
     ap.add_argument("--workers", type=int, default=16)

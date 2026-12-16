@@ -29,12 +29,24 @@ PER_SHARD = 2000
 N_SURF = 4000
 
 
+def retry(fn, *a, tries=5, **k):
+    """Call fn, retrying transient S3 / network errors with backoff."""
+    for i in range(tries):
+        try:
+            return fn(*a, **k)
+        except Exception as e:  # noqa: BLE001 (botocore stream / connection errors have no common base)
+            if i == tries - 1 or isinstance(e, (KeyError, ValueError)):
+                raise
+            time.sleep(2 ** i)
+
+
 def s3_parquet(s3, key):
     return pd.read_parquet(io.BytesIO(s3.get_object(Bucket=BUCKET, Key=key)["Body"].read()))
 
 
-def select_frames(s3, ds, split_of, stride, approach_frac, approach_mm, seed=0, grounded=None, audit=None):
-    """Grounded clean contact hand-frames (every stride-th frame per (seq, hand) in train) + approach hand-frames of the
+def select_frames(s3, ds, split_of, stride, approach_frac, approach_mm, seed=0, grounded=None, audit=None,
+                  val_stride=8):
+    """Grounded clean contact hand-frames (every stride-th frame in train, every val_stride-th elsewhere) + approach hand-frames of the
     penetration audit (non-contact, hand within approach_mm), ~approach_frac of each split. split_of(seq) -> split or
     None (dropped). -> DataFrame seq, hand, frame, kind, split, min_sd_mm, pen_max_mm, contact (+ audit extras)."""
     grd = s3_parquet(s3, grounded or f"eval/{ds}/grounded_v1/original_pen2_gap2/index.parquet")
@@ -42,7 +54,7 @@ def select_frames(s3, ds, split_of, stride, approach_frac, approach_mm, seed=0, 
     sp = {q: split_of(q) for q in set(grd.seq) | set(aud.seq)}
     grd = grd.assign(split=grd.seq.map(sp), kind="contact")
     grd = grd[grd.split.notna()]
-    con = grd[(grd.split != "train") | (grd.frame % stride == 0)]
+    con = grd[grd.frame % np.where(grd.split == "train", stride, val_stride) == 0]
     app = aud[(~aud.contact.astype(bool)) & (aud.min_sd_mm <= approach_mm)].assign(kind="approach")
     app = app.assign(split=app.seq.map(sp))
     app = app[app.split.notna()]

@@ -52,7 +52,7 @@ def scan_tar(s3, key):
     out, off, long_name = {}, 0, None
     size_total = s3.head_object(Bucket=M.BUCKET, Key=key)["ContentLength"]
     while off + 512 <= size_total:
-        h = s3.get_object(Bucket=M.BUCKET, Key=key, Range=f"bytes={off}-{off + 511}")["Body"].read()
+        h = M.retry(lambda: s3.get_object(Bucket=M.BUCKET, Key=key, Range=f"bytes={off}-{off + 511}")["Body"].read())
         if h.count(0) == 512:
             break
         name = h[0:100].split(b"\0", 1)[0].decode()
@@ -161,7 +161,7 @@ def process(args):
             if name not in tidx[q]:
                 return r, None
             o, n = tidx[q][name]
-            return r, s3.get_object(Bucket=M.BUCKET, Key=key_img, Range=f"bytes={o}-{o + n - 1}")["Body"].read()
+            return r, M.retry(lambda: s3.get_object(Bucket=M.BUCKET, Key=key_img, Range=f"bytes={o}-{o + n - 1}")["Body"].read())
 
         with ThreadPoolExecutor(8) as ex:
             for r, jpg in ex.map(fetch, g.itertuples()):
