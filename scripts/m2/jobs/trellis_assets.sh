@@ -14,7 +14,7 @@ python3 -m pip install -q imageio imageio-ffmpeg tqdm easydict opencv-python-hea
   pandas pyarrow zstandard kornia timm diffusers accelerate safetensors httpx huggingface_hub boto3
 python3 -m pip install -q git+https://github.com/EasternJournalist/utils3d.git@9a4eb15e4021b67b12c460c7057d642626897ec8
 export TORCH_CUDA_ARCH_LIST=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader | head -1)
-git clone -q https://github.com/microsoft/TRELLIS.2 $W/TRELLIS.2 && git -C $W/TRELLIS.2 checkout -q 75fbf0183001ed9876c8dbb35de6b68552ee08bd
+git clone -q https://github.com/microsoft/TRELLIS.2 $W/TRELLIS.2 && git -C $W/TRELLIS.2 checkout -q 75fbf0183001ed9876c8dbb35de6b68552ee08bd && git -C $W/TRELLIS.2 submodule update -q --init --recursive  # o-voxel needs third_party/eigen
 export ATTN_BACKEND=xformers SPARSE_ATTN_BACKEND=xformers
 # DINOv3 ViT-L/16 in transformers format (the Hub repo is gated): converted from the official checkpoint (sha256
 # 8aa4cbdd...) with transformers' convert_dinov3_vit_to_hf.py, whose forward-pass test passed; same outputs under 4.57.3
