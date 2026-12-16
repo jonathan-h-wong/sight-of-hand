@@ -108,8 +108,12 @@ def patch_partial_load(model):
 
     def load(sd, strict=True):
         if sd and all(("lora_A" in k or "lora_B" in k) for k in sd):
-            lora.load_lora(model, sd)
-            return
+            # lora.load_lora's checks, then the ORIGINAL loader (load_lora calls model.load_state_dict, i.e. this
+            # function again: calling it here recursed without end on every --resume)
+            own = {k for k in model.state_dict() if "lora_A" in k or "lora_B" in k}
+            if own - set(sd) or set(sd) - own:
+                raise KeyError(f"LoRA keys: missing {sorted(own - set(sd))[:5]}, unexpected {sorted(set(sd) - own)[:5]}")
+            return full(sd, strict=False)
         return full(sd, strict=strict)
 
     model.load_state_dict = load
