@@ -163,6 +163,8 @@ def main():
     ap.add_argument("--n-ref", type=int, default=5)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--workers", type=int, default=4)
+    ap.add_argument("--heldout", action="store_true", help="queries from the val splits (E2: test) only, for a head "
+                    "trained on the train splits")
     a = ap.parse_args()
     import boto3
     s3 = boto3.client("s3")
@@ -176,7 +178,10 @@ def main():
         r = pick_refs(r[r.split == "train"], ds, a.n_ref, rng)
         q = with_occ(M.s3_parquet(s3, f"{prefix}/index.parquet"))
         # the head has never seen these datasets, so any split is held out for it; only reference sequences are not
-        q = q[q.split == "test"] if ds == "e2" else q[~q.seq.isin(set(r.seq))]
+        if a.heldout:  # val splits (E2: test) only: sequences no head-training frame comes from
+            q = q[q.split == ("test" if ds == "e2" else "val")]
+        else:
+            q = q[q.split == "test"] if ds == "e2" else q[~q.seq.isin(set(r.seq))]
         q = pick_queries(q, a.per_bin, rng)
         q = q.assign(dataset_set=ds, hand_cls=f"{'arctic' if ds == 'e2' else ds}:hand",
                      grasp_obj=[obj_class(ds, g) for g in q.grasp_obj])

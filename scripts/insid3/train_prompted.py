@@ -243,6 +243,7 @@ def main():
                     help="training prompts: real INSID3 masks (<key>_ins.png) or corrupted GT visible masks")
     ap.add_argument("--synth-val", help="held-out synthetic frames with INSID3 masks (M2): evaluated at every eval, "
                     "and the final box errors written as jitter.json")
+    ap.add_argument("--jitter-set", default="", help="a --val-sets name: its final box errors -> jitter.json")
     ap.add_argument("--wandb", action="store_true")
     ap.add_argument("--run-name", default="prompted_amodal")
     a = ap.parse_args()
@@ -333,6 +334,11 @@ def main():
     sval = load_synth(a.synth_val, a.val_limit) if a.synth_val else []
     if sval:
         print(f"synthetic held-out frames: {len(sval)}", flush=True)
+    xval = []  # more box-test-layout sets (--val-sets name=data_dir:masks_dir), evaluated with the others
+    for n, dm in [x.split("=", 1) for x in (a.val_sets or "").split(",") if x]:
+        d_, mk = dm.split(":", 1)
+        xval.append((n, load_val(d_, mk, a.shots, a.val_limit), f"_{n}"))
+        print(f"val set {n}: {len(xval[-1][1])} frames", flush=True)
     opt = torch.optim.AdamW(model.head.parameters(), lr=a.lr, weight_decay=0.05)
     sched = torch.optim.lr_scheduler.LambdaLR(
         opt, lambda s: min(1, (s + 1) / a.warmup) * 0.5 * (1 + math.cos(math.pi * min(1, s / a.steps))))
@@ -368,7 +374,7 @@ def main():
         if step % a.save_every == 0 or step == a.steps:
             torch.save({"head": model.head.state_dict(), "step": step, "args": vars(a)}, out / "ckpt.pt")
         if step % a.eval_every == 0 or step == a.steps:
-            for name, items, sfx in (("eval", val, ""), ("synth", sval, "_synth")):
+            for name, items, sfx in [("eval", val, ""), ("synth", sval, "_synth")] + xval:
                 if not items:
                     continue
                 df = evaluate(model, items)
@@ -378,10 +384,10 @@ def main():
                 if wb:
                     wb.log({f"{name}/{pr}/{pa}/{m}": float(s.loc[(pr, pa), m]) for (pr, pa) in s.index
                             for m in ("iou", "cov10", "cov12", "cov15", "cov20")}, step=step)
-                if sfx and step == a.steps:
+                if sfx and step == a.steps and (sfx == "_synth" or name == a.jitter_set):
                     je = box_errors(df)
                     (out / "jitter.json").write_text(json.dumps(je))
-                    print("box errors (synthetic held-out, INSID3 prompts, t 0.3):",
+                    print(f"box errors ({name}, prompt masks, t 0.3):",
                           {p: {k: je[p][k] for k in ("sd_centre", "sd_logscale", "mean_logscale", "n", "empty_frac")}
                            for p in je}, flush=True)
     if wb:
