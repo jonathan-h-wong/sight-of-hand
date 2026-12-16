@@ -188,3 +188,25 @@ Report: `s3://xray-hands/work/b0/jobs/m3_head_check/out/report.md`. Cost ~$2.6 (
 - Plan change: hand box = WiLoR mesh box, object box = Molmo3 held-object mask padded; the amodal head v3 retrain
   (prep_prompted_m3.py, molmo_prompts.py, train_prompted_m3.sh) is shelved. Training boxes for stage 1/2 should be
   jittered with these localizers' measured errors instead of the DexYCB v2 head's.
+
+### Deployed box errors vs the training jitter (scripts/m3/deployed_box_errors.py)
+
+Deployed boxes on the M3 held-out val frames (HO3D 183, HOI4D 100, ARCTIC 334; E2 excluded as the test set): hand =
+WiLoR mesh box (Molmo3 side-hand mask box when WiLoR has no hand of that side), object = Molmo3 held-object mask box.
+Pads that zero the median log side ratio: hand x0.98, object x1.01. Errors vs the GT full box (rsd = robust sd;
+far miss = centre off > half a side or size off > 2x; missing = no box at all):
+
+| | hand centre rsd | hand logscale rsd | hand far | hand missing | obj centre rsd | obj logscale rsd | obj far | obj missing |
+|---|---|---|---|---|---|---|---|---|
+| DexYCB v2 jitter (current encodes) | 0.025 | 0.036 | 1.1% | - | 0.022 | 0.034 | 5.8% | - |
+| M3 val, all | 0.032 | 0.034 | 3.9% | 4.5% | 0.024 | 0.040 | 2.9% | 3.6% |
+| HO3D | 0.029 | 0.024 | 0.0% | 0.0% | 0.022 | 0.029 | 1.6% | 0.5% |
+| HOI4D | 0.030 | 0.028 | 2.0% | 0.0% | 0.059 | 0.059 | 8.0% | 1.0% |
+| ARCTIC | 0.034 | 0.043 | 6.6% | 8.4% | 0.019 | 0.036 | 2.1% | 6.0% |
+
+Decision: keep the existing box tables and encodes. The core of the deployed error matches the jitter the crops were
+encoded with (centre and scale spread within ~0.01 of the reference). The differences are in the tails: ARCTIC hands
+(6.6% far, 8.4% no box) and HOI4D objects (8% far). Missing boxes cannot be lifted at deployment and will be reported
+as failures. Far-miss crops hold the wrong content, so training on more of them would not teach the model to recover.
+Resampled triples: `s3://xray-hands/work/m3/deployed_boxes_v1/jitter_m3_deployed.json`, kept for a later re-encode
+if E1 with deployed boxes shows a gap.
