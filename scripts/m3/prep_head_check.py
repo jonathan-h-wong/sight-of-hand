@@ -9,7 +9,8 @@ so references never cross datasets. Masks: modal from the sample's label map; am
 hand / object mesh (no occluders) with the sample's K, so they match the samples the 3D model trains on.
 
     python scripts/m3/prep_head_check.py --data DATA --out DIR [--per-bin 75] [--n-ref 5]
-writes DIR/{refs,queries}/<key>.jpg, <key>_{hand,obj}.png, <key>_{hand,obj}_amodal.png, refs.parquet, queries.parquet
+writes DIR/{refs,queries}/<key>.jpg, <key>_{hand,obj}.png, <key>_{hand,obj}_amodal.png, <key>_joints.npy (21 x
+(u, v, z): projected GT joints), refs.parquet, queries.parquet
 (queries carry hand_cls / grasp_obj class names and dataset).
 """
 import argparse
@@ -127,6 +128,9 @@ def write(sample, outdir, meshes):
     K = z["K"].astype(np.float64)
     am = {"hand": raycast.render([(hv, hf)], K, H, W, {"t": 0})["t_amodal"],
           "obj": raycast.render([(ov, of)], K, H, W, {"t": 0})["t_amodal"]}
+    J = z["joints"].astype(np.float64)  # 21 joints, mano_fit order: 16 regressed (0 = wrist) + 5 tips (thumb..pinky)
+    uv = (J @ K.T)[:, :2] / J[:, 2:3]
+    np.save(outdir / f"{key}_joints.npy", np.c_[uv, J[:, 2]].astype(np.float32))  # pixel u, v and depth (m)
     img.save(outdir / f"{key}.jpg", quality=95)
     for part, lv in (("hand", 1), ("obj", 2)):
         Image.fromarray((lab == lv).astype(np.uint8) * 255).save(outdir / f"{key}_{part}.png")
@@ -184,7 +188,7 @@ def main():
         for kind, df, pre in (("queries", q, prefix), ("refs", r, rprefix)):
             d = out / kind
             d.mkdir(parents=True, exist_ok=True)
-            todo = df[np.array([not (d / f"{k}_obj_amodal.png").exists() for k in df.key], bool)]
+            todo = df[np.array([not (d / f"{k}_joints.npy").exists() for k in df.key], bool)]
             with ThreadPoolExecutor(a.workers) as ex:
                 got = {}
                 for part in ex.map(lambda sh: fetch(s3, pre, sh[0], set(sh[1].key), a.work), todo.groupby("shard")):
