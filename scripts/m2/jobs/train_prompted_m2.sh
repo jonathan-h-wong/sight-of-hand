@@ -3,7 +3,9 @@
 # objects (synthetic, --synth-val; its INSID3 box errors -> jitter.json for the training crops) and, as a
 # real-image transfer check only, M1's DexYCB box-test val frames with their INSID3 masks.
 # Env: SRC (insid3_m2.sh DST), SAMPLES (192000, as v2), BENCH, RUN_NAME (m2v0_prompted_amodal), DROP_DUP (scene
-# index.parquet: drop the aug_dup frames, whose INSID3 object prompts span both copies), PREG (--prompt-reg weight).
+# index.parquet: drop the aug_dup frames, whose INSID3 object prompts span both copies), PREG (--prompt-reg weight),
+# BND / CMPL (--boundary-loss / --compact-loss weights), EVAL_ALSO (name=s3 ckpt,...: after training, those heads and
+# this run's are scored together on DexYCB val with every box rule -> $OUT/eval_all/eval_rows.parquet).
 set -ex
 W=/workspace; SRC=${SRC:-s3://xray-hands/work/m2/prompted_v1}
 python3 -c 'import torch' 2>/dev/null || pip install -q torch==2.7.1 torchvision==0.22.1 --index-url https://download.pytorch.org/whl/cu126
@@ -31,6 +33,11 @@ python3 scripts/insid3/train_prompted.py $A --out $W/bench --bench ${BENCH:-16,3
 BS=$(grep BEST_BATCH $OUT/bench.txt | awk '{print $2}'); BS=${BS:-16}  # the bench can die at its largest batch (OOM) before printing
 STEPS=$(( ${SAMPLES:-192000} / BS ))
 python3 scripts/insid3/train_prompted.py $A --out $OUT/run --batch $BS --steps $STEPS --eval-every $(( STEPS / 4 )) \
-  --save-every 500 --wandb --run-name ${RUN_NAME:-m2v0_prompted_amodal} ${PREG:+--prompt-reg $PREG} ${ARGS:-}
+  --save-every 500 --wandb --run-name ${RUN_NAME:-m2v0_prompted_amodal} ${PREG:+--prompt-reg $PREG} ${BND:+--boundary-loss $BND} ${CMPL:+--compact-loss $CMPL} ${ARGS:-}
 cp $OUT/run/jitter.json $OUT/jitter.json
 (cd $OUT/run && [ -d wandb ] && timeout 1800 wandb sync --yes) || echo "wandb catch-up sync failed (non-fatal)"
+if [ -n "${EVAL_ALSO:-}" ]; then
+  mkdir -p $W/ck; E="this=$OUT/run/ckpt.pt"
+  for x in ${EVAL_ALSO//,/ }; do aws s3 cp --quiet ${x#*=} $W/ck/${x%%=*}.pt; E="$E,${x%%=*}=$W/ck/${x%%=*}.pt"; done
+  python3 scripts/insid3/train_prompted.py --eval-only $E --val-data $W/data --insid3-masks $W/insid3_masks --out $OUT/eval_all
+fi

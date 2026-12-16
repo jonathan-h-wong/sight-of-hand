@@ -28,11 +28,12 @@ from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from amodal_from_insid3 import big_components, cover, pad_box  # noqa: E402
+from amodal_from_insid3 import big_components, cover, gated, pad_box  # noqa: E402
 from box_test import box_iou, box_of  # noqa: E402
 
 W_IN, H_IN = 1024, 768
 W_OUT, H_OUT = 256, 192
+DIAG = float(np.hypot(W_OUT, H_OUT))
 OCC = ["0-10", "10-30", "30-60", ">60"]
 
 
@@ -126,8 +127,15 @@ class TrainSet:
         x = cv2.resize(img, (W_IN, H_IN), interpolation=cv2.INTER_LINEAR) / 255.0
         p = np.clip(cv2.resize(pr.astype(np.float32), (W_OUT, H_OUT), interpolation=cv2.INTER_AREA), 0, 1)
         t = np.clip(cv2.resize(m.astype(np.float32), (W_OUT, H_OUT), interpolation=cv2.INTER_AREA), 0, 1)
+        # signed distance to each amodal GT mask (boundary loss): + outside, - inside, in units of the output
+        # diagonal; 0 everywhere for an empty mask
+        sd = np.zeros((2, H_OUT, W_OUT), np.float32)
+        for c in (0, 1):
+            g = (t[..., c] > 0.5).astype(np.uint8)
+            if g.any() and not g.all():
+                sd[c] = (cv2.distanceTransform(1 - g, cv2.DIST_L2, 5) - cv2.distanceTransform(g, cv2.DIST_L2, 5)) / DIAG
         return (torch.from_numpy(x).permute(2, 0, 1).float(), torch.from_numpy(p).permute(2, 0, 1).float(),
-                torch.from_numpy(t).permute(2, 0, 1).float())
+                torch.from_numpy(t).permute(2, 0, 1).float(), torch.from_numpy(sd))
 
 
 def load_val(data, insid3_masks, shots, limit=0):
@@ -143,6 +151,18 @@ def load_val(data, insid3_masks, shots, limit=0):
                       "gt_am": {p: box_of(rd(d / "queries" / f"{q.key}_{p}_amodal.png")) for p in ("hand", "obj")},
                       "ins": {p: big_components(rd(im / f"{q.key}_{p}_k{shots}.png")) for p in ("hand", "obj")}})
     return items
+
+
+def one_component(m, prompt):
+    """The single connected component of m that overlaps the (slightly grown) prompt most; else the largest."""
+    from scipy import ndimage
+    lab, n = ndimage.label(m)
+    if n == 0:
+        return m
+    score = ndimage.sum(ndimage.binary_dilation(prompt, iterations=3) if prompt.any() else m, lab, range(1, n + 1))
+    if score.max() <= 0:
+        score = ndimage.sum(m, lab, range(1, n + 1))
+    return lab == 1 + int(np.argmax(score))
 
 
 def evaluate(model, items, batch=16):
@@ -168,8 +188,15 @@ def evaluate(model, items, batch=16):
                         continue
                     r = {"key": q.key, "prompt": src, "part": part, "occ_bin": q.occ_bin, "gt_box": list(g),
                          "ins_iou": box_iou(box_of(it["ins"][part]), g)}
-                    for th, sfx in ((0.5, ""), (0.3, "_t03")):  # box threshold on the amodal probability
-                        b = box_of(big_components(pr[c] > th))
+                    pq = it["ins"][part] if src == "insid3" else it["gt_vis"][part]
+                    pq = cv2.resize(pq.astype(np.uint8), pr[c].shape[::-1], interpolation=cv2.INTER_NEAREST) > 0
+                    # box rules: "" / _t03 = components >= 20 % of the largest (threshold 0.5 / 0.3); _g = only the
+                    # components touching the prompt; _one = the single component that overlaps the prompt most
+                    for th, sfx, rule in ((0.5, "", "big"), (0.3, "_t03", "big"), (0.5, "_g", "gated"),
+                                          (0.5, "_one", "one")):
+                        m = pr[c] > th
+                        b = box_of(big_components(m) if rule == "big" else gated(m, pq) if rule == "gated"
+                                   else one_component(m, pq))
                         r.update({f"iou{sfx}": box_iou(b, g), f"empty{sfx}": b is None, f"box{sfx}": b,
                                   **{f"cov{int(f * 10)}{sfx}": cover(pad_box(b, f), g) >= 0.95 for f in (1.0, 1.2, 1.5, 2.0)}})
                     rows.append(r)
@@ -213,7 +240,7 @@ def box_errors(df):
 
 def summarize(df):
     s = df.groupby(["prompt", "part"])[["iou", "cov10", "cov12", "cov15", "cov20", "iou_t03", "cov12_t03", "cov15_t03",
-                                         "ins_iou", "empty"]].mean().round(3)
+                                         "iou_g", "cov15_g", "iou_one", "cov15_one", "ins_iou", "empty"]].mean().round(3)
     b = df.groupby(["prompt", "part", "occ_bin"])[["iou", "cov12"]].mean().round(3).unstack("occ_bin")
     b = b.reindex(columns=[(m, o) for m in ("iou", "cov12") for o in OCC if (m, o) in b.columns])
     return s, b
@@ -248,6 +275,9 @@ def main():
                     "grown by --prompt-margin, or under the other part's); 0 = off")
     ap.add_argument("--prompt-margin", type=int, default=8, help="prompt growth, output px (256 x 192)")
     ap.add_argument("--prompt-reg-parts", default="obj", help="parts the term applies to: obj | hand | hand,obj")
+    ap.add_argument("--boundary-loss", type=float, default=0.0, help="weight of the boundary (signed-distance) loss")
+    ap.add_argument("--compact-loss", type=float, default=0.0, help="weight of the one-blob spread loss")
+    ap.add_argument("--shape-parts", default="obj", help="parts the boundary / one-blob losses apply to")
     ap.add_argument("--wandb", action="store_true")
     ap.add_argument("--run-name", default="prompted_amodal")
     a = ap.parse_args()
@@ -282,9 +312,9 @@ def main():
                 for t in summarize(df):
                     print(t.to_string(), flush=True)
         df = pd.concat(dfs)
-        df.drop(columns=[c for c in df.columns if c.startswith("box")]).to_parquet(out / "eval_rows.parquet")
-        m = df[df.prompt == "insid3"].groupby(["head", "set", "part"])[["iou", "iou_t03", "cov12_t03", "cov15_t03",
-                                                                        "ins_iou"]].mean().round(3)
+        df.to_parquet(out / "eval_rows.parquet")
+        m = df[df.prompt == "insid3"].groupby(["head", "set", "part"])[["iou", "cov15", "iou_g", "cov15_g", "iou_one",
+                                                                        "cov15_one", "ins_iou"]].mean().round(3)
         print("=== SUMMARY (INSID3 prompts)\n" + m.to_string(), flush=True)
         return
 
@@ -322,6 +352,35 @@ def main():
         in_ = (pos * pb).sum((2, 3)) / (pb.sum((2, 3)) + 1)
         return ((out_ + in_) * has).sum() / (has.sum() + 1e-6)
 
+    PARTS_SHAPE = torch.tensor([float(x in a.shape_parts.split(",")) for x in ("hand", "obj")], device="cuda")
+
+    def boundary_loss(logits, sd):
+        """Boundary loss (Kervadec et al. 2019): mean of p x signed distance to the GT amodal mask. Probability
+        outside the mask costs in proportion to its distance from it (a second blob on a neighbouring object costs
+        more than a loose edge); inside, it rewards p -> 1. Amodal channels of --shape-parts."""
+        pr = torch.sigmoid(logits[:, :2].float())
+        return ((pr * sd).mean((2, 3)) * PARTS_SHAPE).sum(1).mean()
+
+    def compact_loss(logits, t):
+        """One-blob term: the predicted amodal mask's spatial spread (std of x and y over its probability mass, in
+        image fractions) may not exceed the GT mask's. Two separated blobs, or a mask smeared over a neighbour,
+        spread far more than one object. Amodal channels of --shape-parts that have GT."""
+        # probability below 0.1 is ignored: faint background over the whole frame would otherwise dominate the spread
+        pr, tt = torch.relu(torch.sigmoid(logits[:, :2].float()) - 0.1) / 0.9, t[:, :2].float()
+        B, C, H, W = pr.shape
+        ys = torch.linspace(0, H / W, H, device=pr.device).view(1, 1, H, 1)
+        xs = torch.linspace(0, 1, W, device=pr.device).view(1, 1, 1, W)
+
+        def spread(m):
+            n = m.sum((2, 3)) + 1e-3
+            mx, my = (m * xs).sum((2, 3)) / n, (m * ys).sum((2, 3)) / n
+            vx = (m * (xs - mx[..., None, None]) ** 2).sum((2, 3)) / n
+            vy = (m * (ys - my[..., None, None]) ** 2).sum((2, 3)) / n
+            return torch.sqrt(vx + vy + 1e-6)
+        has = (tt.sum((2, 3)) > 1).float() * PARTS_SHAPE
+        ex = torch.relu(spread(pr) - spread(tt)) * has
+        return ex.sum() / (has.sum() + 1e-6)
+
     if a.bench:
         res = {}
         for bs in [int(b) for b in a.bench.split(",")]:
@@ -332,7 +391,7 @@ def main():
                     if s == 5:
                         torch.cuda.synchronize()
                         t0 = time.time()
-                    x, p, t = (v.cuda(non_blocking=True) for v in next(it))
+                    x, p, t, sd = (v.cuda(non_blocking=True) for v in next(it))
                     with torch.autocast("cuda", torch.bfloat16):
                         loss = loss_fn(model(x, p), t)[0]
                     opt.zero_grad(set_to_none=True)
@@ -368,16 +427,19 @@ def main():
     model.head.train()
     while step < a.steps:
         try:
-            x, p, t = next(it)
+            x, p, t, sd = next(it)
         except StopIteration:
             it = iter(loader(a.batch))
-            x, p, t = next(it)
-        x, p, t = x.cuda(non_blocking=True), p.cuda(non_blocking=True), t.cuda(non_blocking=True)
+            x, p, t, sd = next(it)
+        x, p, t, sd = (v.cuda(non_blocking=True) for v in (x, p, t, sd))
         with torch.autocast("cuda", torch.bfloat16):
             logits = model(x, p)
             loss, bce, dice = loss_fn(logits, t)
-            reg = prompt_reg(logits, p) if a.prompt_reg > 0 else torch.zeros((), device=x.device)
-            loss = loss + a.prompt_reg * reg
+            z = torch.zeros((), device=x.device)
+            reg = prompt_reg(logits, p) if a.prompt_reg > 0 else z
+            bnd = boundary_loss(logits, sd) if a.boundary_loss > 0 else z
+            cmp_ = compact_loss(logits, t) if a.compact_loss > 0 else z
+            loss = loss + a.prompt_reg * reg + a.boundary_loss * bnd + a.compact_loss * cmp_
         opt.zero_grad(set_to_none=True)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.head.parameters(), 1.0)
@@ -387,11 +449,11 @@ def main():
         if step % 50 == 0:
             el = time.time() - t0
             print(f"step {step}/{a.steps} loss {loss.item():.4f} (bce {bce.item():.4f} dice {dice.item():.4f} "
-                  f"prompt_reg {reg.item():.4f}) "
+                  f"prompt_reg {reg.item():.4f} boundary {bnd.item():.4f} compact {cmp_.item():.4f}) "
                   f"lr {sched.get_last_lr()[0]:.2e} {step / el:.2f} it/s ETA {(a.steps - step) / (step / el) / 60:.0f} min",
                   flush=True)
             if wb:
-                wb.log({"loss": loss.item(), "bce": bce.item(), "dice": dice.item(), "prompt_reg": reg.item(),
+                wb.log({"loss": loss.item(), "bce": bce.item(), "dice": dice.item(), "prompt_reg": reg.item(), "boundary": bnd.item(), "compact": cmp_.item(),
                         "lr": sched.get_last_lr()[0]}, step=step)
         if step % a.save_every == 0 or step == a.steps:
             torch.save({"head": model.head.state_dict(), "step": step, "args": vars(a)}, out / "ckpt.pt")
