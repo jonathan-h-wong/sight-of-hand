@@ -11,7 +11,7 @@ python3 -m pip install -q --upgrade pip setuptools wheel  # nvdiffrast's pyproje
 python3 -m pip install -q torch==2.6.0 torchvision==0.21.0 --index-url https://download.pytorch.org/whl/cu124
 python3 -m pip install -q xformers==0.0.29.post2 --index-url https://download.pytorch.org/whl/cu124
 python3 -m pip install -q imageio imageio-ffmpeg tqdm easydict 'opencv-python-headless<5' ninja trimesh transformers==4.57.3 \
-  pandas pyarrow zstandard kornia timm diffusers accelerate safetensors httpx huggingface_hub boto3
+  pandas pyarrow zstandard kornia timm einops diffusers accelerate safetensors httpx huggingface_hub boto3
 python3 -m pip install -q git+https://github.com/EasternJournalist/utils3d.git@9a4eb15e4021b67b12c460c7057d642626897ec8
 export TORCH_CUDA_ARCH_LIST=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader | head -1)
 git clone -q https://github.com/microsoft/TRELLIS.2 $W/TRELLIS.2 && git -C $W/TRELLIS.2 checkout -q 75fbf0183001ed9876c8dbb35de6b68552ee08bd && git -C $W/TRELLIS.2 submodule update -q --init --recursive  # o-voxel needs third_party/eigen
@@ -36,6 +36,8 @@ git clone -q --recursive https://github.com/JeffreyXiang/CuMesh.git /tmp/ext/CuM
 git clone -q --recursive https://github.com/JeffreyXiang/FlexGEMM.git /tmp/ext/FlexGEMM && python3 -m pip install -q /tmp/ext/FlexGEMM --no-build-isolation
 cp -r $W/TRELLIS.2/o-voxel /tmp/ext/o-voxel && python3 -m pip install -q /tmp/ext/o-voxel --no-build-isolation
 python3 -c 'import nvdiffrast.torch, o_voxel; print("extensions ok")'
+python3 -c "import sys; sys.path.insert(0, '$W/TRELLIS.2'); from trellis2.pipelines import Trellis2ImageTo3DPipeline as P; P.from_pretrained('$W/tr2_4b'); print('pipeline loads')"
+aws s3 sync --quiet ${DST:-s3://xray-hands/work/m2/trellis_pilot}/images $OUT/images || true  # reuse earlier SDXL images
 nvidia-smi --query-gpu=name,memory.total --format=csv
 python3 scripts/m2/trellis_assets.py --trellis $W/TRELLIS.2 --pipeline $W/tr2_4b --pipeline-type ${PTYPE:-1024_cascade} \
   ${LIMIT:+--limit $LIMIT} --out $OUT 2> >(grep -v '%|' >&2)

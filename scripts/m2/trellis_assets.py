@@ -68,6 +68,8 @@ def main():
                                                    variant="fp16", use_safetensors=True).to("cuda")
     t0 = time.time()
     for i, (name, prompt, _, _) in enumerate(objs):
+        if (out / "images" / f"{name}.png").exists():
+            continue
         g = torch.Generator("cuda").manual_seed(a.seed + i)
         im = sd(STYLE.format(p=prompt), negative_prompt=NEG, num_inference_steps=30, guidance_scale=6.0, generator=g,
                 width=1024, height=1024).images[0]
