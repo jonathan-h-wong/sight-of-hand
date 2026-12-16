@@ -179,3 +179,12 @@ Report: `s3://xray-hands/work/b0/jobs/m3_head_check/out/report.md`. Cost ~$2.6 (
 - Consequence for M3 as planned: training boxes jittered with DexYCB error understate deployed error on ARCTIC/HOI4D
   by a wide margin (far-miss rate 0.8% DexYCB vs 30-81% hands on HOI4D/ARCTIC/E2), and E2 with deployed boxes would
   mostly measure the box failure. Retraining the head on all four datasets needs a target-hand definition first.
+
+### Frozen localizers instead of a learned amodal head (docs/m3_molmo_check.md, docs/m3_wilor_check.md)
+
+- Molmo3 zero-shot: "left/right hand" and "object the hand is holding" pick the right target; no amodal ability.
+- WiLoR (frozen): finds the requested hand on 79-100% of held-out frames, handedness correct, projected-mesh box IoU
+  0.82-0.85 with the GT full box, and places hidden fingertips / palm well beyond what any visible-only method can.
+- Plan change: hand box = WiLoR mesh box, object box = Molmo3 held-object mask padded; the amodal head v3 retrain
+  (prep_prompted_m3.py, molmo_prompts.py, train_prompted_m3.sh) is shelved. Training boxes for stage 1/2 should be
+  jittered with these localizers' measured errors instead of the DexYCB v2 head's.
