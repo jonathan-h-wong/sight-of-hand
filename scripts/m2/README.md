@@ -51,6 +51,7 @@ Box IoU with INSID3 prompts on DexYCB box-test val (hand / object), top-down cam
 | ig1 | Infinigen rooms (Cycles) | 0.685 / 0.620 | 0.680 / 0.620 | 0.688 / 0.621 |
 | ig1, no dup frames | same, `DROP_DUP` | 0.705 / 0.624 | 0.708 / 0.636 | 0.703 / 0.614 |
 | ig2 | GraspXL tabletop, 21 % far hands, `--prompt-reg 0.5` | 0.695 / 0.582 | 0.720 / 0.572 | 0.676 / 0.589 |
+| ig2s | ig2 data + `BND=2 CMPL=1` (boundary, one-blob losses) | 0.679 / 0.594 | — / 0.596 | — / 0.592 |
 
 - Deployed crops pad boxes 1.5x. At that padding the ig1 hand crop contains the GT hand box as often as the real
   head's (0.94; 0.98 top-down), at a 13 % wider crop. Objects lag (0.83 vs 0.91): about 19 % of frames merge a
@@ -65,6 +66,14 @@ Box IoU with INSID3 prompts on DexYCB box-test val (hand / object), top-down cam
   distance (0.55-0.59), and its 1.5x object crop holds the GT box in 0.92 of frames (real 0.91; top-down 0.96 vs
   0.93), at crops 1.10x wider (median). It still merges look-alike neighbours on real tables (the term is near zero
   on renders, where that never happens), and with a bad INSID3 prompt it follows it (0.33 vs 0.48).
+- ig2s: the boundary (signed distance) and one-blob (mass spread beyond the GT's) losses on the object channel change
+  nothing on DexYCB (object 0.594 / cov15 0.917 vs ig2 0.582 / 0.917): they act only on render mistakes, and renders
+  have no look-alikes. Stricter box rules at eval (`_g`: components touching the prompt; `_one`: the single best one)
+  raise object IoU by 0.02-0.04 for the synthetic heads but cost coverage (`_one` cov15 0.82): the default rule stays.
+- Two-pass INSID3 (`../insid3/two_pass.py`: INSID3 again on a crop 1.5x its first box, references cropped alike):
+  masks sharpen (hand mask IoU 0.52 -> 0.63, object 0.61 -> 0.64) but INSID3 alone with 1.5x padding still covers
+  the amodal object box in 0.76 of frames (real head 0.90), so it does not replace the head; as head prompts it adds
+  <= 0.025 object IoU and no coverage.
 - The real head was trained on the same 20 YCB objects, cameras and rooms as this val set, so its object score is
   partly in-distribution.
 - `figs/infinigen_twins_ceiling_eval.txt`: twinned DexYCB frames (real vs HDRI vs Infinigen twin).
