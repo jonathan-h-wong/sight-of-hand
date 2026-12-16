@@ -140,3 +140,16 @@ Findings while building:
   meshes). Worth fixing in the eval repo and re-running the ARCTIC audit.
 - RunPod plan limits: 64 concurrent CPU vCPUs and 8 concurrent GPUs (3 are taken by the M2 ig2 build pods), so encodes
   run 5 at a time and a training chunk (3 GPUs) fits alongside them.
+
+G2 (smoke, resume across a chunk boundary):
+- Stage 1 pair (all four sources, mixture 0.35/0.30/0.20/0.15): 61,860 train pairs (dexycb 24,636, arctic 17,768,
+  ho3d 6,013, hoi4d 13,443), 3,982 held-out. Resume loads step 100 and reaches 200; held-out loss continuous and
+  falling (hand t0.8 0.143 -> 0.118 -> 0.109; obj 0.082 -> 0.066). ~870 steps/h at batch-split 4 on H100 (~12 h / 10K).
+- Stage 2 obj (shape512, 77,303 samples): resume loads step 100 and reaches 200, loss level unchanged across the
+  boundary (mean of last 20 steps before 0.416, first 20 after 0.441, last 20 after 0.430; per-step noise 0.39-0.59).
+  ~1,750 steps/h (~3 h / 5K).
+- Two pre-existing `train_b0.py` resume bugs fixed on the way (LoRA-only checkpoints tripped the per-block proj_linear
+  fill; `patch_partial_load` recursed through `lora.load_lora`). The first smoke also falsely reported success because
+  `tee` hid the exit status; jobs now run with pipefail and grep for the resume and final-step lines.
+- Data phase spend ~$37 on RunPod. Per chunk estimate at H100 $4.39/h: pair ~$53 + stage 2 hand/obj ~$26 = ~$80
+  (above the ~$60 first estimated, which assumed A100 for stage 2).
