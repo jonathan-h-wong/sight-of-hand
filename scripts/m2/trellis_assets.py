@@ -1,134 +1,230 @@
 """Generated household objects with PBR materials (GPU): text -> product image (SDXL) -> 3D asset (TRELLIS.2, PBR GLB).
 
-Pilot for replacing / supplementing the filtered Objaverse objects: everyday graspable objects with printed labels and
-real materials, including look-alike pairs (the DexYCB neighbour-merging failure). Per object: the SDXL image
-(<out>/images), a GLB with base colour / metallic / roughness maps (<out>/glb, unit cube, real size in
-objects.parquet) and four PBR-lit views (<out>/views); a contact sheet <out>/sheet.jpg.
+Objects come from trellis_catalog.py: look-alike groups (several mugs, cans, boxes ...) so scenes can put similar
+objects side by side. Single-object control, since TRELLIS builds whatever the picture shows:
+  1. prompts ask for exactly one closed object; the negative prompt bans pairs, piles, accessories, open packaging;
+  2. --candidates K images per object (different seeds); background removal (BiRefNet) scores each: the number of
+     sizeable foreground components (>= --min-part of the largest), whether the object touches the image border, and
+     its area; the largest single-component candidate wins, else one with a dominant component whose extras are
+     < --dominant of it (a brush, crumbs); the alpha is cut to that one component. Neither -> the object is skipped
+     (status "no_single_image"). Two look-alikes touching each other form one component and are not caught here;
+     the prompts and step 3 are the guard;
+  3. after TRELLIS, the mesh is split into connected pieces; more than one piece holding >= --min-part of the surface
+     -> status "multi_part" (the GLB is kept, but downstream should use only status "ok").
+Per object: <out>/images/<name>.png (chosen image, RGBA), <out>/cands/<name>_k.jpg, <out>/glb/<name>.glb (unit
+cube; real size = size_m in the parquet), <out>/views/<name>.jpg (four PBR-lit views), and a row in
+<out>/objects_<shard>.parquet. --shard i --n-shards n splits the catalog over pods; --done lists names to skip
+(resume). A contact sheet of the shard: <out>/sheet_<shard>.jpg.
 
-    python trellis_assets.py --trellis /workspace/TRELLIS.2 --pipeline /workspace/tr2_4b --out /workspace/out
+    python trellis_catalog.py --out catalog.csv
+    python trellis_assets.py --catalog catalog.csv --trellis /workspace/TRELLIS.2 --pipeline /workspace/tr2_4b \\
+        --out /workspace/out [--shard 0 --n-shards 4] [--done done.txt]
 """
 import argparse
 import os
 import sys
 import time
+import zlib
 from pathlib import Path
 
 os.environ.setdefault("OPENCV_IO_ENABLE_OPENEXR", "1")
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from trellis_catalog import NEG, PILOT, STYLE  # noqa: E402
 
-# name, prompt, longest side in metres, look-alike group
-OBJECTS = [
-    ("mug_white", "a white ceramic coffee mug with a handle", 0.12, "mug"),
-    ("mug_blue", "a blue glazed ceramic coffee mug with a handle", 0.12, "mug"),
-    ("can_soup", "a tin can of tomato soup with a red and white paper label", 0.10, "can"),
-    ("can_soda", "an aluminium soda can with a colourful printed design", 0.12, "can"),
-    ("box_cereal", "a cardboard cereal box with colourful printed packaging", 0.30, "box"),
-    ("box_cracker", "a cardboard box of crackers with printed packaging", 0.21, "box"),
-    ("bottle_soap", "a plastic dish soap bottle with a flip cap and a label", 0.22, "bottle"),
-    ("bottle_spray", "a plastic spray cleaner bottle with a trigger nozzle and a label", 0.27, "bottle"),
-    ("bottle_ketchup", "a red plastic ketchup squeeze bottle with a label", 0.20, ""),
-    ("banana", "a ripe yellow banana", 0.19, ""),
-    ("apple", "a red apple", 0.08, ""),
-    ("bowl_plastic", "a green plastic mixing bowl", 0.20, ""),
-    ("jar_jam", "a glass jar of strawberry jam with a metal lid and a paper label", 0.10, ""),
-    ("remote", "a black tv remote control with buttons", 0.18, ""),
-    ("drill", "a cordless power drill with a battery pack", 0.25, ""),
-    ("toothpaste", "a tube of toothpaste", 0.19, ""),
-    ("water_bottle", "a clear plastic water bottle with a blue cap and a label", 0.22, ""),
-    ("coffee_tin", "a metal coffee tin with a printed label and a plastic lid", 0.15, ""),
-    ("sponge", "a kitchen sponge, yellow with a green scrubbing side", 0.10, ""),
-    ("pitcher", "a plastic water pitcher with a handle", 0.24, ""),
-]
-STYLE = ("product photo of {p}, the whole object in view, centred, three-quarter view from slightly above, "
-         "isolated on a plain white background, soft studio lighting, sharp focus, photorealistic")
-NEG = "cropped, cut off, multiple objects, hands, people, text overlay, watermark, cartoon, illustration, blurry"
+
+def score_alpha(alpha, min_part):
+    """alpha: HxW float 0-1 (background removal). -> (n sizeable components, main touches border, main area fraction,
+    main mask, second-largest component / largest)."""
+    import numpy as np
+    from scipy import ndimage
+    m = alpha > 0.5
+    lab, n = ndimage.label(m)
+    if n == 0:
+        return 0, True, 0.0, m, 0.0
+    sz = ndimage.sum(m, lab, range(1, n + 1))
+    big = np.nonzero(sz >= min_part * sz.max())[0]
+    main = lab == 1 + int(np.argmax(sz))
+    second = float(np.sort(sz)[-2] / sz.max()) if n > 1 else 0.0
+    ys, xs = np.nonzero(main)
+    H, W = m.shape
+    pad = 3
+    border = bool(xs.min() < pad or ys.min() < pad or xs.max() >= W - pad or ys.max() >= H - pad)
+    return len(big), border, float(main.mean()), main, second
+
+
+def pick_candidate(cands, min_part, dominant=0.35):
+    """cands: list of RGBA PIL images. -> (index or None, per-candidate stats). Main object off the border and 3-60 %
+    of the frame. Preferred: a single sizeable component ("single"); else one dominant component whose extras are
+    < --dominant of its size ("dominant": the extras, e.g. a brush or crumbs, are cut away). Largest area wins."""
+    import numpy as np
+    stats = []
+    for i, c in enumerate(cands):
+        n, border, area, _, second = score_alpha(np.asarray(c)[..., 3] / 255.0, min_part)
+        fits = not border and 0.03 <= area <= 0.6
+        stats.append({"k": i, "n_parts": n, "border": border, "area": area, "second": second,
+                      "single": fits and n == 1, "dominant": fits and second < dominant})
+    for key in ("single", "dominant"):
+        ok = [s for s in stats if s[key]]
+        if ok:
+            return max(ok, key=lambda s: s["area"])["k"], stats
+    return None, stats
+
+
+def keep_main(img, min_part):
+    """RGBA PIL -> same with alpha zeroed outside the largest component (soft edges kept inside a grown mask)."""
+    import numpy as np
+    from PIL import Image
+    from scipy import ndimage
+    a = np.asarray(img).copy()
+    main = score_alpha(a[..., 3] / 255.0, min_part)[3]
+    grown = ndimage.binary_dilation(main, iterations=4)
+    a[..., 3] = np.where(grown, a[..., 3], 0)
+    return Image.fromarray(a)
+
+
+def mesh_parts(glb_path, min_part):
+    """Connected pieces of the exported mesh holding >= min_part of the largest piece's surface area."""
+    import numpy as np
+    import trimesh
+    m = trimesh.load(glb_path, force="mesh")
+    parts = m.split(only_watertight=False)
+    if len(parts) <= 1:
+        return 1
+    areas = np.array([p.area for p in parts])
+    return int((areas >= min_part * areas.max()).sum())
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--catalog", help="trellis_catalog.py CSV (default: the 20-object pilot list)")
     ap.add_argument("--trellis", required=True, help="TRELLIS.2 checkout")
     ap.add_argument("--pipeline", required=True, help="local TRELLIS.2-4B snapshot (pipeline.json edited)")
     ap.add_argument("--pipeline-type", default="1024_cascade")
+    ap.add_argument("--candidates", type=int, default=4, help="SDXL images per object; the best single object wins")
+    ap.add_argument("--min-part", type=float, default=0.15, help="a component / mesh piece counts if >= this x largest")
+    ap.add_argument("--dominant", type=float, default=0.35,
+                    help="fallback: accept a main component whose largest extra is < this x its size (extras cut)")
+    ap.add_argument("--shard", type=int, default=0)
+    ap.add_argument("--n-shards", type=int, default=1)
+    ap.add_argument("--done", help="file of object names to skip (resume)")
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
+    import cv2
     import numpy as np
     import pandas as pd
     import torch
     from PIL import Image
     out = Path(a.out)
-    for s in ("images", "glb", "views"):
+    for s in ("images", "cands", "glb", "views"):
         (out / s).mkdir(parents=True, exist_ok=True)
-    objs = OBJECTS[:a.limit] if a.limit else OBJECTS
+    if a.catalog:
+        cat = pd.read_csv(a.catalog)
+    else:
+        cat = pd.DataFrame(PILOT, columns=["name", "group", "prompt", "size_m"])
+    cat = cat.iloc[a.shard::a.n_shards]
+    if a.done and Path(a.done).exists():
+        done = set(Path(a.done).read_text().split())
+        cat = cat[~cat.name.isin(done)]
+    if a.limit:
+        cat = cat.head(a.limit)
+    print(f"shard {a.shard}/{a.n_shards}: {len(cat)} objects, {a.candidates} candidates each", flush=True)
+    tag = f"{a.shard:02d}"
 
-    # 1. text -> image (SDXL base), then free the GPU
-    from diffusers import StableDiffusionXLPipeline
-    sd = StableDiffusionXLPipeline.from_pretrained("stabilityai/stable-diffusion-xl-base-1.0", torch_dtype=torch.float16,
-                                                   variant="fp16", use_safetensors=True).to("cuda")
-    t0 = time.time()
-    for i, (name, prompt, _, _) in enumerate(objs):
-        if (out / "images" / f"{name}.png").exists():
-            continue
-        g = torch.Generator("cuda").manual_seed(a.seed + i)
-        im = sd(STYLE.format(p=prompt), negative_prompt=NEG, num_inference_steps=30, guidance_scale=6.0, generator=g,
-                width=1024, height=1024).images[0]
-        im.save(out / "images" / f"{name}.png")
-    print(f"images: {len(objs)} in {time.time() - t0:.0f}s", flush=True)
-    del sd
-    torch.cuda.empty_cache()
+    # 1. text -> K candidate images per object (SDXL base); skipped where the candidates already exist
+    todo = [r for r in cat.itertuples() if not (out / "cands" / f"{r.name}_{a.candidates - 1}.png").exists()]
+    if todo:
+        from diffusers import StableDiffusionXLPipeline
+        sd = StableDiffusionXLPipeline.from_pretrained("stabilityai/stable-diffusion-xl-base-1.0",
+                                                       torch_dtype=torch.float16, variant="fp16",
+                                                       use_safetensors=True).to("cuda")
+        sd.set_progress_bar_config(disable=True)
+        t0 = time.time()
+        for j, r in enumerate(todo):
+            g = torch.Generator("cuda").manual_seed(a.seed * 1000003 + zlib.crc32(r.name.encode()) % 100003)
+            ims = sd([STYLE.format(p=r.prompt)] * a.candidates, negative_prompt=[NEG] * a.candidates,
+                     num_inference_steps=30, guidance_scale=6.0, generator=g, width=1024, height=1024).images
+            for k, im in enumerate(ims):
+                im.save(out / "cands" / f"{r.name}_{k}.png")
+            if (j + 1) % 10 == 0:
+                print(f"images {j + 1}/{len(todo)} ({time.time() - t0:.0f}s)", flush=True)
+        del sd
+        torch.cuda.empty_cache()
 
-    # 2. image -> PBR asset (TRELLIS.2)
+    # 2. pick a single-object candidate (BiRefNet), then image -> PBR asset (TRELLIS.2)
     sys.path.insert(0, a.trellis)
-    import cv2
     import o_voxel
     from trellis2.pipelines import Trellis2ImageTo3DPipeline
     from trellis2.renderers import EnvMap
     from trellis2.utils import render_utils
-    # simple studio environment (bright sky, grey floor): the repo's example HDRI is a Git LFS pointer in a plain clone
-    el = np.linspace(1, -1, 256)[:, None, None]
+    el = np.linspace(1, -1, 256)[:, None, None]  # simple studio environment: bright sky, grey floor
     sky = np.clip(0.35 + 0.9 * np.clip(el, 0, 1) ** 0.5, 0, None) * np.ones((256, 512, 3))
     sky[el[:, 0, 0] < 0] = 0.25
     env = EnvMap(torch.tensor(sky.astype(np.float32), device="cuda"))
     pipe = Trellis2ImageTo3DPipeline.from_pretrained(a.pipeline)
     pipe.cuda()
+    rembg = pipe.rembg_model
     rows = []
-    for name, prompt, size_m, group in objs:
+    pq = out / f"objects_{tag}.parquet"
+    for r in cat.itertuples():
         ts = time.time()
+        row = {"name": r.name, "group": r.group, "prompt": r.prompt, "size_m": r.size_m}
         try:
-            mesh = pipe.run(Image.open(out / "images" / f"{name}.png"), seed=a.seed, pipeline_type=a.pipeline_type)[0]
-            mesh.simplify(16777216)
-            res = render_utils.render_video(mesh, envmap=env, resolution=512, num_frames=8, r=2, fov=40, verbose=False)
-            fr = render_utils.make_pbr_vis_frames(res, resolution=512)
-            Image.fromarray(np.concatenate([fr[j] for j in (0, 2, 4, 6)], 1)).save(out / "views" / f"{name}.jpg", quality=90)
-            glb = o_voxel.postprocess.to_glb(vertices=mesh.vertices, faces=mesh.faces, attr_volume=mesh.attrs,
-                                             coords=mesh.coords, attr_layout=mesh.layout, voxel_size=mesh.voxel_size,
-                                             aabb=[[-0.5, -0.5, -0.5], [0.5, 0.5, 0.5]], decimation_target=200000,
-                                             texture_size=2048, remesh=True, remesh_band=1, remesh_project=0,
-                                             verbose=False)
-            glb.export(out / "glb" / f"{name}.glb", extension_webp=False)
-            ok, err = True, ""
-        except Exception as e:  # noqa: BLE001 - keep going: one bad asset must not stop the pilot
-            ok, err = False, repr(e)[:300]
-            print(f"{name}: FAILED {err}", flush=True)
-        rows.append({"name": name, "prompt": prompt, "size_m": size_m, "group": group, "ok": ok, "error": err,
-                     "seconds": time.time() - ts})
-        print(f"{name}: {'ok' if ok else 'failed'} {time.time() - ts:.0f}s", flush=True)
-        pd.DataFrame(rows).to_parquet(out / "objects.parquet")
-        torch.cuda.empty_cache()
+            rembg.to("cuda")
+            cands = [rembg(Image.open(out / "cands" / f"{r.name}_{k}.png").convert("RGB"))
+                     for k in range(a.candidates)]
+            rembg.cpu()
+            k, stats = pick_candidate(cands, a.min_part, a.dominant)
+            for s in stats:  # small jpg previews of every candidate, single-object ones marked
+                im = Image.open(out / "cands" / f"{r.name}_{s['k']}.png").convert("RGB").resize((256, 256))
+                im.save(out / "cands" / f"{r.name}_{s['k']}.jpg", quality=80)
+            row.update({"n_single_cands": sum(s["single"] for s in stats),
+                        "n_dominant_cands": sum(s["dominant"] for s in stats), "chosen": -1 if k is None else k,
+                        "chosen_single": k is not None and stats[k]["single"]})
+            if k is None:
+                row.update({"status": "no_single_image", "error": ""})
+            else:
+                img = keep_main(cands[k], a.min_part)
+                img.save(out / "images" / f"{r.name}.png")
+                mesh = pipe.run(img, seed=a.seed, pipeline_type=a.pipeline_type, preprocess_image=True)[0]
+                mesh.simplify(16777216)
+                res = render_utils.render_video(mesh, envmap=env, resolution=512, num_frames=8, r=2, fov=40,
+                                                verbose=False)
+                fr = render_utils.make_pbr_vis_frames(res, resolution=512)
+                Image.fromarray(np.concatenate([fr[j][:512, :512] for j in (0, 2, 4, 6)], 1)).save(
+                    out / "views" / f"{r.name}.jpg", quality=88)
+                glb = o_voxel.postprocess.to_glb(
+                    vertices=mesh.vertices, faces=mesh.faces, attr_volume=mesh.attrs, coords=mesh.coords,
+                    attr_layout=mesh.layout, voxel_size=mesh.voxel_size, aabb=[[-0.5, -0.5, -0.5], [0.5, 0.5, 0.5]],
+                    decimation_target=200000, texture_size=2048, remesh=True, remesh_band=1, remesh_project=0,
+                    verbose=False)
+                glb.export(out / "glb" / f"{r.name}.glb", extension_webp=False)
+                n = mesh_parts(out / "glb" / f"{r.name}.glb", a.min_part)
+                row.update({"status": "ok" if n == 1 else "multi_part", "mesh_parts": n, "error": ""})
+        except Exception as e:  # noqa: BLE001 - one bad object must not stop the shard
+            row.update({"status": "error", "error": repr(e)[:300]})
+            torch.cuda.empty_cache()
+        row["seconds"] = time.time() - ts
+        rows.append(row)
+        print(f"{r.name}: {row['status']} ({row.get('n_single_cands', '?')}/{a.candidates} single) "
+              f"{row['seconds']:.0f}s", flush=True)
+        pd.DataFrame(rows).to_parquet(pq)
+    df = pd.DataFrame(rows)
+    print(df.status.value_counts().to_string(), flush=True)
 
-    # 3. contact sheet: SDXL image | four PBR views
+    # 3. contact sheet: chosen image | four PBR views (rows with a view only)
     lines = []
-    for r in rows:
-        im = np.asarray(Image.open(out / "images" / f"{r['name']}.png").convert("RGB").resize((512, 512)))
-        v = out / "views" / f"{r['name']}.jpg"
-        vv = np.asarray(Image.open(v).convert("RGB")) if v.exists() else np.zeros((512, 2048, 3), np.uint8)
-        vv = np.asarray(Image.fromarray(vv).resize((vv.shape[1] * 512 // vv.shape[0], 512)))
+    for r in df[df.status.isin(["ok", "multi_part"])].itertuples():
+        im = np.asarray(Image.open(out / "images" / f"{r.name}.png").convert("RGB").resize((256, 256)))
+        vv = np.asarray(Image.open(out / "views" / f"{r.name}.jpg").convert("RGB"))
+        vv = cv2.resize(vv, (vv.shape[1] * 256 // vv.shape[0], 256))
         line = np.concatenate([im, vv], 1)
-        cv2.putText(line, r["name"], (10, 40), cv2.FONT_HERSHEY_SIMPLEX, 1.2, (255, 0, 0), 3)
+        cv2.putText(line, f"{r.name} [{r.status}]", (6, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 0, 0), 1)
         lines.append(line)
-    sheet = np.concatenate(lines, 0)
-    Image.fromarray(sheet).resize((sheet.shape[1] // 2, sheet.shape[0] // 2)).save(out / "sheet.jpg", quality=88)
+    if lines:
+        Image.fromarray(np.concatenate(lines, 0)).save(out / f"sheet_{tag}.jpg", quality=85)
 
 
 if __name__ == "__main__":

@@ -1,8 +1,10 @@
-# TRELLIS.2 asset pilot (scripts/m2/trellis_assets.py) on a light GPU pod (default image: CUDA 12.4 devel, Ubuntu 22.04).
+# Generated object assets (scripts/m2/trellis_catalog.py -> trellis_assets.py) on a light GPU pod (CUDA 12.4 devel image).
 # The gated Hugging Face repos TRELLIS.2 points at are replaced: DINOv3 ViT-L/16 converted to transformers format from
 # the official checkpoint (staged on S3, see below),
 # background removal by BiRefNet (MIT) in place of RMBG-2.0. Text -> image by SDXL base (open).
-# Env: LIMIT, PTYPE (TRELLIS pipeline type), DST (S3 copy of the outputs, default s3://xray-hands/work/m2/trellis_pilot).
+# Env: CATALOG (full = trellis_catalog.py's look-alike groups, else the 20-object pilot list), SHARD / NSHARDS, CANDS
+# (SDXL images per object), LIMIT, PTYPE (TRELLIS pipeline type), DST (outputs, default s3://xray-hands/work/m2/trellis_v1;
+# objects already there are skipped, so a rerun resumes).
 set -ex
 W=/workspace
 export DEBIAN_FRONTEND=noninteractive
@@ -37,8 +39,12 @@ git clone -q --recursive https://github.com/JeffreyXiang/FlexGEMM.git /tmp/ext/F
 cp -r $W/TRELLIS.2/o-voxel /tmp/ext/o-voxel && python3 -m pip install -q /tmp/ext/o-voxel --no-build-isolation
 python3 -c 'import nvdiffrast.torch, o_voxel; print("extensions ok")'
 python3 -c "import sys; sys.path.insert(0, '$W/TRELLIS.2'); from trellis2.pipelines import Trellis2ImageTo3DPipeline as P; P.from_pretrained('$W/tr2_4b'); print('pipeline loads')"
-aws s3 sync --quiet ${DST:-s3://xray-hands/work/m2/trellis_pilot}/images $OUT/images || true  # reuse earlier SDXL images
 nvidia-smi --query-gpu=name,memory.total --format=csv
-python3 scripts/m2/trellis_assets.py --trellis $W/TRELLIS.2 --pipeline $W/tr2_4b --pipeline-type ${PTYPE:-1024_cascade} \
-  ${LIMIT:+--limit $LIMIT} --out $OUT 2> >(grep -v '%|' >&2)
-aws s3 sync --quiet $OUT ${DST:-s3://xray-hands/work/m2/trellis_pilot}
+D=${DST:-s3://xray-hands/work/m2/trellis_v1}; SH=${SHARD:-0}; NS=${NSHARDS:-1}
+CA=""; if [ "${CATALOG:-full}" = full ]; then python3 scripts/m2/trellis_catalog.py --out $W/catalog.csv; CA="--catalog $W/catalog.csv"; fi
+aws s3 ls $D/glb/ | awk '{print $4}' | sed 's/\.glb$//' > $W/done.txt || true  # resume: skip objects already built
+aws s3 sync --quiet $D/cands $OUT/cands --exclude '*.jpg' || true                # and reuse their SDXL candidates
+python3 scripts/m2/trellis_assets.py $CA --trellis $W/TRELLIS.2 --pipeline $W/tr2_4b --pipeline-type ${PTYPE:-1024_cascade} \
+  --candidates ${CANDS:-4} --shard $SH --n-shards $NS --done $W/done.txt ${LIMIT:+--limit $LIMIT} --out $OUT \
+  2> >(grep -v '%|' >&2)
+aws s3 sync --quiet $OUT $D

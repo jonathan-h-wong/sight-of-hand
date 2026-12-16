@@ -19,6 +19,8 @@ be merged.
 | head | `jobs/train_prompted_m2.sh` | frozen DINOv3 + prompted amodal head |
 | boxes, Stage 1/2 | `jobs/orchestrate_m2s12.sh` (`predict_boxes_m2.py`, `make_boxes_m2.py`) | deployed-head boxes → encode → Stage 1/2 |
 | eval | `jobs/orchestrate_m2eval.sh`, `camera_match.py` | DexYCB box test, top-down vs frontal split |
+| generated assets | `trellis_catalog.py` → `trellis_assets.py` (`jobs/trellis_assets.sh`) | text → SDXL image → TRELLIS.2 PBR GLB; 202 objects in 49 look-alike groups; single-object image selection + mesh-piece check → `s3://xray-hands/work/m2/trellis_v1/` |
+| sensor look | `sensor_aug.py` | blur, exposure / white balance, shot + read noise, tone curve, vignetting, resolution loss, JPEG |
 
 ## Infinigen rooms and DexYCB twins
 
@@ -74,6 +76,14 @@ Box IoU with INSID3 prompts on DexYCB box-test val (hand / object), top-down cam
   masks sharpen (hand mask IoU 0.52 -> 0.63, object 0.61 -> 0.64) but INSID3 alone with 1.5x padding still covers
   the amodal object box in 0.76 of frames (real head 0.90), so it does not replace the head; as head prompts it adds
   <= 0.025 object IoU and no coverage.
+- Generated assets (pilot, `figs/trellis_pilot_sheet.jpg`): from a clean single-object image TRELLIS.2 gives
+  convincing materials (glaze, wax, translucent plastic) and wrapped labels (garbled text); about 13 / 20 were usable.
+  Failures all came from the image, not TRELLIS: piles (bowls), pairs (cans, jars), extras (brush, batteries), open
+  packaging. `trellis_assets.py` now asks for one closed object, draws 4 candidates and keeps one whose background
+  removal shows one object (or one dominant object, extras cut away), and flags meshes that split into pieces. On
+  the pilot images the check rejects all 6 bad ones and keeps all 6 good ones tested. Touching look-alikes form one
+  component and pass the image check: the prompts are the guard there. The gated Hub weights TRELLIS.2 names are
+  replaced (DINOv3 converted from the official checkpoint, tested; BiRefNet for RMBG-2.0).
 - The real head was trained on the same 20 YCB objects, cameras and rooms as this val set, so its object score is
   partly in-distribution.
 - `figs/infinigen_twins_ceiling_eval.txt`: twinned DexYCB frames (real vs HDRI vs Infinigen twin).
