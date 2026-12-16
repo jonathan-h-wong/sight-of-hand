@@ -83,9 +83,8 @@ def main():
     mask = lambda p: np.asarray(Image.open(p)) > 127  # noqa: E731
     ref_cache = {}
 
-    def ref(cls, k):
+    def ref(cls, k, part):
         r = refs[refs.cls == cls].sort_values("shot").head(k)
-        part = "hand" if cls == "hand" else "obj"
         out_ = []
         for key in r.key:
             if (key, part) not in ref_cache:
@@ -97,13 +96,13 @@ def main():
     rows, nvis, t0 = [], {}, time.time()
     for i, q in enumerate(qs.itertuples()):
         img = load(d / "queries" / f"{q.key}.jpg")
-        for cls, part in (("hand", "hand"), (q.grasp_obj, "obj")):
+        for cls, part in ((getattr(q, "hand_cls", "hand"), "hand"), (q.grasp_obj, "obj")):  # hand_cls: per-dataset refs
             gm = mask(d / "queries" / f"{q.key}_{part}.png")
             ga = mask(d / "queries" / f"{q.key}_{part}_amodal.png")
             gb, gab = box_of(gm), box_of(ga)
             for k in shots:
                 ts = time.time()
-                for ri, rm in ref(cls, k):
+                for ri, rm in ref(cls, k, part):
                     model.set_reference(ri, rm)
                 model.set_target(img)
                 pm = model.segment()
@@ -114,7 +113,7 @@ def main():
                 b_all, b_cc = box_of(pm), box_of(cc)
                 inter, uni = (pm & gm).sum(), (pm | gm).sum()
                 rows.append({"key": q.key, "cls": cls, "part": part, "shots": k, "grasp_obj": q.grasp_obj,
-                             "side": q.side, "occ_bin": q.occ_bin, "hand_hidden": q.hand_hidden,
+                             "side": q.side, "dataset": getattr(q, "dataset_set", "dexycb"), "occ_bin": q.occ_bin, "hand_hidden": q.hand_hidden,
                              "obj_occluded_by_hand_frac": q.obj_occluded_by_hand_frac,
                              "gt_px": int(gm.sum()), "pred_px": int(pm.sum()), "empty": not pm.any(),
                              "mask_iou": float(inter / max(uni, 1)),

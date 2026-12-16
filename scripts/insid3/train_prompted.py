@@ -278,6 +278,7 @@ def main():
                     print(t.to_string(), flush=True)
         df = pd.concat(dfs)
         df.drop(columns=[c for c in df.columns if c.startswith("box")]).to_parquet(out / "eval_rows.parquet")
+        df.to_pickle(out / "eval_rows.pkl")  # with the predicted boxes (box error statistics)
         m = df[df.prompt == "insid3"].groupby(["head", "set", "part"])[["iou", "iou_t03", "cov12_t03", "cov15_t03",
                                                                         "ins_iou"]].mean().round(3)
         print("=== SUMMARY (INSID3 prompts)\n" + m.to_string(), flush=True)
