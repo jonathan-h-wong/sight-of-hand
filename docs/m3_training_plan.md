@@ -228,3 +228,24 @@ steps' worth of DexYCB. E1 is DexYCB only and cannot show what the other three s
 on HO3D / HOI4D / ARCTIC val frames with pair_s0 as the baseline.
 
 Spend: $136.67 -> $48.25 ($88.4: three training pods about $78, two eval pods about $10).
+
+### Held-out eval after chunk 1 (scripts/m3/jobs/eval_m3val.sh)
+
+Val frames of the three new sources (40 contact frames each drawn across val sequences; HO3D 31, HOI4D 37, ARCTIC 35
+after crop-record filtering), M3 val box tables (GT + jitter), same frames and boxes for every model. Medians:
+
+| set | part | chamfer M3 c1 / s0 20K | F@5 M3 c1 / s0 20K | contact F@5 M3 c1 / s0 20K | M3 lower chamfer than s0 20K |
+|---|---|---|---|---|---|
+| ARCTIC | hand | 4.03 / 5.48 | 0.72 / 0.58 | 0.40 / 0.30 | 74% |
+| ARCTIC | obj | 3.94 / 7.84 | 0.79 / 0.49 | 0.63 / 0.16 | 89% |
+| HOI4D | hand | 2.97 / 5.03 | 0.85 / 0.59 | 0.65 / 0.45 | 92% |
+| HOI4D | obj | 4.24 / 6.94 | 0.72 / 0.46 | 0.69 / 0.34 | 92% |
+| HO3D | hand | 3.75 / 3.59 | 0.74 / 0.73 | 0.68 / 0.67 | 39% |
+| HO3D | obj | 4.68 / 3.28 | 0.68 / 0.81 | 0.67 / 0.86 | 23% |
+
+pair_s0 at 10K is no better than at 20K on these sets (full table in the job outputs). Predicted penetration of
+the hand into the object is higher for M3 (median 3.4 mm on ARCTIC and HOI4D vs 0.2-0.9 mm), a cost to watch.
+- ARCTIC and HOI4D: M3 at 10K steps beats the finished DexYCB-only model by a wide margin. These are the sources
+  that differ from DexYCB (bimanual and articulated objects; egocentric, category-level objects).
+- HO3D: pair_s0 stays ahead, mostly on the object (YCB objects, as in DexYCB, where pair_s0 has seen about 3x more).
+- Spend: $48.25 -> $28.20 (three eval pods).
