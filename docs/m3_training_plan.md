@@ -210,3 +210,21 @@ encoded with (centre and scale spread within ~0.01 of the reference). The differ
 as failures. Far-miss crops hold the wrong content, so training on more of them would not teach the model to recover.
 Resampled triples: `s3://xray-hands/work/m3/deployed_boxes_v1/jitter_m3_deployed.json`, kept for a later re-encode
 if E1 with deployed boxes shows a gap.
+
+### Chunk 1 report (pair 10K, stage 2 hand/obj 5K each)
+
+Quick E1: 130 DexYCB val frames (shard 0/3 of E1, prep_v1 boxes, EMA weights), joined frame by frame with pair_s0.
+Medians; chamfer and contact error in the eval's units, lower is better; F-scores and IoU higher is better.
+
+| | stage 1 IoU hand / obj | chamfer hand / obj | F@5 hand / obj | contact F@5 hand / obj | penetration |
+|---|---|---|---|---|---|
+| pair_s0 at 10K (DexYCB only, step-matched) | 0.343 / 0.354 | 3.22 / 3.20 | 0.817 / 0.806 | 0.686 / 0.871 | 0.95 |
+| pair_s0 at 20K (finished) | 0.404 / 0.487 | 2.55 / 2.25 | 0.882 / 0.920 | 0.805 / 0.969 | 0.88 |
+| **M3 chunk 1 (10K)** | 0.283 / 0.274 | 3.80 / 3.74 | 0.741 / 0.740 | 0.600 / 0.734 | 1.11 |
+
+M3 beats step-matched pair_s0 on chamfer for 29% (hand) and 33% (object) of frames. DexYCB val loss tells the same
+story (hand t0.5: 0.076 vs 0.067). Expected in kind: DexYCB is 35% of the mixture, so 10K M3 steps hold about 3.5K
+steps' worth of DexYCB. E1 is DexYCB only and cannot show what the other three sources add; that needs the same eval
+on HO3D / HOI4D / ARCTIC val frames with pair_s0 as the baseline.
+
+Spend: $136.67 -> $48.25 ($88.4: three training pods about $78, two eval pods about $10).
