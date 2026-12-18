@@ -4,7 +4,7 @@
 # Chunks: resubmit the SAME job name with a larger STEPS (global step target); the run resumes from the checkpoints this
 # job synced to s3://xray-hands/work/b0/jobs/$JOB/out/ and the WSD schedule keeps its LR (constant until DECAY_START).
 # Env: SOURCES ("dexycb ho3d arctic hoi4d"), MIX (name=w,...), STEPS, DECAY_START / DECAY_STEPS (final chunk only),
-#      RUN_NAME, TRAIN_ARGS, SMOKE=1 (G2: 200 steps with a stop and resume at 100; nothing kept).
+#      INIT_HAND / INIT_OBJ (MODE=pair512: S3 LoRAs for the slots), SAVE_EVERY, RUN_NAME, TRAIN_ARGS, SMOKE=1 (G2: 200 steps with a stop and resume at 100; nothing kept).
 set -ex -o pipefail
 T=s3://xray-hands/train; WM=s3://xray-hands/work/m3; J=s3://xray-hands/work/b0/jobs/$JOB; Wd=/workspace
 SOURCES=${SOURCES:-"dexycb ho3d arctic hoi4d"}
@@ -53,8 +53,11 @@ elif [ "$MODE" = pair512 ]; then  # paired stage 2 (scripts/pair/train_pair_s2.p
   SUB=pair512
   A="--hand-data $HD --obj-data $OD --val-hand-data $HD --val-obj-data $OD --hand-geo $Wd/geo/hand_*crop_geo_*.parquet \
     --obj-geo $Wd/meta/*_obj_geo_*.parquet --meta $Wd/meta/*_meta_*.parquet --mix-weights $MIX $SCH"
-  CMD="python3 /root/code/scripts/pair/train_pair_s2.py $A --batch ${BATCH:-16} --batch-split ${BATCH_SPLIT:-8} \
-    --save-every 1000 --workers 12"
+  INIT=""  # INIT_HAND / INIT_OBJ: S3 URIs of single-part shape512 LoRAs to warm-start the slots
+  [ -n "${INIT_HAND:-}" ] && { aws s3 cp --quiet $INIT_HAND $Wd/init_hand.pt; INIT="$INIT --init-hand-lora $Wd/init_hand.pt"; }
+  [ -n "${INIT_OBJ:-}" ] && { aws s3 cp --quiet $INIT_OBJ $Wd/init_obj.pt; INIT="$INIT --init-obj-lora $Wd/init_obj.pt"; }
+  CMD="python3 /root/code/scripts/pair/train_pair_s2.py $A $INIT --batch ${BATCH:-16} --batch-split ${BATCH_SPLIT:-8} \
+    --save-every ${SAVE_EVERY:-1000} --workers 12"
 else
   SUB=shape512_$PART; D=$HD; [ "$PART" = obj ] && D=$OD
   CMD="python3 /root/code/scripts/b0/train_b0.py --stage shape512 --data $D --mix-weights $MIX $SCH \

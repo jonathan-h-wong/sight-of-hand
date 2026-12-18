@@ -287,6 +287,8 @@ def main():
     PS.inject(model, a.rank, a.alpha)
     nh = GL.load_slot(model, torch.load(a.init_hand_lora, map_location="cuda"), "hand") if a.init_hand_lora else 0
     no = GL.load_slot(model, torch.load(a.init_obj_lora, map_location="cuda"), "obj") if a.init_obj_lora else 0
+    if (a.init_hand_lora and not nh) or (a.init_obj_lora and not no):
+        raise SystemExit(f"init LoRA loaded no tensors (hand {nh}, obj {no})")
     GL.add_part_embedding(model)
     xb = PS.install(model, every=a.every, rank=a.xrank, scales=tuple(int(s) for s in a.scales.split(",")))
     print(f"slots: hand {nh} tensors from {a.init_hand_lora or 'scratch'}, obj {no} from {a.init_obj_lora or 'scratch'}; "
