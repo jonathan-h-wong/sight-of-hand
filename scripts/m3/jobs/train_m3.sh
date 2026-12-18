@@ -1,5 +1,6 @@
 # M3-real mixed training on a Pixal3D GPU pod (b0_gpu_bootstrap.sh), one chunk per submission (docs/m3_training_plan.md).
-# MODE=pair: paired stage 1 (scripts/pair/train_pair.py), MODE=s2 PART=hand|obj: stage 2 shape512 LoRA (train_b0.py).
+# MODE=pair: paired stage 1 (scripts/pair/train_pair.py), MODE=s2 PART=hand|obj: stage 2 shape512 LoRA (train_b0.py),
+# MODE=pair512: paired stage 2 (scripts/pair/train_pair_s2.py).
 # Chunks: resubmit the SAME job name with a larger STEPS (global step target); the run resumes from the checkpoints this
 # job synced to s3://xray-hands/work/b0/jobs/$JOB/out/ and the WSD schedule keeps its LR (constant until DECAY_START).
 # Env: SOURCES ("dexycb ho3d arctic hoi4d"), MIX (name=w,...), STEPS, DECAY_START / DECAY_STEPS (final chunk only),
@@ -48,6 +49,12 @@ if [ "$MODE" = pair ]; then
   A="--hand-data $HD --obj-data $OD --val-hand-data $HD --val-obj-data $OD --hand-geo $Wd/geo/hand_*crop_geo_*.parquet \
     --obj-geo $Wd/meta/*_obj_geo_*.parquet --meta $Wd/meta/*_meta_*.parquet --mix-weights $MIX $SCH"
   CMD="python3 /root/code/scripts/pair/train_pair.py $A --batch-split ${BATCH_SPLIT:-4} --lr-adapter 1e-3 --workers 12"
+elif [ "$MODE" = pair512 ]; then  # paired stage 2 (scripts/pair/train_pair_s2.py): batch counts pairs
+  SUB=pair512
+  A="--hand-data $HD --obj-data $OD --val-hand-data $HD --val-obj-data $OD --hand-geo $Wd/geo/hand_*crop_geo_*.parquet \
+    --obj-geo $Wd/meta/*_obj_geo_*.parquet --meta $Wd/meta/*_meta_*.parquet --mix-weights $MIX $SCH"
+  CMD="python3 /root/code/scripts/pair/train_pair_s2.py $A --batch ${BATCH:-16} --batch-split ${BATCH_SPLIT:-8} \
+    --save-every 1000 --workers 12"
 else
   SUB=shape512_$PART; D=$HD; [ "$PART" = obj ] && D=$OD
   CMD="python3 /root/code/scripts/b0/train_b0.py --stage shape512 --data $D --mix-weights $MIX $SCH \
@@ -56,10 +63,10 @@ fi
 cd $PX
 if [ -n "${SMOKE:-}" ]; then  # G2: 100 steps, stop, resume to 200 (checkpoint every 50), schedule + mixture logged
   $CMD --out $OUT/$SUB --steps 100 --save-every 50 --log-every 10 --run-name ${RUN_NAME:-m3_smoke_$SUB} \
-    $( [ "$MODE" = pair ] && echo "--val-every 50" ) ${TRAIN_ARGS:-}
+    $( [ "$MODE" != s2 ] && echo "--val-every 50" ) ${TRAIN_ARGS:-}
   ls $OUT/$SUB/ckpts
   $CMD --out $OUT/$SUB --steps 200 --save-every 50 --log-every 10 --resume --run-name ${RUN_NAME:-m3_smoke_$SUB} \
-    $( [ "$MODE" = pair ] && echo "--val-every 50" ) ${TRAIN_ARGS:-} 2>&1 | tee $OUT/${SUB}_resume.log
+    $( [ "$MODE" != s2 ] && echo "--val-every 50" ) ${TRAIN_ARGS:-} 2>&1 | tee $OUT/${SUB}_resume.log
   grep -q "Loading checkpoint from step 100... Done" $OUT/${SUB}_resume.log || { echo "G2 FAIL: no resume from step 100"; exit 1; }
   grep -q "Step: 200/200" $OUT/${SUB}_resume.log || { echo "G2 FAIL: resumed run did not reach 200"; exit 1; }
   exit 0
