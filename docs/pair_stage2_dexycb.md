@@ -1,0 +1,53 @@
+# Paired stage 2 on DexYCB (1K-step pilot)
+
+Branch `claude/pair-stage2`. Code: `sight_of_hand/pair/sparse.py`, `scripts/pair/train_pair_s2.py`,
+`eval_pair.py --pair-512`, job `scripts/pair/jobs/eval_s2_dex.sh`.
+
+## Model
+- One stage 2 network (shape512) runs the hand and object of a frame in one batch.
+- Per-token LoRA slots: each token uses the hand or object adapter, so per-part LoRAs load into it unchanged.
+- Cross-part exchange after blocks 3, 7, ..., 27: each token reads the partner part's features at its own camera-space
+  position. It reads at 3 pooled scales (1, 3, 5 cells) with an occupancy channel. Zero-init up-projection;
+  gated off for CFG-dropped pairs and 10% of pairs (p-xoff).
+- Unguided CFG pass at sampling runs with the exchange off.
+
+## Run
+- `pair512_dex`: DexYCB only, batch 16 pairs (16 samples per part per step, same as the per-part runs), lr 2e-4 adapters
+  and 1e-3 for new parts, WSD. It started from fresh LoRAs, not the per-part ones.
+- Speed about 410 steps/h on an H100, i.e. about 1.35x slower per sample than per-part. Stopped at 1K steps for budget.
+- Held-out velocity MSE at step 1000, exchange on vs off: identical to 3 decimals at every t
+  (e.g. hand t0.5 0.2584 / 0.2582). The exchange weights did move (up-projection norms about 6.5 each);
+  only tokens within about 2 cells of the partner get any signal, so the token-mean loss cannot show it.
+
+## E1 quick (130 frames, stage 1 = pair_s0 20K for every row; medians)
+
+| stage 2 | chamfer hand | chamfer obj | F@5 hand | F@5 obj | contact F@5 hand | contact F@5 obj | contact err mm | pen mm |
+|---|---|---|---|---|---|---|---|---|
+| paired 1K | 2.613 | 2.240 | 0.879 | 0.927 | 0.799 | 0.972 | 3.145 | 0.982 |
+| paired 1K, exchange off | 2.619 | 2.235 | 0.880 | 0.926 | 0.794 | 0.974 | 3.165 | 1.052 |
+| per-part 1K | 2.560 | 2.275 | 0.882 | 0.919 | 0.801 | 0.981 | 3.126 | 0.973 |
+| per-part 3K | 2.550 | 2.253 | 0.882 | 0.920 | 0.805 | 0.969 | 3.128 | 0.879 |
+
+Per-frame chamfer win rates for paired 1K:
+- Against exchange off: hand 44%, obj 50%.
+- Against per-part 1K: hand 19%, obj 45%.
+- Against per-part 3K: hand 22%, obj 42%.
+
+## Reading
+- **The exchange does nothing measurable at 1K.** On vs off differ by <=0.02 mm chamfer and coin-flip win rates.
+  Penetration is 0.98 vs 1.05 mm and contact error 3.15 vs 3.17 mm, both within noise on 130 frames.
+- **Paired is slightly worse on the hand than per-part.** The median gap is about +0.05 mm chamfer and it is consistent
+  (per-part wins 81% of frames). The object is level.
+  - The gap is not from the exchange, since turning it off does not close it.
+  - Likely causes:
+    - The shared part embedding on the timestep modulation, trained at lr 1e-3.
+    - Pair-only sampling (24.6K pairs vs 27.8K hand instances).
+    - The WSD schedule vs the per-part run's schedule.
+- **Stage 2 saturates early on DexYCB:** per-part 1K and 3K are within 0.03 mm. More steps alone are unlikely to change the picture.
+
+## If continued
+- Warm-start the slots from the per-part 3K LoRAs, freeze or drop the part embedding, and train only the exchange.
+  This isolates whether cross-part reads help at all.
+- Add a loss weighted toward tokens near the partner (contact band), so the exchange gets a gradient signal
+  that is not diluted by the far tokens.
+- Profile the 1.35x per-sample slowdown (dense grid scatter + pooling per exchange block) before any M3-scale run.
