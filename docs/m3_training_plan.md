@@ -249,3 +249,39 @@ the hand into the object is higher for M3 (median 3.4 mm on ARCTIC and HOI4D vs 
   that differ from DexYCB (bimanual and articulated objects; egocentric, category-level objects).
 - HO3D: pair_s0 stays ahead, mostly on the object (YCB objects, as in DexYCB, where pair_s0 has seen about 3x more).
 - Spend: $48.25 -> $28.20 (three eval pods).
+
+### Chunk 2 report (pair 10K -> 20K, stage 2 5K -> 10K each)
+
+E1 quick (DexYCB, 130 frames, GT + jitter boxes, medians; hand / object):
+
+| model | ss IoU | chamfer | F@5 | contact F@5 | hand contact err mm | pen mm |
+|---|---|---|---|---|---|---|
+| M3 chunk 1 (10K) | 0.283 / 0.274 | 3.80 / 3.74 | 0.741 / 0.740 | 0.600 / 0.734 | 4.34 | 1.11 |
+| **M3 chunk 2 (20K)** | 0.302 / 0.308 | 3.60 / 3.45 | 0.768 / 0.783 | 0.666 / 0.820 | 4.24 | 1.11 |
+| pair_s0 10K | 0.343 / 0.354 | 3.22 / 3.20 | 0.817 / 0.806 | 0.686 / 0.871 | 3.75 | 0.95 |
+| pair_s0 20K | 0.404 / 0.487 | 2.55 / 2.25 | 0.882 / 0.920 | 0.805 / 0.969 | 3.13 | 0.88 |
+
+M3 c2 has lower chamfer than c1 in 58% / 53% of frames, than s0 20K in 14% / 18%. On DexYCB it still trails
+s0 at 10K: 20K M3 steps hold about 7K steps' worth of DexYCB.
+
+Held-out (same frames and boxes as the chunk 1 eval; medians, hand / object):
+
+| set | model | chamfer | F@5 | contact F@5 | hand contact err mm | pen mm |
+|---|---|---|---|---|---|---|
+| ARCTIC | M3 c2 | 4.27 / 4.00 | 0.72 / 0.74 | 0.50 / 0.67 | 5.47 | 1.25 |
+| ARCTIC | M3 c1 | 4.03 / 3.94 | 0.72 / 0.79 | 0.40 / 0.63 | 5.17 | 3.37 |
+| ARCTIC | s0 20K | 5.48 / 7.84 | 0.58 / 0.49 | 0.30 / 0.16 | 8.12 | 0.92 |
+| HOI4D | M3 c2 | 2.94 / 3.51 | 0.85 / 0.77 | 0.66 / 0.71 | 3.90 | 2.50 |
+| HOI4D | M3 c1 | 2.97 / 4.24 | 0.85 / 0.72 | 0.65 / 0.69 | 3.79 | 3.37 |
+| HOI4D | s0 20K | 5.03 / 6.94 | 0.59 / 0.46 | 0.45 / 0.34 | 5.86 | 0.18 |
+| HO3D | M3 c2 | 3.63 / 3.78 | 0.77 / 0.70 | 0.64 / 0.81 | 4.77 | 1.74 |
+| HO3D | M3 c1 | 3.75 / 4.68 | 0.74 / 0.68 | 0.68 / 0.67 | 4.45 | 1.58 |
+| HO3D | s0 20K | 3.59 / 3.28 | 0.73 / 0.81 | 0.67 / 0.86 | 4.33 | 1.59 |
+
+M3 c2 lower chamfer than s0 20K: ARCTIC 83% / 89%, HOI4D 95% / 86%, HO3D 45% / 32%. Than M3 c1: 59-66% (hand),
+46-52% (object).
+- Penetration fell on ARCTIC (3.4 -> 1.3 mm) and HOI4D (3.4 -> 2.5 mm) with contact F@5 held or up, so the
+  chunk 1 excess was partly undertraining. HOI4D is still well above GT (about 1 mm).
+- HO3D object: chamfer 4.68 -> 3.78, closing on s0 (3.28).
+- Gains from chunk 1 to 2 are steady but modest; the medians move less than the win rates suggest on objects.
+- Spend: $221.22 -> $125.81 ($95.4: three training pods, two eval pods).
