@@ -34,6 +34,13 @@ Per-frame chamfer win rates for paired 1K:
 - Against per-part 3K: hand 22%, obj 42%.
 
 ## Reading
+- **The per-part baseline is not step-matched; it is far ahead.** The job logs show the following:
+  - hbox15_512 and c1box_512 are fine-tunes (3K steps, batch 16) of the C1 stage 2 LoRAs. Those C1 LoRAs were trained
+    8K steps (batch 16) first, so "per-part 1K" has 9K steps behind it.
+  - The paired model started from zero LoRA at step 0. Paired 1K is therefore within 0.05 mm of LoRAs with 9x the
+    training.
+  - For stage 1, pair_s0 ran 20K steps at 8 pairs from scratch (adapter LR 1e-3). That equals the two per-part
+    retrains combined (hbox15_ss64 and c1box_ss64: 10K each at batch 8), which also started from C1 LoRAs.
 - **The exchange does nothing measurable at 1K.** On vs off differ by <=0.02 mm chamfer and coin-flip win rates.
   Penetration is 0.98 vs 1.05 mm and contact error 3.15 vs 3.17 mm, both within noise on 130 frames.
 - **Paired is slightly worse on the hand than per-part.** The median gap is about +0.05 mm chamfer and it is consistent
@@ -51,7 +58,9 @@ Per-frame chamfer win rates for paired 1K:
   - The EMA (0.999) at step 1000 still holds about 37% of the zero init, which damps the zero-init exchange further.
 
 ## If continued
-- First, the stage 1 matched recipe: 8 pairs per step, 6K steps, warmup then decay to 0, same LRs; eval at 6K.
+- Cheapest fair test: init the slots from hbox15_512 / c1box_512 (they load unchanged) and train 2-3K steps, so
+  the only difference from per-part is the joint training and exchange.
+- Full stage 1 matched recipe: 8 pairs per step, 6K steps, warmup then decay to 0, same LRs; eval at 6K.
 - Warm-start the slots from the per-part 3K LoRAs, freeze or drop the part embedding, and train only the exchange.
   This isolates whether cross-part reads help at all.
 - Add a loss weighted toward tokens near the partner (contact band), so the exchange gets a gradient signal
