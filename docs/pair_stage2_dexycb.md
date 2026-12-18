@@ -43,9 +43,15 @@ Per-frame chamfer win rates for paired 1K:
     - The shared part embedding on the timestep modulation, trained at lr 1e-3.
     - Pair-only sampling (24.6K pairs vs 27.8K hand instances).
     - The WSD schedule vs the per-part run's schedule.
-- **Stage 2 saturates early on DexYCB:** per-part 1K and 3K are within 0.03 mm. More steps alone are unlikely to change the picture.
+- **This pilot does not follow the stage 1 pair recipe**, so it shows "no gain early", not "no gain".
+  - pair_s0 (stage 1) ran 20K steps at 8 pairs, matching the hand + object LoRA steps combined (2 x 10K).
+  - That recipe here would be 6K steps (2 x 3K) with a decayed schedule. This run stopped at 1K steps
+    (16 pairs/step), undecayed, about 1/6 of the iterations.
+  - In stage 1, most of the pair gain came late: hand chamfer was 3.22 at 10K and 2.55 at 20K.
+  - The EMA (0.999) at step 1000 still holds about 37% of the zero init, which damps the zero-init exchange further.
 
 ## If continued
+- First, the stage 1 matched recipe: 8 pairs per step, 6K steps, warmup then decay to 0, same LRs; eval at 6K.
 - Warm-start the slots from the per-part 3K LoRAs, freeze or drop the part embedding, and train only the exchange.
   This isolates whether cross-part reads help at all.
 - Add a loss weighted toward tokens near the partner (contact band), so the exchange gets a gradient signal
