@@ -51,12 +51,12 @@ def lat_keys(root, split):
     return {p.parent.name: p for p in d.glob("*/view00.npz")}
 
 
-def load_split(a, split, geo_h, geo_o, limit=0):
-    kh, ko = lat_keys(a.hand_root, split), lat_keys(a.obj_root, split)
+def load_split(hand_root, obj_root, split, geo_h, geo_o, limit=0, tag=""):
+    kh, ko = lat_keys(hand_root, split), lat_keys(obj_root, split)
     keys = sorted(k for k in kh if k in ko and k in geo_h and k in geo_o)
     if limit:
         keys = keys[:limit]
-    print(f"{split}: hand {len(kh)} obj {len(ko)} latents, {len(keys)} pairs with both crops' records", flush=True)
+    print(f"{tag}{split}: hand {len(kh)} obj {len(ko)} latents, {len(keys)} pairs with both crops' records", flush=True)
 
     def one(k):
         return (np.load(kh[k])["z"].astype(np.float16), np.load(ko[k])["z"].astype(np.float16))
@@ -71,6 +71,12 @@ def load_split(a, split, geo_h, geo_o, limit=0):
     Lo = torch.tensor([geo_o[k][2] for k in keys])
     y = torch.tensor([math.log(geo_o[k][1] / geo_h[k][1]) for k in keys])
     return {"keys": keys, "zh": zh, "zo": zo, "Rh": Rh, "Ro": Ro, "Lh": Lh, "Lo": Lo, "y": y}
+
+
+def cat_splits(Ds):
+    out = {k: torch.cat([D[k] for D in Ds]) for k in ("zh", "zo", "Rh", "Ro", "Lh", "Lo", "y")}
+    out["keys"] = [k for D in Ds for k in D["keys"]]
+    return out
 
 
 def batch_of(D, idx, dev):
@@ -99,10 +105,13 @@ def evaluate(model, D, dev, y_ref, bs=128):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--hand-root", required=True)
+    ap.add_argument("--hand-root", required=True, help="comma-separated, one per source")
     ap.add_argument("--obj-root", required=True)
-    ap.add_argument("--hand-geo", required=True, help="glob of the hand encoding's crop_geo_*.parquet")
+    ap.add_argument("--hand-geo", required=True, help="glob of the hand encoding's crop_geo_*.parquet (comma-separated)")
     ap.add_argument("--obj-geo", required=True)
+    ap.add_argument("--names", default="", help="comma-separated source names (val metrics per source)")
+    ap.add_argument("--weights", default="", help="comma-separated sampling weights per source (default: by size)")
+    ap.add_argument("--select", default="", help="source whose val err_med picks the best checkpoint (default: mean)")
     ap.add_argument("--steps", type=int, default=20000)
     ap.add_argument("--batch", type=int, default=64)
     ap.add_argument("--lr", type=float, default=3e-4)
@@ -120,21 +129,30 @@ def main():
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     dev = "cuda" if torch.cuda.is_available() else "cpu"
-    geo_h, geo_o = geo_table(a.hand_geo), geo_table(a.obj_geo)
-    tr = load_split(a, "train", geo_h, geo_o, a.limit)
-    va = load_split(a, "val", geo_h, geo_o, a.limit // 5 if a.limit else 0)
+    srcs = list(zip(*(x.split(",") for x in (a.hand_root, a.obj_root, a.hand_geo, a.obj_geo))))
+    names = a.names.split(",") if a.names else [f"s{i}" for i in range(len(srcs))]
+    trs, vas = [], {}
+    for nm, (hr, orr, hg, og) in zip(names, srcs):
+        geo_h, geo_o = geo_table(hg), geo_table(og)
+        trs.append(load_split(hr, orr, "train", geo_h, geo_o, a.limit, f"[{nm}] "))
+        vas[nm] = load_split(hr, orr, "val", geo_h, geo_o, a.limit // 5 if a.limit else 0, f"[{nm}] ")
+    sizes = torch.tensor([float(len(t["y"])) for t in trs])
+    w = torch.tensor([float(x) for x in a.weights.split(",")]) if a.weights else sizes
+    p_row = torch.cat([torch.full((len(t["y"]),), float(wi) / len(t["y"])) for t, wi in zip(trs, w)])
+    tr = cat_splits(trs)
     y_ref = float(tr["y"].median())
-    print(f"log rho train: median {y_ref:.4f} sd {float(tr['y'].std()):.4f}; val sd {float(va['y'].std()):.4f}", flush=True)
+    print(f"log rho train: median {y_ref:.4f} sd {float(tr['y'].std()):.4f}; "
+          + "; ".join(f"{nm} val n {len(v['y'])} sd {float(v['y'].std()):.4f}" for nm, v in vas.items()), flush=True)
     model = RhoHead(dim=a.dim, depth=a.depth).to(dev)
     print(f"{sum(p.numel() for p in model.parameters()) / 1e6:.2f}M parameters", flush=True)
     opt = torch.optim.AdamW(model.parameters(), lr=a.lr, weight_decay=a.wd)
     sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda s: min(1.0, (s + 1) / a.warmup) * 0.5 *
                                               (1 + math.cos(math.pi * min(1.0, s / a.steps))))
     log = open(out / "log.jsonl", "a")
-    n, t0, best = len(tr["y"]), time.time(), None
+    t0, best = time.time(), None
     run = []
     for step in range(1, a.steps + 1):
-        b = batch_of(tr, torch.randint(0, n, (a.batch,)), dev)
+        b = batch_of(tr, torch.multinomial(p_row, a.batch, replacement=True), dev)
         zh, zo = b["zh"].float(), b["zo"].float()
         th = torch.rand(a.batch, 1, 1, 1, 1, device=dev) * a.noise_max
         to = torch.rand(a.batch, 1, 1, 1, 1, device=dev) * a.noise_max
@@ -154,16 +172,21 @@ def main():
                   f"lr {sched.get_last_lr()[0]:.2e} {time.time() - t0:.0f}s", flush=True)
             run = []
         if step % a.val_every == 0 or step == a.steps:
-            m, mu_v, ls_v = evaluate(model, va, dev, y_ref)
-            m["step"] = step
+            m, preds = {"step": step}, []
+            for nm, va in vas.items():
+                mv, mu_v, ls_v = evaluate(model, va, dev, y_ref)
+                m.update({f"{nm}/{k}": v for k, v in mv.items()})
+                preds.append(pd.DataFrame({"source": nm, "key": va["keys"], "y": va["y"].numpy(), "mu": mu_v.numpy(),
+                                           "log_sigma": ls_v.numpy()}))
+            sel = m[f"{a.select}/err_med"] if a.select else float(np.mean([m[f"{nm}/err_med"] for nm in vas]))
+            m["select"] = sel
             print("val " + json.dumps({k: round(v, 4) for k, v in m.items()}), flush=True)
             log.write(json.dumps(m) + "\n")
             log.flush()
-            if best is None or m["err_med"] < best:
-                best = m["err_med"]
+            if best is None or sel < best:
+                best = sel
                 torch.save({"model": model.state_dict(), "args": vars(a), "val": m}, out / "rho_head.pt")
-                pd.DataFrame({"key": va["keys"], "y": va["y"].numpy(), "mu": mu_v.numpy(), "log_sigma": ls_v.numpy()}
-                             ).to_parquet(out / "val_pred.parquet")
+                pd.concat(preds).to_parquet(out / "val_pred.parquet")
     torch.save({"model": model.state_dict(), "args": vars(a), "val": m}, out / "rho_head_last.pt")
 
 
