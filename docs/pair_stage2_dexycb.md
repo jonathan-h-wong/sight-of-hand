@@ -66,3 +66,33 @@ Per-frame chamfer win rates for paired 1K:
 - Add a loss weighted toward tokens near the partner (contact band), so the exchange gets a gradient signal
   that is not diluted by the far tokens.
 - Profile the 1.35x per-sample slowdown (dense grid scatter + pooling per exchange block) before any M3-scale run.
+
+## Warm-start test (pair512_dexw)
+
+Slots initialised from the finished per-part LoRAs (hbox15_512, c1box_512 final EMA), then 2K steps at 16 pairs
+(constant LR for 1K, linear decay to 0 over the last 1K), same LRs as above. Eval as above (130 frames, stage 1 = pair_s0 20K).
+Held-out velocity MSE: hand improves slightly (t0.8 0.106 -> 0.100), object flat, exchange on = off throughout.
+
+| stage 2 | chamfer hand | chamfer obj | F@5 hand | F@5 obj | contact F@5 hand | contact F@5 obj | contact err mm | pen mm |
+|---|---|---|---|---|---|---|---|---|
+| paired warm 2K | 2.550 | 2.283 | 0.882 | 0.923 | 0.803 | 0.978 | 3.134 | 0.907 |
+| paired warm 2K, exchange off | 2.550 | 2.280 | 0.883 | 0.922 | 0.804 | 0.978 | 3.132 | 0.981 |
+| per-part 3K | 2.550 | 2.253 | 0.882 | 0.920 | 0.805 | 0.969 | 3.128 | 0.879 |
+
+Per-frame chamfer win rates for paired warm 2K:
+- Against exchange off: hand 47%, obj 51%.
+- Against per-part: hand 45%, obj 55%.
+
+Penetration, exchange on minus off, per frame (bootstrap 95% CI of the mean):
+- Warm 2K: -0.003 mm [-0.11, 0.10].
+- Scratch 1K: -0.045 mm [-0.15, 0.08].
+
+**Verdict: a tie.** Joint training with the exchange neither helps nor hurts any metric. The exchange is not used:
+same-weight on/off rows are identical within noise. Per the agreed rule (proceed to the full from-scratch M3 recipe only
+if paired beats per-part on chamfer/F), the M3 paired stage 2 run is not started.
+
+Why stage 2 may not benefit where stage 1 did:
+- Stage 2 refines shape inside cells that stage 1 already placed in a shared camera frame. The relative placement and
+  contact layout, which the exchange can inform, are fixed by then.
+- Each part's image conditioning (projected pixel features) already shows the other part where they touch.
+- The contact band is a small share of tokens and of the loss. A contact-weighted loss is the one untested lever left.
