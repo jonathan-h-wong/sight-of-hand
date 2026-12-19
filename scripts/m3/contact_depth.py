@@ -41,6 +41,49 @@ def sweep(hp, op, on, grid, near):
     return pd.DataFrame(out, columns=["rho", "pen", "gap", "n_in"])
 
 
+def solid(points, lo, shape, vox):
+    """Surface points -> filled occupancy on a fixed grid (surface dilated one voxel to close holes, then 3D hole
+    filling): needs no consistent normals (the decoded meshes are open, double-walled shells)."""
+    from scipy.ndimage import binary_dilation, binary_fill_holes
+    g = np.zeros(shape, bool)
+    ij = np.floor((points - lo) / vox).astype(int)
+    ok = np.all((ij >= 0) & (ij < np.array(shape)), 1)
+    g[tuple(ij[ok].T)] = True
+    surf = binary_dilation(g)
+    return binary_fill_holes(surf), surf
+
+
+def sweep_vox(hp, op, grid, vox=0.002):
+    """Overlap volume (mm^3) and contact area (hand surface voxels next to object surface voxels) per rho."""
+    from scipy.ndimage import binary_dilation
+    allp = np.r_[hp, op * grid.min(), op * grid.max()]
+    lo = allp.min(0) - 4 * vox
+    shape = tuple(np.ceil((allp.max(0) + 4 * vox - lo) / vox).astype(int))
+    hs, hsurf = solid(hp, lo, shape, vox)
+    hvol = hs.sum()
+    out = []
+    for rho in grid:
+        os_, osurf = solid(op * rho, lo, shape, vox)
+        ov = (hs & os_).sum()
+        ct = (hsurf & binary_dilation(osurf)).sum()
+        out.append((rho, ov * vox ** 3 * 1e9, int(ct), ov / max(1, min(hvol, os_.sum()))))
+    return pd.DataFrame(out, columns=["rho", "overlap_mm3", "contact_vox", "overlap_frac"])
+
+
+def solutions_vox(sw, max_frac):
+    """Contact solutions: on each side of the most-overlapping rho, the rho nearest it whose overlap fraction is
+    under max_frac and whose contact is positive (first touch from in front / from behind)."""
+    f = sw.overlap_frac.values
+    k0 = int(np.argmax(f))
+    sol = []
+    for rng in (range(k0, -1, -1), range(k0, len(f))):
+        for k in rng:
+            if f[k] <= max_frac and sw.contact_vox.values[k] > 0:
+                sol.append(float(sw.rho.values[k]))
+                break
+    return sol
+
+
 def solutions(sw, touch):
     c = np.maximum(sw.pen.values, sw.gap.values)
     sw["cost"] = c
@@ -61,6 +104,8 @@ def main():
     ap.add_argument("--near", type=float, default=0.02)
     ap.add_argument("--touch", type=float, default=0.004, help="cost below this (m) counts as touching")
     ap.add_argument("--n", type=int, default=6000)
+    ap.add_argument("--vox", type=float, default=0.002, help="volumetric mode voxel (m); 0 = signed-normal mode")
+    ap.add_argument("--max-frac", type=float, default=0.03, help="overlap fraction (of the smaller solid) allowed")
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
     grid = np.arange(a.lo, a.hi + 1e-9, a.step)
@@ -96,12 +141,26 @@ def main():
                 prior.setdefault(k, float(v))
     rows = []
     for n, (k, (hv, hf), (ov, of_), rgt) in enumerate(jobs):
-        hp, _ = samples(hv, hf, a.n, 0)
-        op, on = samples(ov, of_, 4 * a.n, 1)
-        sol, sw = solutions(sweep(hp, op, on, grid, a.near), a.touch)
+        if a.vox:
+            hp, _ = samples(hv, hf, 20 * a.n, 0)
+            op, _ = samples(ov, of_, 20 * a.n, 1)
+            sw = sweep_vox(hp, op, np.arange(a.lo, a.hi + 1e-9, 0.02), a.vox)  # coarse, then refine each side
+            sol = []
+            for j, s0 in enumerate(solutions_vox(sw, a.max_frac)):
+                fine = sweep_vox(hp, op, np.arange(s0 - 0.02, s0 + 0.02 + 1e-9, a.step), a.vox)
+                okf = (fine.overlap_frac <= a.max_frac) & (fine.contact_vox > 0)
+                if okf.any():  # front side (first solution): the largest rho still clear; back side: the smallest
+                    sol.append(float(fine.rho[okf].max() if j == 0 else fine.rho[okf].min()))
+                else:
+                    sol.append(s0)
+            sw["cost"] = sw.overlap_frac
+        else:
+            hp, _ = samples(hv, hf, a.n, 0)
+            op, on = samples(ov, of_, 4 * a.n, 1)
+            sol, sw = solutions(sweep(hp, op, on, grid, a.near), a.touch)
         pr = prior.get(k, 1.0)
         r = {"key": k, "rho_gt": rgt, "prior": pr, "n_sol": len(sol), "sols": str(np.round(sol, 4).tolist()),
-             "min_cost_mm": float(sw.cost.min() * 1000)}
+             "min_cost": float(sw.cost.min()), "max_overlap_frac": float(sw.cost.max())}
         if sol:
             r["rho_contact"] = float(min(sol, key=lambda s: abs(s - pr)))
             r["rho_contact_oracle"] = float(min(sol, key=lambda s: abs(s - rgt)))
