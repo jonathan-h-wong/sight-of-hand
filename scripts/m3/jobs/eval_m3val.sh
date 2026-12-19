@@ -3,6 +3,8 @@
 # Boxes: the M3 val box tables (GT + DexYCB v2 jitter, boxes_<ds>_v1/meta_val.parquet), object crop records
 # (obj_geo_val.parquet), oracle depth and matte, as E1. Same frames and boxes for every model.
 # Env: PAIR, LORA_512_HAND, LORA_512_OBJ (S3), ROW, SETS (default "ho3d hoi4d arctic"), EVAL_ARGS.
+# OBJ_DEPTHS (e.g. "hand union"): one run per object-depth mode (eval_pair --obj-depth), rows <ROW>_<mode>,
+#   out eval_<ds>_<mode>; unset = the oracle depth as before.
 #   bash scripts/runpod/b0_submit.sh JOB scripts/m3/jobs/eval_m3val.sh GPU 14400 150 ROW=... PAIR=... LORA_512_*=...
 set -ex
 W=/workspace; E=s3://xray-hands/work/m3/eval_m3val_v1
@@ -14,8 +16,11 @@ for ds in ${SETS:-ho3d hoi4d arctic}; do
   aws s3 cp --quiet $B/meta_val.parquet $W/$ds/meta_val.parquet
   aws s3 cp --quiet $B/obj_geo_val.parquet $W/$ds/obj_geo_val.parquet
   aws s3 cp --quiet $E/keys_$ds.txt $W/$ds/keys.txt
-  python3 /root/code/scripts/pair/eval_pair.py --meta $W/$ds/meta_val.parquet --obj-geo $W/$ds/obj_geo_val.parquet \
-    --keys $W/$ds/keys.txt --prefix train/m3_${ds}_v1 --pair $W/lora/PAIR.pt \
-    --lora-512-hand $W/lora/LORA_512_HAND.pt --lora-512-obj $W/lora/LORA_512_OBJ.pt \
-    --row ${ROW:-pair} --out $OUT/eval_$ds ${EVAL_ARGS:-}
+  for dm in ${OBJ_DEPTHS:-gt}; do
+    if [ "$dm" = gt ]; then R=${ROW:-pair}; O=$OUT/eval_$ds; else R=${ROW:-pair}_$dm; O=$OUT/eval_${ds}_$dm; fi
+    python3 /root/code/scripts/pair/eval_pair.py --meta $W/$ds/meta_val.parquet --obj-geo $W/$ds/obj_geo_val.parquet \
+      --keys $W/$ds/keys.txt --prefix train/m3_${ds}_v1 --pair $W/lora/PAIR.pt \
+      --lora-512-hand $W/lora/LORA_512_HAND.pt --lora-512-obj $W/lora/LORA_512_OBJ.pt \
+      --row $R --out $O --obj-depth $dm ${EVAL_ARGS:-}
+  done
 done
