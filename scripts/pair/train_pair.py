@@ -160,7 +160,7 @@ class PairDataset(torch.utils.data.Dataset):
                              pr_L=torch.tensor(L), pr_box=torch.tensor(self.boxes[key][part], dtype=torch.float32),
                              pr_amodal=am[part], pr_has_amodal=torch.tensor(has))
                     if self.with_occ:  # object only (the hand keeps its GT depth); a 1-cell stub for the hand
-                        p["pr_occ"] = occ64(root, name) if part == OBJ else torch.zeros((64, 64, 64), torch.uint8)
+                        p["pr_occ"] = occ64(root, name) if part == OBJ else torch.zeros((64, 64, 64), dtype=torch.uint8)
                     p.pop("view_idx", None)
                     packs.append(p)
                 return packs
