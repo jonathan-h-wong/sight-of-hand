@@ -18,11 +18,16 @@ that can, and a learned head on the two latents is the follow-up (branch `claude
 | Molmo3 point depth (8 points per mask) | 4.6% | 13.5% | 3D boxes: 10.1%, worse than rho = 1 |
 | Contact on GT shapes, best candidate | 0.23% | 1.0% | the cue's ceiling (perfect shapes) |
 | Contact on GT shapes, candidate nearest the registration prior | 1.0% | 11.3% | bimodal: 42% within 1% |
-| Contact on predicted shapes (HO3D) | 3.7% | 11.8% | registration on the same frames: 9.5% |
+| Contact on predicted shapes, candidate nearest the registration prior | 3.1% | 10.1% | 103 frames; 36% within 2% |
+| Contact on predicted shapes, better candidate (oracle pick) | 2.2% | 8.1% | 46% within 2% |
 
 Per set (median): registration 1.5% ARCTIC (distant cameras, rho near 1), 9.5% HO3D, 7.8% HOI4D. Molmo3's absolute
 depths are off by 10% (HO3D) to 74% (ARCTIC telephoto views: the point prompt takes no field of view); its 3D boxes
 are 17–51% too far.
+
+Contact on predicted shapes by set (median, nearest-prior pick vs registration): HO3D 3.7% vs 9.5%, HOI4D 3.2% vs
+7.8%, ARCTIC 1.4% vs 1.5%. Shapes are the M3 model's exchange-off samples, voxelised at 2 mm and hole-filled (the
+predicted meshes are open shells, so the surface-normal version found no contact).
 
 ## What a 4.5% ratio error costs
 
