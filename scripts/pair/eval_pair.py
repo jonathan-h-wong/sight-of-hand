@@ -85,6 +85,147 @@ def penetration(hv, V, F):
     return float(d.max() * 1000), float(inside.mean())
 
 
+def with_depth(geo, r):
+    """The same crop (axis, extent) at another depth r: the cube slides along its ray."""
+    g = dict(geo)
+    g["r"] = float(r)
+    g["centre"] = np.asarray(geo["centre"], np.float64) / np.linalg.norm(geo["centre"]) * r
+    g["side_mm"] = float(g["L_n"] * r * 1000.0)
+    return g
+
+
+def sample_free(fm, smp, sp, conds, labels, seed):
+    """Stage 1 samples with the exchange off, one per (cond, part label) pair, batched: label -1 = stock Pixal3D (both
+    adapters and the part embedding off), 0 / 1 = the hand / object slot. Same sampler, CFG and rescale as the paired
+    loop; sample i starts from the noise of seed `seed` (as the paired loop's first pair)."""
+    import torch
+    fdt = next(fm.parameters()).dtype
+    lab = torch.tensor(labels, device="cuda")
+    n = len(labels)
+    X.set_exchange(fm, lab, None, None, enabled=False)
+    pos = {k: torch.cat([c["cond"][k] for c in conds]) for k in conds[0]["cond"]}
+    neg = {k: torch.cat([c["neg_cond"][k] for c in conds]) for k in conds[0]["neg_cond"]}
+    x = torch.cat([torch.randn(1, fm.in_channels, *[fm.resolution] * 3, device="cuda",
+                               generator=torch.Generator(device="cuda").manual_seed(seed)) for _ in range(n)])
+    gi = sp["guidance_interval"]
+    for t, tp in t_grid(sp["steps"], sp["rescale_t"]):
+        GL.set_parts(fm, lab)
+        if gi[0] <= t <= gi[1]:
+            cc = {k: torch.cat([pos[k], neg[k]]) for k in pos}
+            v2 = fm(torch.cat([x, x]).to(fdt), torch.full((2 * n,), 1000 * t, device="cuda"), cc).float()
+            v_pos, v_neg = v2[:n], v2[n:]
+            v = sp["guidance_strength"] * v_pos + (1 - sp["guidance_strength"]) * v_neg
+            gr = sp.get("guidance_rescale", 0.0)
+            if gr > 0:
+                dims = list(range(1, x.ndim))
+                x0p, x0c = smp._pred_to_xstart(x, t, v_pos), smp._pred_to_xstart(x, t, v)
+                x0r = x0c * (x0p.std(dim=dims, keepdim=True) / x0c.std(dim=dims, keepdim=True))
+                v = smp._xstart_to_pred(x, t, gr * x0r + (1 - gr) * x0c)
+        else:
+            v = fm(x.to(fdt), torch.full((n,), 1000 * t, device="cuda"), pos).float()
+        x = x - (t - tp) * v
+    return x
+
+
+def stock_ss(fm, smp, sp, cond, seed):
+    return sample_free(fm, smp, sp, [cond], [-1], seed)
+
+
+def front_by_ray(occ, geo, K, shape, bin_px):
+    """Occupied cells -> {image ray bin: nearest cell distance} (camera-frame metres at the crop's r), with the bin's
+    image pixel (for the label lookup). Bins are bin_px image pixels square."""
+    c = np.argwhere(occ)
+    if not len(c):
+        return pd.DataFrame(columns=["bin", "d", "u", "v"])
+    p = C.grid_to_cam((c + 0.5) / occ.shape[0] - 0.5, geo)
+    uv = p @ K.T
+    u, v = uv[:, 0] / uv[:, 2], uv[:, 1] / uv[:, 2]
+    H, W = shape
+    ok = (p[:, 2] > 0) & (u >= 0) & (u < W) & (v >= 0) & (v < H)
+    nb = int(np.ceil(W / bin_px))
+    df = pd.DataFrame({"bin": (v[ok] // bin_px).astype(int) * nb + (u[ok] // bin_px).astype(int),
+                       "d": np.linalg.norm(p[ok], axis=1), "u": u[ok], "v": v[ok]})
+    return df.loc[df.groupby("bin").d.idxmin()].set_index("bin")
+
+
+def register_rho(occ_u, geo_u, occ_h, geo_h, occ_o, geo_o, K, lab):
+    """Scale-register each part's stage 1 front surface to the stock union's, per shared image ray. A part crop at a
+    wrong depth is the true geometry scaled about the camera centre, so along a ray the union / part front distance
+    ratio is that part's scale: s = median over the rays the part's label covers. rho = (r_o s_o) / (r_h s_h) (the
+    union's own scale cancels)."""
+    bin_px = max(1.0, geo_u["L_n"] * K[0, 0] / occ_u.shape[0])  # one union cell in image pixels
+    fu = front_by_ray(occ_u, geo_u, K, lab.shape, bin_px)
+    out = {"bin_px": bin_px, "rho_reg": np.nan}
+    if not len(fu):
+        return out
+    fu["lab"] = lab[fu.v.astype(int), fu.u.astype(int)]
+    s = {}
+    for name, o, g, k in (("hand", occ_h, geo_h, 1), ("obj", occ_o, geo_o, 2)):
+        fp = front_by_ray(o, g, K, lab.shape, bin_px)
+        fp = fp[lab[fp.v.astype(int), fp.u.astype(int)] == k] if len(fp) else fp
+        j = fu[fu.lab == k].join(fp[["d"]], rsuffix="_p", how="inner")
+        out[f"n_rays_{name}"] = int(len(j))
+        if len(j) >= 5:
+            ratio = j.d / j.d_p
+            s[name] = float(np.median(ratio))
+            out[f"scale_spread_{name}"] = float(ratio.quantile(0.75) / ratio.quantile(0.25))
+    if len(s) == 2:
+        out["rho_reg"] = (geo_o["r"] * s["obj"]) / (geo_h["r"] * s["hand"])
+    return out
+
+
+def union_rho(occ, geo_u, K, lab, gap=1.5):
+    """Stock union-crop occupancy (64^3 bool) -> depth ratio estimates, scale-free (the union crop's own r cancels).
+    Cells are grouped by the crop ray they sit on (64 x 64 bins of the crop image); along each ray only the first
+    contiguous run of occupied cells is kept (a gap over `gap` cell sides ends it), so what lies behind the front
+    part (the object behind the hand) is dropped. Kept cells take the label map value (1 hand, 2 object) at their
+    projection. rho_aabb: |AABB centre(object cells)| / |AABB centre(hand cells)|, AABB over the 2nd-98th percentiles
+    (primary, the estimator of part_distance's ratio). rho_front: ratio of the median front-cell depth."""
+    c = np.argwhere(occ)
+    out = {"n_cells": int(len(c)), "n_hand_cells": 0, "n_obj_cells": 0, "rho_aabb": np.nan, "rho_front": np.nan}
+    if not len(c):
+        return out
+    n = occ.shape[0]
+    p = C.grid_to_cam((c + 0.5) / n - 0.5, geo_u)
+    d = np.linalg.norm(p, axis=1)
+    uvc = C.project(p, geo_u) / (geo_u["N"] / n)
+    ray = np.floor(uvc[:, 1]).astype(int) * n + np.floor(uvc[:, 0]).astype(int)
+    cell = geo_u["side_mm"] / 1000.0 / n
+    o = np.lexsort((d, ray))
+    keep = np.zeros(len(p), bool)
+    first = np.zeros(len(p), bool)
+    prev_ray, prev_d, run = None, None, True
+    for k in o:
+        if ray[k] != prev_ray:
+            prev_ray, run = ray[k], True
+            first[k] = True
+        elif d[k] - prev_d > gap * cell:
+            run = False
+        keep[k] = run
+        prev_d = d[k]
+    uv = p @ K.T
+    u, v = np.rint(uv[:, 0] / uv[:, 2]).astype(int), np.rint(uv[:, 1] / uv[:, 2]).astype(int)
+    H, W = lab.shape
+    ok = (p[:, 2] > 0) & (u >= 0) & (u < W) & (v >= 0) & (v < H)
+    L = np.zeros(len(p), int)
+    L[ok] = lab[v[ok], u[ok]]
+    # the label of a ray = its front cell's label; the run behind it inherits it
+    rl = pd.Series(L[first], index=ray[first])
+    L = np.where(keep, rl.reindex(ray).fillna(0).astype(int).values, 0)
+    fr = {}
+    for k, name in ((1, "hand"), (2, "obj")):
+        q = p[L == k]
+        out[f"n_{name}_cells"] = int(len(q))
+        if len(q):
+            lo, hi = np.percentile(q, 2, axis=0), np.percentile(q, 98, axis=0)
+            out[f"r_{name}_aabb"] = float(np.linalg.norm((lo + hi) / 2))
+            fr[name] = float(np.median(d[first & (L == k)])) if (first & (L == k)).any() else np.nan
+    if out["n_hand_cells"] and out["n_obj_cells"]:
+        out["rho_aabb"] = out["r_obj_aabb"] / out["r_hand_aabb"]
+        out["rho_front"] = fr["obj"] / fr["hand"]
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--meta", required=True, help="prep meta_val.parquet: key, box_hand, box_obj, side")
@@ -119,6 +260,13 @@ def main():
                     "minutes per frame on large object meshes; the benchmark scorer measures it instead)")
     ap.add_argument("--image-dir", help="replacement RGB frames <dir>/<key>.jpg (same camera and size, e.g. the Cycles "
                     "twins of scripts/m2/twin_dexycb.py); the label matte, geometry and boxes stay DexYCB's")
+    ap.add_argument("--obj-depth", default="gt", choices=["gt", "hand", "union", "register"],
+                    help="object crop depth r_obj: gt (oracle part distance), hand (r_obj = r_hand), union (r_obj = rho "
+                    "* r_hand, rho from one stock-Pixal3D stage 1 pass on the union crop of both boxes, adapters off; "
+                    "test-time depth resolution), register (one batched stage 1 call: stock on the union crop + the hand "
+                    "and object slots on their crops, exchange off; each part's front surface is scale-registered to "
+                    "the union's along shared rays). The hand keeps its oracle depth.")
+    ap.add_argument("--union-pad", type=float, default=1.5)
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
     faulthandler.dump_traceback_later(900, repeat=True)  # setup stuck for 15 min (seen on some hosts) dumps stacks
@@ -203,6 +351,49 @@ def main():
             geos["hand"] = gh
             jpg = (Path(a.image_dir) / f"{key}.jpg").read_bytes() if a.image_dir else raw[key]["jpg"]
             rgba = full_rgba(jpg, raw[key]["png"])
+            if a.obj_depth != "gt":
+                r_h, r_o = gh["r"], BC.part_distance(ov)
+                rr_ = {**base, "part": "rho", "mode": a.obj_depth, "rho_gt": r_o / r_h, "r_hand": r_h}
+                rho = 1.0
+                if a.obj_depth == "union":
+                    tsec = time.time()
+                    bh, bo = np.asarray(m["box_hand"], float), np.asarray(m["box_obj"], float)
+                    ub = (min(bh[0], bo[0]), min(bh[1], bo[1]), max(bh[2], bo[2]), max(bh[3], bo[3]))
+                    gu = BC.box_crop(ub, K, r_h, a.union_pad, 512)
+                    imu = C.crop_image(rgba, K, gu).astype(np.float32)
+                    imu = Image.fromarray((imu[..., :3] * (imu[..., 3:] / 255.0)).astype(np.uint8))
+                    cu = pipe.get_proj_cond_ss([imu], camera_angle_x=gu["camera_angle_x"], distance=G.D_N,
+                                               mesh_scale=gu["mesh_scale"])
+                    xu = stock_ss(fm, smp, sp, cu, a.seed)
+                    occu = (dec(xu.to(ddt)) > 0)[0, 0].cpu().numpy()
+                    lab = np.asarray(Image.open(io.BytesIO(raw[key]["png"])))
+                    est = union_rho(occu, gu, K, lab)
+                    rr_.update(est, seconds_union=time.time() - tsec, union_side_mm=float(gu["side_mm"]))
+                    rho = est["rho_aabb"] if np.isfinite(est["rho_aabb"]) else 1.0
+                    rr_["fallback"] = not np.isfinite(est["rho_aabb"])
+                if a.obj_depth == "register":
+                    tsec = time.time()
+                    bh, bo = np.asarray(m["box_hand"], float), np.asarray(m["box_obj"], float)
+                    ub = (min(bh[0], bo[0]), min(bh[1], bo[1]), max(bh[2], bo[2]), max(bh[3], bo[3]))
+                    gu = BC.box_crop(ub, K, r_h, a.union_pad, 512)
+                    go0 = with_depth(geos["obj"], r_h)  # any depth: without the exchange the slot output is r-free
+                    cs = []
+                    for g in (gu, gh, go0):
+                        im_ = C.crop_image(rgba, K, g).astype(np.float32)
+                        im_ = Image.fromarray((im_[..., :3] * (im_[..., 3:] / 255.0)).astype(np.uint8))
+                        cs.append(pipe.get_proj_cond_ss([im_], camera_angle_x=g["camera_angle_x"], distance=G.D_N,
+                                                        mesh_scale=g["mesh_scale"]))
+                    xr = sample_free(fm, smp, sp, cs, [-1, HAND, OBJ], a.seed)
+                    oc = (dec(xr.to(ddt)) > 0)[:, 0].cpu().numpy()
+                    lab = np.asarray(Image.open(io.BytesIO(raw[key]["png"])))
+                    est = register_rho(oc[0], gu, oc[1], gh, oc[2], go0, K, lab)
+                    rr_.update(est, seconds_register=time.time() - tsec)
+                    rho = est["rho_reg"] if np.isfinite(est["rho_reg"]) else 1.0
+                    rr_["fallback"] = not np.isfinite(est["rho_reg"])
+                rr_["rho_used"] = rho
+                rows.append(rr_)
+                print(f"[rho] gt {r_o / r_h:.3f} used {rho:.3f}", flush=True)
+                geos["obj"] = with_depth(geos["obj"], rho * r_h)
             imgs, cams, conds = {}, {}, {}
             for p in ("hand", "obj"):
                 im = C.crop_image(rgba, K, geos[p]).astype(np.float32)

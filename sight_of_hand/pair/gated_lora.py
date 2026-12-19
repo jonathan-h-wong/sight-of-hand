@@ -6,7 +6,8 @@ Targets are exactly sight_of_hand.b0.lora's (every Linear in the blocks + input_
 LoRA checkpoint (C1 hand, C1-box object) loads into one slot key for key: `x.lora_A` -> `x.lora_A_hand`. Parameter
 names keep the substrings `lora_A` / `lora_B`, so the trainer patches that select trainable tensors by name carry them.
 
-The part label is set per forward with `set_parts(model, parts)` (a (B,) long tensor, 0 = hand, 1 = object). A batch
+The part label is set per forward with `set_parts(model, parts)` (a (B,) long tensor, 0 = hand, 1 = object,
+-1 = stock Pixal3D: both adapters and the part embedding off, so one model copy also serves stock passes). A batch
 larger than the label vector by a whole factor (CFG: conditioned + unconditioned concatenated) repeats the labels.
 Every target Linear sees the batch on dim 0 (tokens, image features, projection features), so the mask broadcasts
 over the trailing dims. Both adapters run on the whole batch and are masked: at rank 32 that costs ~2% of the base.
@@ -130,7 +131,9 @@ class PartEmbedding(nn.Module):
             return e
         if e.shape[0] != lab.shape[0]:
             lab = lab.repeat(e.shape[0] // lab.shape[0])
-        return e + self.pair_part_emb.to(e.dtype)[lab.to(e.device)]
+        lab = lab.to(e.device)
+        keep = (lab >= 0).to(e.dtype)[:, None]  # label -1: stock model (no adapter, no part vector)
+        return e + self.pair_part_emb.to(e.dtype)[lab.clamp(min=0)] * keep
 
 
 def add_part_embedding(model):
