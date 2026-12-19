@@ -83,6 +83,17 @@ class PairDataset(torch.utils.data.Dataset):
     def __len__(self):
         return len(self.keys)
 
+    def reweight(self, weights, seed=0):
+        """Resample the pair keys by source (the hand instance's dataset name), sight_of_hand.b0.mix.plan."""
+        from collections import defaultdict
+        from sight_of_hand.b0 import mix
+        groups = defaultdict(list)
+        for k in self.keys:
+            groups[self.inst[0][k][2]].append(k)
+        self.keys, st = mix.plan(groups, weights, seed=seed)
+        self.stats["pairs_mixed"] = len(self.keys)
+        return st
+
     def _amodal(self, key):
         if self.amodal_dir is not None:
             p = self.amodal_dir / f"{key}.npz"
@@ -289,9 +300,14 @@ def held_out(trainer, a, model_raw, val_ds, ts=(0.2, 0.5, 0.8), n=64):
     return {k: float(torch.cat(v).mean()) for k, v in out.items()}
 
 
-def build_ds(datasets, cfg, root, TB):
-    roots = {"dexycb": {"render_cond": str(Path(root) / "renders_cond"),
-                        **{k: str(Path(root) / v) for k, v in TB.STAGES["ss64"]["roots"].items()}}}
+def build_ds(datasets, cfg, spec, split, TB):
+    """spec: an encoding root, or 'name=root,...' (sight_of_hand.b0.mix): one Pixal3D dataset over <root>/<split>."""
+    from sight_of_hand.b0 import mix
+    roots = {}
+    for name, d in mix.parse_sources(spec).items():
+        root = Path(d) / split
+        roots[name] = {"render_cond": str(root / "renders_cond"),
+                       **{k: str(root / v) for k, v in TB.STAGES["ss64"]["roots"].items()}}
     return getattr(datasets, cfg["dataset"]["name"])(json.dumps(roots), **cfg["dataset"]["args"])
 
 
@@ -302,8 +318,15 @@ def boxes_table(meta_paths):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--hand-data", required=True, help="hand box-crop encoding root (holds train/)")
-    ap.add_argument("--obj-data", required=True, help="object box-crop encoding root (holds train/)")
+    ap.add_argument("--hand-data", required=True, help="hand box-crop encoding root (holds train/), or a mixture "
+                    "'name=root,...' (sight_of_hand.b0.mix; the same names in --obj-data)")
+    ap.add_argument("--obj-data", required=True, help="object box-crop encoding root (holds train/), or a mixture")
+    ap.add_argument("--mix-weights", help="'name=w,...' per source (default: equal weight per pair)")
+    ap.add_argument("--mix-seed", type=int, default=0)
+    ap.add_argument("--schedule", choices=["cosine", "wsd"], default="cosine",
+                    help="wsd: warmup, constant, linear decay over --decay-steps from --decay-start (resumable chunks)")
+    ap.add_argument("--decay-start", type=int)
+    ap.add_argument("--decay-steps", type=int, default=0)
     ap.add_argument("--hand-geo", nargs="+", required=True, help="crop record parquet(s) of the hand encoding")
     ap.add_argument("--obj-geo", nargs="+", required=True, help="crop record parquet(s) of the object encoding")
     ap.add_argument("--meta", nargs="+", required=True, help="prep meta parquet(s): key, box_hand, box_obj")
@@ -342,6 +365,7 @@ def main():
     a.amodal_gate = bool(a.amodal_dir)
     a._checked, a._unused = False, []
     import train_b0 as TB
+    from sight_of_hand.b0 import mix
     px = os.environ.get("PX", ".")
     sys.path.insert(0, px)
     from pixal3d import datasets, models, trainers
@@ -358,13 +382,18 @@ def main():
 
     boxes = boxes_table(a.meta)
     geo_h, geo_o = geo_table(a.hand_geo), geo_table(a.obj_geo)
-    ds = PairDataset(build_ds(datasets, cfg, Path(a.hand_data) / "train", TB),
-                     build_ds(datasets, cfg, Path(a.obj_data) / "train", TB), geo_h, geo_o, boxes, a.amodal_dir)
+    ds = PairDataset(build_ds(datasets, cfg, a.hand_data, "train", TB),
+                     build_ds(datasets, cfg, a.obj_data, "train", TB), geo_h, geo_o, boxes, a.amodal_dir)
     print(f"dataset: {ds.stats}", flush=True)
+    srcs = list(mix.parse_sources(a.hand_data))
+    if len(srcs) > 1 or a.mix_weights:
+        st = ds.reweight(mix.parse_weights(a.mix_weights, srcs), seed=a.mix_seed)
+        print(f"mixture: {json.dumps(st)}", flush=True)
+        json.dump(st, open(Path(a.out) / "mixture.json", "w"), indent=1)
     val_ds = None
     if a.val_hand_data and a.val_obj_data:
-        val_ds = PairDataset(build_ds(datasets, cfg, Path(a.val_hand_data) / "val", TB),
-                             build_ds(datasets, cfg, Path(a.val_obj_data) / "val", TB), geo_h, geo_o, boxes,
+        val_ds = PairDataset(build_ds(datasets, cfg, a.val_hand_data, "val", TB),
+                             build_ds(datasets, cfg, a.val_obj_data, "val", TB), geo_h, geo_o, boxes,
                              a.val_amodal_dir)
         print(f"held-out: {val_ds.stats}", flush=True)
 
@@ -410,7 +439,9 @@ def main():
                                             {"params": groups["new"], "lr": a.lr_new, "weight_decay": 0.0}],
                                            betas=(0.9, 0.99))
         self.lr_scheduler = torch.optim.lr_scheduler.LambdaLR(
-            self.optimizer, [lr_lambda(a.warmup, a.steps, a.freeze_adapters), lr_lambda(a.warmup, a.steps)])
+            self.optimizer, [mix.lr_multiplier(a.schedule, a.warmup, a.steps, a.decay_start, a.decay_steps,
+                                               hold=a.freeze_adapters),
+                             mix.lr_multiplier(a.schedule, a.warmup, a.steps, a.decay_start, a.decay_steps)])
         self.lr_scheduler_config = {"name": "LambdaLR"}
         self.grad_clip = GroupClip(groups, 1.0)
 

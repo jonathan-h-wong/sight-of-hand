@@ -371,6 +371,10 @@ def main():
         lat = {}
         for r in res_list:
             vi, dv, it = (torch.from_numpy(x) for x in P["grids"][r])
+            if len(vi) == 0:  # degenerate part (no dual-grid cell at this res): the sparse VAE cannot take it
+                errs.append((key, f"empty dual grid at {r}"))
+                lat = None
+                break
             vert, inter = to_sparse(sp, torch, vi, dv, it)
             zz = enc(vert, inter)
             if not torch.isfinite(zz.feats).all():
