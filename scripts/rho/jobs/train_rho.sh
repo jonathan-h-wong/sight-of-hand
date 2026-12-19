@@ -4,7 +4,8 @@
 set -ex -o pipefail
 W=/workspace; T=s3://xray-hands/train/b0_dexycb_s0_v1
 EH=${EH:-$T/encoded_box_hand_p15}; EO=${EO:-$T/encoded_box_obj}; N=${NSHARDS:-3}
-python3 -c "import torch, pandas, pyarrow" 2>/dev/null || pip install -q pandas pyarrow
+python3 -c 'import torch' 2>/dev/null || pip install -q torch==2.7.1 --index-url https://download.pytorch.org/whl/cu126
+python3 -c 'import pandas, pyarrow, scipy' 2>/dev/null || pip install -q pandas pyarrow scipy numpy
 mkdir -p $W/ch $W/co $W/geo_h $W/geo_o
 for E_D in "$EH $W/ch $W/geo_h" "$EO $W/co $W/geo_o"; do
   set -- $E_D
