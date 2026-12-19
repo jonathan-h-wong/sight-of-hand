@@ -322,4 +322,4 @@ M3 final lower chamfer than s0 20K: ARCTIC 91% / 100%, HOI4D 97% / 95%, HO3D 68%
 - DexYCB gap to s0 20K: M3 sees DexYCB in 35% of steps, so 30K M3 steps hold about 10.5K DexYCB steps.
   Matching s0 on DexYCB would need about 60K steps at this mix, or a higher DexYCB weight.
 - Spend, chunk 3 (approximate, by pod hours): about $86 (three training pods, two eval pods).
-  Whole M3 run: about $230.
+  Whole M3 training run: about $290 (chunks $88 + $95 + $86, held-out evals $20), plus about $37 for data prep.
