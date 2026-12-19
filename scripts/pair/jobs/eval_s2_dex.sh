@@ -4,6 +4,7 @@
 #   p512_dex_<S>_e1   paired stage 2 (pair512_dex at S steps, EMA); ALSO_XOFF=1 adds its exchange-off row
 #   s2pp_dex_<S>_e1   per-part stage 2 (hbox15_512 + c1box_512 at S steps, EMA); skip with NO_PP=1
 # Usage: bash scripts/pair/jobs/eval_s2_dex.sh S   (S in 1000 2000 3000)
+# RUN=pair512_dexw (another paired run; its job is p512_<RUN suffix>_<S>_e1, e.g. p512_dexw_2000_e1)
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
 S=$1; W=s3://xray-hands/work/b0/jobs; ST=$(printf "%07d" $S)
@@ -20,9 +21,10 @@ sub() {  # job KEY=VAL...
   done
   echo "no capacity for $job"; return 1
 }
-P512=$W/pair512_dex/out/pair512/ckpts/denoiser_ema0.999_step$ST.pt
-aws s3 ls $P512 > /dev/null || P512=$W/pair512_dex/out/pair512/pair512_final_ema0.999.pt
-sub p512_dex_${S}_e1 ROW=pair512 PAIR=$S1 PAIR_512=$P512 ${ALSO_XOFF:+ALSO_XOFF=1} "EVAL_ARGS=--shard 0/3"
+RUN=${RUN:-pair512_dex}; TAG=${RUN#pair512_}
+P512=$W/$RUN/out/pair512/ckpts/denoiser_ema0.999_step$ST.pt
+aws s3 ls $P512 > /dev/null || P512=$W/$RUN/out/pair512/pair512_final_ema0.999.pt
+sub p512_${TAG}_${S}_e1 ROW=pair512 PAIR=$S1 PAIR_512=$P512 ${ALSO_XOFF:+ALSO_XOFF=1} "EVAL_ARGS=--shard 0/3"
 [ -n "${NO_PP:-}" ] || sub s2pp_dex_${S}_e1 ROW=pair PAIR=$S1 \
   LORA_512_HAND=$W/hbox15_512/out/shape512/ckpts/denoiser_ema0.999_step$ST.pt \
   LORA_512_OBJ=$W/c1box_512/out/shape512/ckpts/denoiser_ema0.999_step$ST.pt "EVAL_ARGS=--shard 0/3"
