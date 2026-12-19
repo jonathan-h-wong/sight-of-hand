@@ -8,7 +8,10 @@ oracle matte and oracle depth, as the C1-box and joint rows.
            rescale 0.7 on t in [0.6, 1]). Each step is ONE forward over [hand, obj, hand_neg, obj_neg] (the
            negative pair only inside the guidance interval): gated adapters by label, exchange live between the
            members of each pair, gate 0 for the negative pair (CFG drops images and exchange together).
-  stage 2  per part on stage 1's 32^3 coordinates, with that part's 512 LoRA (--lora-512-hand / --lora-512-obj).
+  stage 2  per part on stage 1's 32^3 coordinates, with that part's 512 LoRA (--lora-512-hand / --lora-512-obj);
+           or, with --pair-512 (train_pair_s2.py checkpoint), both parts in one sparse batch with slots and exchange,
+           Pixal3D's stage 2 sampler unchanged (exchange gate 0 in the unconditioned pass), per-part noise seeded as
+           the per-part path (--no-exchange-512: the same model with the exchange off).
 Weights: --pair (train_pair.py checkpoint: both slots + exchange + part embedding), or --lora-ss-hand and
 --lora-ss-obj alone = the pair at init (C1 hand + C1-box object, no exchange: the step 1 baseline row).
 Ablations: --no-exchange, --no-box-gate, --amodal-dir (per-key channels; without it the amodal gate is 1),
@@ -45,6 +48,7 @@ from sight_of_hand.joint import boxcrop as BC  # noqa: E402
 from sight_of_hand.pair import HAND, OBJ  # noqa: E402
 from sight_of_hand.pair import exchange as X  # noqa: E402
 from sight_of_hand.pair import gated_lora as GL  # noqa: E402
+from sight_of_hand.pair import sparse as PS  # noqa: E402
 from sight_of_hand.pair.contact import contact_mask, contact_scores  # noqa: E402
 from encode_b0 import Meshes, full_rgba, surface  # noqa: E402
 from eval_b0 import BUCKET, TAUS_MM, build_pipeline, fs, load_sample_raw  # noqa: E402
@@ -54,6 +58,55 @@ def t_grid(steps=12, rescale_t=5.0):
     s = np.linspace(1, 0, steps + 1)
     s = rescale_t * s / (1 + (rescale_t - 1) * s)
     return list(zip(s[:-1], s[1:]))
+
+
+def paired_s2(pipe, fm5, occ, imgs, cams, geo, on, seed, no_exchange):
+    """Both parts' stage 2 in one sparse batch [hand, obj] (pairs.sparse), Pixal3D's stage 2 sampler and settings.
+    Per-part noise drawn as sample_shape_slat draws it (torch.manual_seed(seed), then randn), so exchange off at init
+    reproduces the per-part path. Returns {part: (n cells, de-normalized slat with batch index 0)}."""
+    import torch
+    from pixal3d.modules.sparse import SparseTensor
+    coords, conds, noise = [], [], []
+    for i, p in enumerate(("hand", "obj")):
+        d32 = torch.nn.functional.max_pool3d(occ[i:i + 1].float(), 2, 2, 0) > 0.5
+        c = torch.argwhere(d32)[:, [0, 2, 3, 4]].int()
+        if not len(c):
+            raise RuntimeError(f"{p}: no stage 1 cells")
+        conds.append(pipe.get_proj_cond_shape(pipe.image_cond_model_shape_512, [imgs[p]], c, **cams[p]))
+        torch.manual_seed(seed)
+        noise.append(torch.randn(c.shape[0], fm5.in_channels).to(pipe.device))
+        c = c.clone()
+        c[:, 0] = i
+        coords.append(c)
+    co = torch.cat(coords)
+
+    def cat(k):
+        return {"global": torch.cat([conds[0][k]["global"], conds[1][k]["global"]]),
+                "proj": SparseTensor(feats=torch.cat([conds[0][k]["proj"].feats, conds[1][k]["proj"].feats]), coords=co)}
+
+    pos, neg = cat("cond"), cat("neg_cond")
+    labels = X.pair_labels(1, "cuda")
+    R, rr, Ln = geo
+    g_on = torch.full((2,), float(on), device="cuda")
+    g_off = torch.zeros(2, device="cuda")
+
+    def model(x_t, t, cond, **kw):
+        PS.set_pair(fm5, labels, x_t.coords, R, rr, Ln, g_on if cond is pos else g_off, enabled=not no_exchange)
+        return fm5(x_t, t, cond, **kw)
+
+    x = SparseTensor(feats=torch.cat(noise), coords=co)
+    out = pipe.shape_slat_sampler.sample(model, x, cond=pos, neg_cond=neg, **pipe.shape_slat_sampler_params,
+                                         verbose=False).samples
+    PS.clear(fm5)
+    std = torch.tensor(pipe.shape_slat_normalization["std"])[None].to(out.device)
+    mean = torch.tensor(pipe.shape_slat_normalization["mean"])[None].to(out.device)
+    res = {}
+    for i, p in enumerate(("hand", "obj")):
+        sel = co[:, 0] == i
+        c = co[sel].clone()
+        c[:, 0] = 0
+        res[p] = (int(sel.sum()), SparseTensor(feats=out.feats[sel] * std + mean, coords=c))
+    return res
 
 
 def gt_cells(V, F, geo, res=64, n=200000):
@@ -96,8 +149,11 @@ def main():
     ap.add_argument("--pair", help="train_pair.py checkpoint (trainable tensors)")
     ap.add_argument("--lora-ss-hand", help="single-part stage 1 LoRA for the hand slot (without --pair)")
     ap.add_argument("--lora-ss-obj")
-    ap.add_argument("--lora-512-hand", required=True)
-    ap.add_argument("--lora-512-obj", required=True)
+    ap.add_argument("--lora-512-hand", help="single-part stage 2 LoRAs (without --pair-512)")
+    ap.add_argument("--lora-512-obj")
+    ap.add_argument("--pair-512", help="train_pair_s2.py checkpoint: paired stage 2")
+    ap.add_argument("--no-exchange-512", action="store_true", help="paired stage 2 with the exchange off")
+    ap.add_argument("--scales-512", default="1,3,5")
     ap.add_argument("--amodal-dir")
     ap.add_argument("--hard-amodal", action="store_true")
     ap.add_argument("--no-exchange", action="store_true")
@@ -124,6 +180,8 @@ def main():
     faulthandler.dump_traceback_later(900, repeat=True)  # setup stuck for 15 min (seen on some hosts) dumps stacks
     if not a.pair and not (a.lora_ss_hand and a.lora_ss_obj):
         raise SystemExit("--pair, or both --lora-ss-hand and --lora-ss-obj")
+    if not a.pair_512 and not (a.lora_512_hand and a.lora_512_obj):
+        raise SystemExit("--pair-512, or both --lora-512-hand and --lora-512-obj")
     import boto3
     import torch
     sys.path.insert(0, os.environ.get("PX", "."))
@@ -143,10 +201,24 @@ def main():
         keys = [k for k in keys if (Path(a.image_dir) / f"{k}.jpg").exists()]
     print(f"{len(keys)} frames in this shard", flush=True)
 
-    pipe = build_pipeline(argparse.Namespace(lora_ss=None, lora_512=a.lora_512_hand, lora_1024=None, rank=a.rank,
-                                             alpha=a.alpha))
-    sd512 = {"hand": torch.load(a.lora_512_hand, map_location="cuda"),
-             "obj": torch.load(a.lora_512_obj, map_location="cuda")}
+    pipe = build_pipeline(argparse.Namespace(lora_ss=None, lora_512=None if a.pair_512 else a.lora_512_hand,
+                                             lora_1024=None, rank=a.rank, alpha=a.alpha))
+    sd512, fm5 = None, None
+    if a.pair_512:
+        fm5 = pipe.models["shape_slat_flow_model_512"]
+        PS.inject(fm5, a.rank, a.alpha)
+        GL.add_part_embedding(fm5)
+        PS.install(fm5, every=a.every, rank=a.xrank, scales=tuple(int(v) for v in a.scales_512.split(",")))
+        sd = torch.load(a.pair_512, map_location="cuda")
+        own = {k for k in fm5.state_dict() if "lora_A" in k or "lora_B" in k or "pair_" in k}
+        if own - set(sd):
+            raise KeyError(f"pair-512 checkpoint lacks {sorted(own - set(sd))[:5]}")
+        fm5.load_state_dict(sd, strict=False)
+        fm5.to("cuda")
+        print(f"paired stage 2: {len(sd)} tensors, exchange {'off' if a.no_exchange_512 else 'on'}", flush=True)
+    else:
+        sd512 = {"hand": torch.load(a.lora_512_hand, map_location="cuda"),
+                 "obj": torch.load(a.lora_512_obj, map_location="cuda")}
     fm = pipe.models["sparse_structure_flow_model"]
     dec = pipe.models["sparse_structure_decoder"]
     smp = pipe.sparse_structure_sampler
@@ -270,6 +342,14 @@ def main():
                 occ = occ_all[2 * j:2 * j + 2]
                 meshes_pred, n32 = {}, {}
                 tsec = time.time()
+                pre = {}
+                if fm5 is not None:
+                    try:
+                        on5 = (not a.no_exchange_512) and (overlap or a.no_box_gate)
+                        pre = paired_s2(pipe, fm5, occ, imgs, cams, (R, rr, Ln), on5, seed, a.no_exchange_512)
+                    except Exception as e:
+                        pre = {"error": repr(e)[:300]}
+                        print(f"[error] {key} paired stage 2: {e}", flush=True)
                 for i, p in enumerate(("hand", "obj")):
                     gv, gf = (hv_gt, hf_gt) if p == "hand" else (ov, of_)
                     o64 = occ[i, 0].cpu().numpy()
@@ -283,13 +363,19 @@ def main():
                     rc = {**base, "part": p, "mode": "cascade512"}
                     V, Fc = np.zeros((0, 3)), np.zeros((0, 3), np.int64)
                     try:
-                        lora.load_lora(pipe.models["shape_slat_flow_model_512"], sd512[p])
-                        d32 = torch.nn.functional.max_pool3d(occ[i:i + 1].float(), 2, 2, 0) > 0.5
-                        coords = torch.argwhere(d32)[:, [0, 2, 3, 4]].int()
-                        rc["n_coords32"] = n32[p] = int(len(coords))
-                        cl = pipe.get_proj_cond_shape(pipe.image_cond_model_shape_512, [imgs[p]], coords, **cams[p])
-                        torch.manual_seed(seed)
-                        slat = pipe.sample_shape_slat(cl, pipe.models["shape_slat_flow_model_512"], coords)
+                        if fm5 is not None:
+                            if "error" in pre:
+                                raise RuntimeError(pre["error"])
+                            n_c, slat = pre[p]
+                            rc["n_coords32"] = n32[p] = n_c
+                        else:
+                            lora.load_lora(pipe.models["shape_slat_flow_model_512"], sd512[p])
+                            d32 = torch.nn.functional.max_pool3d(occ[i:i + 1].float(), 2, 2, 0) > 0.5
+                            coords = torch.argwhere(d32)[:, [0, 2, 3, 4]].int()
+                            rc["n_coords32"] = n32[p] = int(len(coords))
+                            cl = pipe.get_proj_cond_shape(pipe.image_cond_model_shape_512, [imgs[p]], coords, **cams[p])
+                            torch.manual_seed(seed)
+                            slat = pipe.sample_shape_slat(cl, pipe.models["shape_slat_flow_model_512"], coords)
                         mo = pipe.decode_shape_slat(slat, 512)
                         mesh = mo[0][0] if isinstance(mo, tuple) else mo[0]
                         V = C.grid_to_cam(mesh.vertices.float().cpu().numpy(), geos[p])
