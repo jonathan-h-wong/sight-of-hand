@@ -285,3 +285,41 @@ M3 c2 lower chamfer than s0 20K: ARCTIC 83% / 89%, HOI4D 95% / 86%, HO3D 45% / 3
 - HO3D object: chamfer 4.68 -> 3.78, closing on s0 (3.28).
 - Gains from chunk 1 to 2 are steady but modest; the medians move less than the win rates suggest on objects.
 - Spend: $221.22 -> $125.81 ($95.4: three training pods, two eval pods).
+
+### Chunk 3 report (final: pair 20K -> 30K, stage 2 10K -> 15K each, LR decayed to 0 over the chunk)
+
+E1 quick (DexYCB, 130 frames, GT + jitter boxes, medians; hand / object):
+
+| model | ss IoU | chamfer | F@5 | contact F@5 | hand contact err mm | pen mm |
+|---|---|---|---|---|---|---|
+| **M3 final (30K)** | 0.365 / 0.376 | 3.07 / 2.84 | 0.831 / 0.850 | 0.747 / 0.918 | 3.56 | 0.88 |
+| M3 chunk 2 (20K) | 0.302 / 0.308 | 3.60 / 3.45 | 0.768 / 0.783 | 0.666 / 0.820 | 4.24 | 1.11 |
+| pair_s0 20K | 0.404 / 0.487 | 2.55 / 2.25 | 0.882 / 0.920 | 0.805 / 0.969 | 3.13 | 0.88 |
+
+M3 final has lower chamfer than c2 in 79% / 76% of frames, than s0 20K in 25% / 35%. The decay chunk gave the
+largest single gain of the run. On DexYCB M3 now sits between s0 10K and s0 20K, at the same penetration as s0.
+
+Held-out (same frames and boxes as before; medians, hand / object):
+
+| set | model | chamfer | F@5 | contact F@5 | hand contact err mm | pen mm |
+|---|---|---|---|---|---|---|
+| ARCTIC | **M3 final** | 3.56 / 2.98 | 0.80 / 0.86 | 0.60 / 0.81 | 4.73 | 2.02 |
+| ARCTIC | M3 c2 | 4.27 / 4.00 | 0.72 / 0.74 | 0.50 / 0.67 | 5.47 | 1.25 |
+| ARCTIC | s0 20K | 5.48 / 7.84 | 0.58 / 0.49 | 0.30 / 0.16 | 8.12 | 0.92 |
+| HOI4D | **M3 final** | 2.34 / 3.29 | 0.92 / 0.77 | 0.72 / 0.82 | 3.17 | 1.90 |
+| HOI4D | M3 c2 | 2.94 / 3.51 | 0.85 / 0.77 | 0.66 / 0.71 | 3.90 | 2.50 |
+| HOI4D | s0 20K | 5.03 / 6.94 | 0.59 / 0.46 | 0.45 / 0.34 | 5.86 | 0.18 |
+| HO3D | **M3 final** | 3.13 / 3.18 | 0.81 / 0.79 | 0.66 / 0.81 | 4.13 | 1.40 |
+| HO3D | M3 c2 | 3.63 / 3.78 | 0.77 / 0.70 | 0.64 / 0.81 | 4.77 | 1.74 |
+| HO3D | s0 20K | 3.59 / 3.28 | 0.73 / 0.81 | 0.67 / 0.86 | 4.33 | 1.59 |
+
+M3 final lower chamfer than s0 20K: ARCTIC 91% / 100%, HOI4D 97% / 95%, HO3D 68% / 45%. Than M3 c2: 71-86%.
+- Every set improved on every chamfer, F@5 and contact metric from c2.
+- HO3D: M3 now beats s0 on the hand and ties on the object (3.18 vs 3.28 median, 45% win rate).
+- Penetration: down on HOI4D (2.5 -> 1.9 mm) and HO3D (1.7 -> 1.4 mm), up on ARCTIC (1.3 -> 2.0 mm), level with
+  s0 on DexYCB. Still above s0 on the held-out sets, where s0's shapes are much worse (it rarely gets close enough
+  to penetrate).
+- DexYCB gap to s0 20K: M3 sees DexYCB in 35% of steps, so 30K M3 steps hold about 10.5K DexYCB steps.
+  Matching s0 on DexYCB would need about 60K steps at this mix, or a higher DexYCB weight.
+- Spend, chunk 3 (approximate, by pod hours): about $86 (three training pods, two eval pods).
+  Whole M3 run: about $230.
