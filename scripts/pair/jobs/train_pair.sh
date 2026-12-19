@@ -2,7 +2,7 @@
 # Inputs: the hand and object box-crop encodings (EH, EO: train_<i>.tar for i < NSHARDS, val.tar, crop_geo_*.parquet),
 # the prep job's meta and object crop records (PREP), the two init LoRAs (INIT_HAND, INIT_OBJ: S3), optional amodal
 # token channels (AMODAL: S3 prefix with train.tar / val.tar from prep_amodal.py).
-# BENCH_SPLITS: time each --batch-split first (batch stays 8 pairs). Env: STEPS (6000), RUN_NAME (pair_v1), TRAIN_ARGS.
+# INIT_PAIR, RHO_POOL: see below. BENCH_SPLITS: time each --batch-split first (batch stays 8 pairs). Env: STEPS (6000), RUN_NAME (pair_v1), TRAIN_ARGS.
 set -ex
 W=/workspace; P=${PREP:-s3://xray-hands/work/joint/prep_v1}; T=s3://xray-hands/train/b0_dexycb_s0_v1
 EH=${EH:-$T/encoded_box_hand}; EO=${EO:-$T/encoded_box_obj}; J=s3://xray-hands/work/b0/jobs/$JOB; N=${NSHARDS:-3}
@@ -24,6 +24,10 @@ for f in meta_train.parquet meta_val.parquet obj_geo_train.parquet obj_geo_val.p
 INIT=""  # INIT_HAND / INIT_OBJ unset: that slot trains from scratch
 if [ -n "${INIT_HAND:-}" ]; then aws s3 cp --quiet $INIT_HAND $W/init_hand.pt; INIT="$INIT --init-hand-lora $W/init_hand.pt"; fi
 if [ -n "${INIT_OBJ:-}" ]; then aws s3 cp --quiet $INIT_OBJ $W/init_obj.pt; INIT="$INIT --init-obj-lora $W/init_obj.pt"; fi
+# INIT_PAIR: start from a paired checkpoint (S3), e.g. pair_s0 for the noisy-depth fine-tune; RHO_POOL: S3 parquet of
+# log rho residuals (column dlog) for --rho-jitter-pool
+if [ -n "${INIT_PAIR:-}" ]; then aws s3 cp --quiet $INIT_PAIR $W/init_pair.pt; INIT="$INIT --init-pair $W/init_pair.pt"; fi
+if [ -n "${RHO_POOL:-}" ]; then aws s3 cp --quiet $RHO_POOL $W/rho_pool.parquet; INIT="$INIT --rho-jitter-pool $W/rho_pool.parquet"; fi
 AM=""
 if [ -n "${AMODAL:-}" ]; then
   mkdir -p $W/am

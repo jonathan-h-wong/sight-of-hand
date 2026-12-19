@@ -44,6 +44,49 @@ from sight_of_hand.pair import HAND, OBJ  # noqa: E402
 from sight_of_hand.pair import exchange as X  # noqa: E402
 from sight_of_hand.pair import gated_lora as GL  # noqa: E402
 
+SS_ENC = "microsoft/TRELLIS-image-large/ckpts/ss_enc_conv3d_16l8_fp16"
+SS_DIR, C64_DIR = "ss_latents/ss_enc_conv3d_16l8_fp16_64_view", "shape_latents/shape_enc_next_dc_f16c32_fp16_1024_view"
+
+
+def jitter_eps(n, a):
+    """Per-pair log rho error for --rho-jitter training: N(0, sd) with a heavier N(0, tail_sd) share, or draws from an
+    empirical residual pool (--rho-jitter-pool), times --rho-jitter-scale; a --rho-jitter-p0 share stays exact."""
+    if a._pool is not None:
+        eps = a._pool[torch.randint(len(a._pool), (n,))] * a.rho_jitter_scale
+    else:
+        eps = torch.randn(n) * a.rho_jitter
+        tail = torch.rand(n) < a.rho_jitter_tail_p
+        eps[tail] = torch.randn(int(tail.sum())) * a.rho_jitter_tail_sd
+    eps[torch.rand(n) < a.rho_jitter_p0] = 0.0
+    return eps
+
+
+@torch.no_grad()
+def rescale_occ(occ, s, L):
+    """occ (P,D,D,D) occupancy in a crop's grid (index i,j,k <-> grid axes 0,1,2); the same points seen from the crop
+    placed at depth r / s (s = r_true / r_used): normalized crop coordinates q -> s q, a scaling about the camera centre.
+    Target cell g' takes the source cell g = (g'_x / s, g'_y / s, (1 - (1 - g'_z L) / s) / L), nearest neighbour."""
+    P, D = occ.shape[0], occ.shape[-1]
+    g = X.cell_centres(D, device=occ.device).view(1, D, D, D, 3).expand(P, -1, -1, -1, -1)
+    s5, L5 = s.view(P, 1, 1, 1), L.view(P, 1, 1, 1)
+    src = torch.stack([g[..., 0] / s5, g[..., 1] / s5, (1.0 - (1.0 - g[..., 2] * L5) / s5) / L5], -1)
+    grid = torch.stack([src[..., 2], src[..., 1], src[..., 0]], -1) * 2.0  # grid_sample (x, y, z) = (k, j, i)
+    return F.grid_sample(occ[:, None].float(), grid, mode="nearest", padding_mode="zeros", align_corners=False)[:, 0]
+
+
+def occ64(root, name):
+    """Dense 64^3 occupancy of an encoded sample: the 1024 shape latent's cells (the stage 1 target's source)."""
+    if isinstance(root, str):
+        try:
+            root = json.loads(root)
+        except ValueError:
+            pass
+    ss = root["ss_latent"] if isinstance(root, dict) else str(root)
+    c = np.load(Path(ss.replace(SS_DIR, C64_DIR)) / name / "view00.npz")["coords"].astype(np.int64)
+    o = np.zeros((64, 64, 64), np.uint8)
+    o[c[:, 0], c[:, 1], c[:, 2]] = 1
+    return torch.from_numpy(o)
+
 PR = ("label", "R", "r", "L", "box", "amodal", "has_amodal")
 
 
@@ -71,7 +114,8 @@ class PairDataset(torch.utils.data.Dataset):
     """Two Pixal3D view datasets (hand, object) joined by key. Item = (hand pack, object pack), each with pr_* extras;
     collate_fn flattens the pairs (hand first) and stacks."""
 
-    def __init__(self, ds_h, ds_o, geo_h, geo_o, boxes, amodal_dir=None):
+    def __init__(self, ds_h, ds_o, geo_h, geo_o, boxes, amodal_dir=None, with_occ=False):
+        self.with_occ = with_occ
         ih = {x[1]: x for x in ds_h.instances}
         io_ = {x[1]: x for x in ds_o.instances}
         self.keys = sorted(k for k in ih if k in io_ and k in geo_h and k in geo_o and k in boxes)
@@ -115,6 +159,8 @@ class PairDataset(torch.utils.data.Dataset):
                     p.update(pr_label=torch.tensor(part), pr_R=torch.from_numpy(R), pr_r=torch.tensor(r),
                              pr_L=torch.tensor(L), pr_box=torch.tensor(self.boxes[key][part], dtype=torch.float32),
                              pr_amodal=am[part], pr_has_amodal=torch.tensor(has))
+                    if self.with_occ:  # object only (the hand keeps its GT depth); a 1-cell stub for the hand
+                        p["pr_occ"] = occ64(root, name) if part == OBJ else torch.zeros((64, 64, 64), torch.uint8)
                     p.pop("view_idx", None)
                     packs.append(p)
                 return packs
@@ -226,6 +272,20 @@ def install_losses(trainer_cls, a, model_raw):
         c = encode(self, cond, kw)
         B, dev = x_0.shape[0], x_0.device
         P = B // 2
+        occ = pr.pop("occ", None)
+        if occ is not None:  # noisy object depth: crop at r e^eps, target = the GT occupancy seen from that crop
+            eps = jitter_eps(P, a).to(dev)
+            j = eps != 0
+            if j.any():
+                s_ = torch.exp(-eps[j])
+                o = rescale_occ(occ[1::2][j].to(dev), s_, pr["L"][1::2][j].float().to(dev))
+                z = a._ss_enc(o[:, None], sample_posterior=False).to(x_0.dtype)
+                x_0 = x_0.clone()
+                x_0[1::2][j] = z
+                r = pr["r"].clone().float()
+                r[1::2] = r[1::2] * torch.exp(eps).to(r.device)
+                pr["r"] = r
+            a._eps_abs = float(eps.abs().mean())
         t = self.sample_t(P).to(dev).float().repeat_interleave(2)
         noise = torch.randn_like(x_0)
         x_t = self.diffuse(x_0, t, noise=noise)
@@ -241,6 +301,8 @@ def install_losses(trainer_cls, a, model_raw):
         terms["loss"] = terms["mse_hand"] + terms["mse_obj"]
         terms["exchange_on"] = (gate.amax(1) > 0).float().mean().detach()
         terms["inside_frac"] = gate.mean().detach()
+        if occ is not None:
+            terms["rho_eps_abs"] = torch.tensor(a._eps_abs, device=dev)
         if not a._checked:
             a._checked = True
             named = [(n_, p_) for n_, p_ in model_raw.named_parameters() if p_.requires_grad]
@@ -352,6 +414,13 @@ def main():
     ap.add_argument("--box-dilate", type=float, default=1.1)
     ap.add_argument("--no-box-gate", action="store_true")
     ap.add_argument("--no-exchange", action="store_true", help="adapters only (control)")
+    ap.add_argument("--init-pair", help="train_pair.py checkpoint to start from (trainable tensors), e.g. pair_s0")
+    ap.add_argument("--rho-jitter", type=float, default=0.0, help="sd of the object's log-depth error (0: exact depth)")
+    ap.add_argument("--rho-jitter-tail-p", type=float, default=0.05)
+    ap.add_argument("--rho-jitter-tail-sd", type=float, default=0.08)
+    ap.add_argument("--rho-jitter-p0", type=float, default=0.2, help="share of pairs kept at the exact depth")
+    ap.add_argument("--rho-jitter-pool", help="parquet of log rho residuals (column dlog) to draw from instead")
+    ap.add_argument("--rho-jitter-scale", type=float, default=1.0)
     ap.add_argument("--ema", type=float, default=0.999)
     ap.add_argument("--save-every", type=int, default=1000)
     ap.add_argument("--log-every", type=int, default=10)
@@ -380,11 +449,24 @@ def main():
     os.makedirs(a.out, exist_ok=True)
     json.dump(cfg, open(Path(a.out) / "config.json", "w"), indent=1, default=str)
 
+    jitter_on = a.rho_jitter > 0 or bool(a.rho_jitter_pool)
+    a._pool = None
+    if a.rho_jitter_pool:
+        a._pool = torch.tensor(pd.read_parquet(a.rho_jitter_pool)["dlog"].to_numpy(), dtype=torch.float32)
+        print(f"rho jitter pool: {len(a._pool)} residuals, |dlog| median {float(a._pool.abs().median()):.4f}", flush=True)
     boxes = boxes_table(a.meta)
     geo_h, geo_o = geo_table(a.hand_geo), geo_table(a.obj_geo)
     ds = PairDataset(build_ds(datasets, cfg, a.hand_data, "train", TB),
-                     build_ds(datasets, cfg, a.obj_data, "train", TB), geo_h, geo_o, boxes, a.amodal_dir)
+                     build_ds(datasets, cfg, a.obj_data, "train", TB), geo_h, geo_o, boxes, a.amodal_dir,
+                     with_occ=jitter_on)
     print(f"dataset: {ds.stats}", flush=True)
+    if jitter_on:  # fail fast: the object occupancy must load (a broken item would only be skipped)
+        k0 = ds.keys[0]
+        root0, name0, _ = ds.inst[OBJ][k0]
+        o0 = occ64(root0, name0)
+        print(f"occupancy check {k0}: {int(o0.sum())} cells of 64^3", flush=True)
+        assert o0.sum() > 0, "empty object occupancy"
+        a._occ_check = (root0, name0, o0)
     srcs = list(mix.parse_sources(a.hand_data))
     if len(srcs) > 1 or a.mix_weights:
         st = ds.reweight(mix.parse_weights(a.mix_weights, srcs), seed=a.mix_seed)
@@ -414,6 +496,30 @@ def main():
     print(f"slots: hand {nh} tensors from {a.init_hand_lora or 'scratch'}, obj {no} from {a.init_obj_lora or 'scratch'}; "
           f"exchange blocks {xb}",
           flush=True)
+    if a.init_pair:
+        sd = torch.load(a.init_pair, map_location="cuda")
+        own = {k for k, p in model.named_parameters() if trainable(k)}
+        miss = own - set(sd)
+        if miss:
+            raise KeyError(f"--init-pair lacks {len(miss)} trainable tensors, e.g. {sorted(miss)[:5]}")
+        model.load_state_dict({k: v for k, v in sd.items() if k in own}, strict=False)
+        print(f"init pair: {len(own)} tensors from {a.init_pair}", flush=True)
+    a._ss_enc = None
+    if jitter_on:
+        a._ss_enc = TB.load_frozen(SS_ENC)
+        root0, name0, o0 = a._occ_check  # the stored stage 1 target must be the encoder of this occupancy
+        ss = root0["ss_latent"] if isinstance(root0, dict) else json.loads(root0)["ss_latent"] if isinstance(root0, str) and root0.startswith("{") else str(root0)
+        z_st = torch.from_numpy(np.load(Path(ss) / name0 / "view00.npz")["z"].astype(np.float32)).cuda()
+        with torch.no_grad():
+            z_re = a._ss_enc(o0[None, None].float().cuda(), sample_posterior=False)[0].float()
+            z_id = a._ss_enc(rescale_occ(o0[None].cuda(), torch.ones(1, device="cuda"),
+                                         torch.full((1,), 0.3, device="cuda"))[:, None], sample_posterior=False)[0].float()
+        rel = float((z_re - z_st).norm() / z_st.norm())
+        rel_id = float((z_id - z_st).norm() / z_st.norm())
+        print(f"re-encode check: |z - z_stored| / |z_stored| = {rel:.4f} (identity rescale {rel_id:.4f})", flush=True)
+        assert rel < 0.05 and rel_id < 0.05, "re-encoded occupancy does not match the stored stage 1 target"
+        print(f"rho jitter: sd {a.rho_jitter} tail {a.rho_jitter_tail_p}@{a.rho_jitter_tail_sd} p0 {a.rho_jitter_p0}"
+              f"{' pool ' + a.rho_jitter_pool if a.rho_jitter_pool else ''} x{a.rho_jitter_scale}", flush=True)
     for n_, p in model.named_parameters():
         p.requires_grad = trainable(n_)
     tot = sum(p.numel() for p in model.parameters())
