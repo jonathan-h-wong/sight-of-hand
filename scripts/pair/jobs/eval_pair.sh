@@ -3,6 +3,8 @@
 # LORA_512_OBJ (stage 2 per part). Env: ROW, HAND_PAD (1.5), AMODAL (S3 prefix with val.tar), EVAL_ARGS
 # (--shard i/n, --no-exchange, --no-box-gate, --hard-amodal). KEYS: S3 key list
 # (default: the C1 / joint-flow val keys); PREP: prep prefix holding meta_val.parquet + obj_geo_val.parquet.
+# OBJ_DEPTHS (e.g. "gt hand learned"): one run per object-depth mode (eval_pair --obj-depth), rows <ROW>_<mode>, out
+#   eval_<ROW>_<mode>; RHO_HEAD (S3 rho_head.pt) for learned. Unset = the oracle depth as before.
 # OBJ_FROM_BOX=1: no obj_geo; the object crop is box_crop(meta box_obj, oracle depth, pad 1.5), as the hand's.
 set -ex
 W=/workspace; P=${PREP:-s3://xray-hands/work/joint/prep_v1}
@@ -21,6 +23,15 @@ if [ -n "${AMODAL:-}" ]; then mkdir -p $W/am; aws s3 cp --quiet $AMODAL/val.tar 
 # IMAGES_TAR (S3 tar) + IMAGES_DIR (dir inside it): replacement frames <dir>/<key>.jpg (--image-dir), e.g. Cycles twins
 if [ -n "${IMAGES_TAR:-}" ]; then mkdir -p $W/img; aws s3 cp --quiet $IMAGES_TAR - | tar -xf - -C $W/img
   WA="$WA --image-dir $W/img/$IMAGES_DIR"; fi
+if [ -n "${RHO_HEAD:-}" ]; then aws s3 cp --quiet $RHO_HEAD $W/rho_head.pt; WA="$WA --rho-head $W/rho_head.pt"; fi
 cd $PX
-python3 /root/code/scripts/pair/eval_pair.py --meta $W/meta_val.parquet $OG \
-  --keys $W/eval_keys.txt --hand-pad ${HAND_PAD:-1.5} $WA --row ${ROW:-pair} --out $OUT/eval_${ROW:-pair} ${EVAL_ARGS:-}
+if [ -z "${OBJ_DEPTHS:-}" ]; then
+  python3 /root/code/scripts/pair/eval_pair.py --meta $W/meta_val.parquet $OG \
+    --keys $W/eval_keys.txt --hand-pad ${HAND_PAD:-1.5} $WA --row ${ROW:-pair} --out $OUT/eval_${ROW:-pair} ${EVAL_ARGS:-}
+else
+  for dm in $OBJ_DEPTHS; do
+    python3 /root/code/scripts/pair/eval_pair.py --meta $W/meta_val.parquet $OG \
+      --keys $W/eval_keys.txt --hand-pad ${HAND_PAD:-1.5} $WA --row ${ROW:-pair}_$dm --out $OUT/eval_${ROW:-pair}_$dm \
+      --obj-depth $dm ${EVAL_ARGS:-}
+  done
+fi

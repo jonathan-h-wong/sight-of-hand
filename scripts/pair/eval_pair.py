@@ -260,13 +260,16 @@ def main():
                     "minutes per frame on large object meshes; the benchmark scorer measures it instead)")
     ap.add_argument("--image-dir", help="replacement RGB frames <dir>/<key>.jpg (same camera and size, e.g. the Cycles "
                     "twins of scripts/m2/twin_dexycb.py); the label matte, geometry and boxes stay DexYCB's")
-    ap.add_argument("--obj-depth", default="gt", choices=["gt", "hand", "union", "register"],
+    ap.add_argument("--obj-depth", default="gt", choices=["gt", "hand", "union", "register", "learned"],
                     help="object crop depth r_obj: gt (oracle part distance), hand (r_obj = r_hand), union (r_obj = rho "
                     "* r_hand, rho from one stock-Pixal3D stage 1 pass on the union crop of both boxes, adapters off; "
                     "test-time depth resolution), register (one batched stage 1 call: stock on the union crop + the hand "
                     "and object slots on their crops, exchange off; each part's front surface is scale-registered to "
                     "the union's along shared rays). The hand keeps its oracle depth.")
     ap.add_argument("--union-pad", type=float, default=1.5)
+    ap.add_argument("--rho-head", help="--obj-depth learned: scripts/rho/train_rho.py checkpoint (rho_head.pt). Both "
+                    "slots run stage 1 with the exchange off (r-free latents), the head reads them and the crops' "
+                    "records, r_obj = exp(mu) * r_hand")
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
     faulthandler.dump_traceback_later(900, repeat=True)  # setup stuck for 15 min (seen on some hosts) dumps stacks
@@ -315,6 +318,13 @@ def main():
         GL.load_slot(fm, torch.load(a.lora_ss_obj, map_location="cuda"), "obj")
         print("pair at init: C1 hand + C1-box object slots, exchange zero", flush=True)
     fm.to("cuda")
+    rho_head = None
+    if a.obj_depth == "learned":
+        from sight_of_hand.pair.rho_head import RhoHead
+        ck = torch.load(a.rho_head, map_location="cuda")
+        rho_head = RhoHead(dim=ck["args"]["dim"], depth=ck["args"]["depth"]).cuda().eval()
+        rho_head.load_state_dict(ck["model"])
+        print(f"rho head: val {ck.get('val')}", flush=True)
     fdt = next(fm.parameters()).dtype
     ddt = next(dec.parameters()).dtype
     meshes = Meshes(a.data)
@@ -390,6 +400,23 @@ def main():
                     rr_.update(est, seconds_register=time.time() - tsec)
                     rho = est["rho_reg"] if np.isfinite(est["rho_reg"]) else 1.0
                     rr_["fallback"] = not np.isfinite(est["rho_reg"])
+                if a.obj_depth == "learned":
+                    tsec = time.time()
+                    go0 = with_depth(geos["obj"], r_h)
+                    cs = []
+                    for g in (gh, go0):
+                        im_ = C.crop_image(rgba, K, g).astype(np.float32)
+                        im_ = Image.fromarray((im_[..., :3] * (im_[..., 3:] / 255.0)).astype(np.uint8))
+                        cs.append(pipe.get_proj_cond_ss([im_], camera_angle_x=g["camera_angle_x"], distance=G.D_N,
+                                                        mesh_scale=g["mesh_scale"]))
+                    xl = sample_free(fm, smp, sp, cs, [HAND, OBJ], a.seed).float()
+                    tt_ = lambda v: torch.as_tensor(np.asarray(v), device="cuda").float()[None]  # noqa: E731
+                    with torch.autocast("cuda", torch.bfloat16):
+                        mu, ls = rho_head(xl[0:1], xl[1:2], tt_(gh["R"]), tt_(gh["L_n"]).view(1),
+                                          tt_(go0["R"]), tt_(go0["L_n"]).view(1))
+                    rho = float(torch.exp(mu)[0])
+                    rr_.update(rho_learned=rho, log_sigma=float(ls[0]), seconds_learned=time.time() - tsec,
+                               lat_mean=float(xl.mean()), lat_std=float(xl.std()))
                 rr_["rho_used"] = rho
                 rows.append(rr_)
                 print(f"[rho] gt {r_o / r_h:.3f} used {rho:.3f}", flush=True)

@@ -1,0 +1,171 @@
+"""Train the learned-registration head (sight_of_hand.pair.rho_head) on encoded stage 1 latents. GPU (any).
+
+Data   per part, the box-crop encodings' ss64 latents <root>/<split>/ss_latents/<SS_NAME>/<key>/view00.npz (z: 8 x
+       16^3, the VAE latent the decoder reads) and the crop records (crop_geo_*.parquet: R, r, L_n). Target
+       y = log(r_obj / r_hand) from the records (r = the GT part distance the crops were cut at); inputs are r-free.
+       Training inputs are the GT latents with flow noise: z' = (1 - t) z + t eps, t ~ U(0, --noise-max) per part, a
+       stand-in for the gap between encoded and sampled latents (eval on sampled latents: eval_pair --obj-depth learned).
+Loss   Gaussian NLL of log rho (mu, log sigma); AdamW, warmup + cosine.
+Val    clean val latents: |rho_hat / rho - 1| median / p90 (percent), against rho = 1 (object at the hand's depth) and
+       rho = the train median; sigma calibration (fraction with |y - mu| < sigma; 0.68 if calibrated).
+Saves  <out>/rho_head.pt ({"model": state dict, "args": ...}), <out>/val_pred.parquet, <out>/log.jsonl.
+
+    python train_rho.py --hand-root /workspace/ch --obj-root /workspace/co --hand-geo 'ch_geo/*.parquet' \\
+        --obj-geo 'co_geo/*.parquet' --out out/rho
+"""
+import argparse
+import glob
+import json
+import math
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import torch
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT))
+from sight_of_hand.b0 import crop as C  # noqa: E402
+from sight_of_hand.pair.rho_head import RhoHead, nll  # noqa: E402
+
+SS_NAME = "ss_enc_conv3d_16l8_fp16_64_view"
+
+
+def geo_table(pattern):
+    fs = sorted(glob.glob(pattern))
+    if not fs:
+        raise FileNotFoundError(pattern)
+    df = pd.concat([pd.read_parquet(f) for f in fs]).drop_duplicates("key").set_index("key")
+    out = {}
+    for k, rec in df.iterrows():
+        g = C.from_record(rec.to_dict())
+        out[k] = (g["R"].astype(np.float32), float(g["r"]), float(g["L_n"]))
+    return out
+
+
+def lat_keys(root, split):
+    d = Path(root) / split / "ss_latents" / SS_NAME
+    return {p.parent.name: p for p in d.glob("*/view00.npz")}
+
+
+def load_split(a, split, geo_h, geo_o, limit=0):
+    kh, ko = lat_keys(a.hand_root, split), lat_keys(a.obj_root, split)
+    keys = sorted(k for k in kh if k in ko and k in geo_h and k in geo_o)
+    if limit:
+        keys = keys[:limit]
+    print(f"{split}: hand {len(kh)} obj {len(ko)} latents, {len(keys)} pairs with both crops' records", flush=True)
+
+    def one(k):
+        return (np.load(kh[k])["z"].astype(np.float16), np.load(ko[k])["z"].astype(np.float16))
+
+    with ThreadPoolExecutor(16) as ex:
+        zs = list(ex.map(one, keys))
+    zh = torch.from_numpy(np.stack([z[0] for z in zs]))
+    zo = torch.from_numpy(np.stack([z[1] for z in zs]))
+    Rh = torch.from_numpy(np.stack([geo_h[k][0] for k in keys]))
+    Ro = torch.from_numpy(np.stack([geo_o[k][0] for k in keys]))
+    Lh = torch.tensor([geo_h[k][2] for k in keys])
+    Lo = torch.tensor([geo_o[k][2] for k in keys])
+    y = torch.tensor([math.log(geo_o[k][1] / geo_h[k][1]) for k in keys])
+    return {"keys": keys, "zh": zh, "zo": zo, "Rh": Rh, "Ro": Ro, "Lh": Lh, "Lo": Lo, "y": y}
+
+
+def batch_of(D, idx, dev):
+    return {k: D[k][idx].to(dev, non_blocking=True) for k in ("zh", "zo", "Rh", "Ro", "Lh", "Lo", "y")}
+
+
+@torch.no_grad()
+def evaluate(model, D, dev, y_ref, bs=128):
+    model.eval()
+    mus, lss = [], []
+    for s in range(0, len(D["y"]), bs):
+        b = batch_of(D, torch.arange(s, min(s + bs, len(D["y"]))), dev)
+        with torch.autocast(dev if isinstance(dev, str) else "cuda", torch.bfloat16):
+            mu, ls = model(b["zh"].float(), b["zo"].float(), b["Rh"], b["Lh"], b["Ro"], b["Lo"])
+        mus.append(mu.cpu())
+        lss.append(ls.cpu())
+    model.train()
+    mu, ls, y = torch.cat(mus), torch.cat(lss), D["y"]
+    pct = lambda d: (d.exp() - 1).abs() * 100  # noqa: E731  |rho_hat / rho - 1| in percent
+    e, e1, em = pct(mu - y), pct(-y), pct(y_ref - y)
+    return {"err_med": float(e.median()), "err_p90": float(e.quantile(0.9)), "within1": float((e < 1).float().mean()),
+            "within2": float((e < 2).float().mean()), "naive_med": float(e1.median()), "naive_p90": float(e1.quantile(0.9)),
+            "trainmed_med": float(em.median()), "calib68": float(((mu - y).abs() < ls.exp()).float().mean()),
+            "nll": float(nll(mu, ls, y))}, mu, ls
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--hand-root", required=True)
+    ap.add_argument("--obj-root", required=True)
+    ap.add_argument("--hand-geo", required=True, help="glob of the hand encoding's crop_geo_*.parquet")
+    ap.add_argument("--obj-geo", required=True)
+    ap.add_argument("--steps", type=int, default=20000)
+    ap.add_argument("--batch", type=int, default=64)
+    ap.add_argument("--lr", type=float, default=3e-4)
+    ap.add_argument("--wd", type=float, default=0.05)
+    ap.add_argument("--warmup", type=int, default=500)
+    ap.add_argument("--noise-max", type=float, default=0.3)
+    ap.add_argument("--dim", type=int, default=256)
+    ap.add_argument("--depth", type=int, default=4)
+    ap.add_argument("--val-every", type=int, default=1000)
+    ap.add_argument("--limit", type=int, default=0)
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--out", required=True)
+    a = ap.parse_args()
+    torch.manual_seed(a.seed)
+    out = Path(a.out)
+    out.mkdir(parents=True, exist_ok=True)
+    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    geo_h, geo_o = geo_table(a.hand_geo), geo_table(a.obj_geo)
+    tr = load_split(a, "train", geo_h, geo_o, a.limit)
+    va = load_split(a, "val", geo_h, geo_o, a.limit // 5 if a.limit else 0)
+    y_ref = float(tr["y"].median())
+    print(f"log rho train: median {y_ref:.4f} sd {float(tr['y'].std()):.4f}; val sd {float(va['y'].std()):.4f}", flush=True)
+    model = RhoHead(dim=a.dim, depth=a.depth).to(dev)
+    print(f"{sum(p.numel() for p in model.parameters()) / 1e6:.2f}M parameters", flush=True)
+    opt = torch.optim.AdamW(model.parameters(), lr=a.lr, weight_decay=a.wd)
+    sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda s: min(1.0, (s + 1) / a.warmup) * 0.5 *
+                                              (1 + math.cos(math.pi * min(1.0, s / a.steps))))
+    log = open(out / "log.jsonl", "a")
+    n, t0, best = len(tr["y"]), time.time(), None
+    run = []
+    for step in range(1, a.steps + 1):
+        b = batch_of(tr, torch.randint(0, n, (a.batch,)), dev)
+        zh, zo = b["zh"].float(), b["zo"].float()
+        th = torch.rand(a.batch, 1, 1, 1, 1, device=dev) * a.noise_max
+        to = torch.rand(a.batch, 1, 1, 1, 1, device=dev) * a.noise_max
+        zh = (1 - th) * zh + th * torch.randn_like(zh)
+        zo = (1 - to) * zo + to * torch.randn_like(zo)
+        with torch.autocast(dev if isinstance(dev, str) else "cuda", torch.bfloat16):
+            mu, ls = model(zh, zo, b["Rh"], b["Lh"], b["Ro"], b["Lo"])
+        loss = nll(mu, ls, b["y"]) if step > a.warmup else ((mu - b["y"]) ** 2).mean() * 100
+        opt.zero_grad(set_to_none=True)
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        opt.step()
+        sched.step()
+        run.append(float((mu.detach() - b["y"]).abs().median()))
+        if step % 100 == 0:
+            print(f"step {step} loss {loss.item():.4f} train |dlog rho| med {np.median(run):.4f} "
+                  f"lr {sched.get_last_lr()[0]:.2e} {time.time() - t0:.0f}s", flush=True)
+            run = []
+        if step % a.val_every == 0 or step == a.steps:
+            m, mu_v, ls_v = evaluate(model, va, dev, y_ref)
+            m["step"] = step
+            print("val " + json.dumps({k: round(v, 4) for k, v in m.items()}), flush=True)
+            log.write(json.dumps(m) + "\n")
+            log.flush()
+            if best is None or m["err_med"] < best:
+                best = m["err_med"]
+                torch.save({"model": model.state_dict(), "args": vars(a), "val": m}, out / "rho_head.pt")
+                pd.DataFrame({"key": va["keys"], "y": va["y"].numpy(), "mu": mu_v.numpy(), "log_sigma": ls_v.numpy()}
+                             ).to_parquet(out / "val_pred.parquet")
+    torch.save({"model": model.state_dict(), "args": vars(a), "val": m}, out / "rho_head_last.pt")
+
+
+if __name__ == "__main__":
+    main()
