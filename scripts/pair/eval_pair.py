@@ -94,22 +94,26 @@ def with_depth(geo, r):
     return g
 
 
-def stock_ss(fm, smp, sp, cond, seed):
-    """One stage 1 sample from stock Pixal3D on the paired model: part label -1 turns both adapters and the part
-    embedding off, the exchange is disabled. Same sampler, CFG and rescale as the paired loop."""
+def sample_free(fm, smp, sp, conds, labels, seed):
+    """Stage 1 samples with the exchange off, one per (cond, part label) pair, batched: label -1 = stock Pixal3D (both
+    adapters and the part embedding off), 0 / 1 = the hand / object slot. Same sampler, CFG and rescale as the paired
+    loop; sample i starts from the noise of seed `seed` (as the paired loop's first pair)."""
     import torch
     fdt = next(fm.parameters()).dtype
-    lab = torch.tensor([-1], device="cuda")
+    lab = torch.tensor(labels, device="cuda")
+    n = len(labels)
     X.set_exchange(fm, lab, None, None, enabled=False)
-    x = torch.randn(1, fm.in_channels, *[fm.resolution] * 3, device="cuda",
-                    generator=torch.Generator(device="cuda").manual_seed(seed))
+    pos = {k: torch.cat([c["cond"][k] for c in conds]) for k in conds[0]["cond"]}
+    neg = {k: torch.cat([c["neg_cond"][k] for c in conds]) for k in conds[0]["neg_cond"]}
+    x = torch.cat([torch.randn(1, fm.in_channels, *[fm.resolution] * 3, device="cuda",
+                               generator=torch.Generator(device="cuda").manual_seed(seed)) for _ in range(n)])
     gi = sp["guidance_interval"]
     for t, tp in t_grid(sp["steps"], sp["rescale_t"]):
         GL.set_parts(fm, lab)
         if gi[0] <= t <= gi[1]:
-            cc = {k: torch.cat([cond["cond"][k], cond["neg_cond"][k]]) for k in cond["cond"]}
-            v2 = fm(torch.cat([x, x]).to(fdt), torch.full((2,), 1000 * t, device="cuda"), cc).float()
-            v_pos, v_neg = v2[:1], v2[1:]
+            cc = {k: torch.cat([pos[k], neg[k]]) for k in pos}
+            v2 = fm(torch.cat([x, x]).to(fdt), torch.full((2 * n,), 1000 * t, device="cuda"), cc).float()
+            v_pos, v_neg = v2[:n], v2[n:]
             v = sp["guidance_strength"] * v_pos + (1 - sp["guidance_strength"]) * v_neg
             gr = sp.get("guidance_rescale", 0.0)
             if gr > 0:
@@ -118,9 +122,56 @@ def stock_ss(fm, smp, sp, cond, seed):
                 x0r = x0c * (x0p.std(dim=dims, keepdim=True) / x0c.std(dim=dims, keepdim=True))
                 v = smp._xstart_to_pred(x, t, gr * x0r + (1 - gr) * x0c)
         else:
-            v = fm(x.to(fdt), torch.full((1,), 1000 * t, device="cuda"), cond["cond"]).float()
+            v = fm(x.to(fdt), torch.full((n,), 1000 * t, device="cuda"), pos).float()
         x = x - (t - tp) * v
     return x
+
+
+def stock_ss(fm, smp, sp, cond, seed):
+    return sample_free(fm, smp, sp, [cond], [-1], seed)
+
+
+def front_by_ray(occ, geo, K, shape, bin_px):
+    """Occupied cells -> {image ray bin: nearest cell distance} (camera-frame metres at the crop's r), with the bin's
+    image pixel (for the label lookup). Bins are bin_px image pixels square."""
+    c = np.argwhere(occ)
+    if not len(c):
+        return pd.DataFrame(columns=["bin", "d", "u", "v"])
+    p = C.grid_to_cam((c + 0.5) / occ.shape[0] - 0.5, geo)
+    uv = p @ K.T
+    u, v = uv[:, 0] / uv[:, 2], uv[:, 1] / uv[:, 2]
+    H, W = shape
+    ok = (p[:, 2] > 0) & (u >= 0) & (u < W) & (v >= 0) & (v < H)
+    nb = int(np.ceil(W / bin_px))
+    df = pd.DataFrame({"bin": (v[ok] // bin_px).astype(int) * nb + (u[ok] // bin_px).astype(int),
+                       "d": np.linalg.norm(p[ok], axis=1), "u": u[ok], "v": v[ok]})
+    return df.loc[df.groupby("bin").d.idxmin()].set_index("bin")
+
+
+def register_rho(occ_u, geo_u, occ_h, geo_h, occ_o, geo_o, K, lab):
+    """Scale-register each part's stage 1 front surface to the stock union's, per shared image ray. A part crop at a
+    wrong depth is the true geometry scaled about the camera centre, so along a ray the union / part front distance
+    ratio is that part's scale: s = median over the rays the part's label covers. rho = (r_o s_o) / (r_h s_h) (the
+    union's own scale cancels)."""
+    bin_px = max(1.0, geo_u["L_n"] * K[0, 0] / occ_u.shape[0])  # one union cell in image pixels
+    fu = front_by_ray(occ_u, geo_u, K, lab.shape, bin_px)
+    out = {"bin_px": bin_px, "rho_reg": np.nan}
+    if not len(fu):
+        return out
+    fu["lab"] = lab[fu.v.astype(int), fu.u.astype(int)]
+    s = {}
+    for name, o, g, k in (("hand", occ_h, geo_h, 1), ("obj", occ_o, geo_o, 2)):
+        fp = front_by_ray(o, g, K, lab.shape, bin_px)
+        fp = fp[lab[fp.v.astype(int), fp.u.astype(int)] == k] if len(fp) else fp
+        j = fu[fu.lab == k].join(fp[["d"]], rsuffix="_p", how="inner")
+        out[f"n_rays_{name}"] = int(len(j))
+        if len(j) >= 5:
+            ratio = j.d / j.d_p
+            s[name] = float(np.median(ratio))
+            out[f"scale_spread_{name}"] = float(ratio.quantile(0.75) / ratio.quantile(0.25))
+    if len(s) == 2:
+        out["rho_reg"] = (geo_o["r"] * s["obj"]) / (geo_h["r"] * s["hand"])
+    return out
 
 
 def union_rho(occ, geo_u, K, lab, gap=1.5):
@@ -209,10 +260,12 @@ def main():
                     "minutes per frame on large object meshes; the benchmark scorer measures it instead)")
     ap.add_argument("--image-dir", help="replacement RGB frames <dir>/<key>.jpg (same camera and size, e.g. the Cycles "
                     "twins of scripts/m2/twin_dexycb.py); the label matte, geometry and boxes stay DexYCB's")
-    ap.add_argument("--obj-depth", default="gt", choices=["gt", "hand", "union"],
+    ap.add_argument("--obj-depth", default="gt", choices=["gt", "hand", "union", "register"],
                     help="object crop depth r_obj: gt (oracle part distance), hand (r_obj = r_hand), union (r_obj = rho "
                     "* r_hand, rho from one stock-Pixal3D stage 1 pass on the union crop of both boxes, adapters off; "
-                    "test-time depth resolution). The hand keeps its oracle depth.")
+                    "test-time depth resolution), register (one batched stage 1 call: stock on the union crop + the hand "
+                    "and object slots on their crops, exchange off; each part's front surface is scale-registered to "
+                    "the union's along shared rays). The hand keeps its oracle depth.")
     ap.add_argument("--union-pad", type=float, default=1.5)
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
@@ -318,6 +371,25 @@ def main():
                     rr_.update(est, seconds_union=time.time() - tsec, union_side_mm=float(gu["side_mm"]))
                     rho = est["rho_aabb"] if np.isfinite(est["rho_aabb"]) else 1.0
                     rr_["fallback"] = not np.isfinite(est["rho_aabb"])
+                if a.obj_depth == "register":
+                    tsec = time.time()
+                    bh, bo = np.asarray(m["box_hand"], float), np.asarray(m["box_obj"], float)
+                    ub = (min(bh[0], bo[0]), min(bh[1], bo[1]), max(bh[2], bo[2]), max(bh[3], bo[3]))
+                    gu = BC.box_crop(ub, K, r_h, a.union_pad, 512)
+                    go0 = with_depth(geos["obj"], r_h)  # any depth: without the exchange the slot output is r-free
+                    cs = []
+                    for g in (gu, gh, go0):
+                        im_ = C.crop_image(rgba, K, g).astype(np.float32)
+                        im_ = Image.fromarray((im_[..., :3] * (im_[..., 3:] / 255.0)).astype(np.uint8))
+                        cs.append(pipe.get_proj_cond_ss([im_], camera_angle_x=g["camera_angle_x"], distance=G.D_N,
+                                                        mesh_scale=g["mesh_scale"]))
+                    xr = sample_free(fm, smp, sp, cs, [-1, HAND, OBJ], a.seed)
+                    oc = (dec(xr.to(ddt)) > 0)[:, 0].cpu().numpy()
+                    lab = np.asarray(Image.open(io.BytesIO(raw[key]["png"])))
+                    est = register_rho(oc[0], gu, oc[1], gh, oc[2], go0, K, lab)
+                    rr_.update(est, seconds_register=time.time() - tsec)
+                    rho = est["rho_reg"] if np.isfinite(est["rho_reg"]) else 1.0
+                    rr_["fallback"] = not np.isfinite(est["rho_reg"])
                 rr_["rho_used"] = rho
                 rows.append(rr_)
                 print(f"[rho] gt {r_o / r_h:.3f} used {rho:.3f}", flush=True)
