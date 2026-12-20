@@ -45,6 +45,7 @@ from sight_of_hand.pair import exchange as X  # noqa: E402
 from sight_of_hand.pair import gated_lora as GL  # noqa: E402
 
 SS_ENC = "microsoft/TRELLIS-image-large/ckpts/ss_enc_conv3d_16l8_fp16"
+SS_DEC = "microsoft/TRELLIS-image-large/ckpts/ss_dec_conv3d_16l8_fp16"
 SS_DIR, C64_DIR = "ss_latents/ss_enc_conv3d_16l8_fp16_64_view", "shape_latents/shape_enc_next_dc_f16c32_fp16_1024_view"
 
 
@@ -272,13 +273,15 @@ def install_losses(trainer_cls, a, model_raw):
         c = encode(self, cond, kw)
         B, dev = x_0.shape[0], x_0.device
         P = B // 2
-        occ = pr.pop("occ", None)
-        if occ is not None:  # noisy object depth: crop at r e^eps, target = the GT occupancy seen from that crop
+        pr.pop("occ", None)
+        if a._ss_dec is not None:  # noisy object depth: crop at r e^eps, target = the GT occupancy seen from that crop
             eps = jitter_eps(P, a).to(dev)
             j = eps != 0
             if j.any():
                 s_ = torch.exp(-eps[j])
-                o = rescale_occ(occ[1::2][j].to(dev), s_, pr["L"][1::2][j].float().to(dev))
+                with torch.no_grad():  # the object's 64^3 occupancy, decoded from its stored stage 1 target
+                    occ = (a._ss_dec(x_0[1::2][j].float()) > 0)[:, 0].to(torch.uint8)
+                o = rescale_occ(occ, s_, pr["L"][1::2][j].float().to(dev))
                 z = a._ss_enc(o[:, None], sample_posterior=False).to(x_0.dtype)
                 x_0 = x_0.clone()
                 x_0[1::2][j] = z
@@ -458,15 +461,12 @@ def main():
     geo_h, geo_o = geo_table(a.hand_geo), geo_table(a.obj_geo)
     ds = PairDataset(build_ds(datasets, cfg, a.hand_data, "train", TB),
                      build_ds(datasets, cfg, a.obj_data, "train", TB), geo_h, geo_o, boxes, a.amodal_dir,
-                     with_occ=jitter_on)
+                     with_occ=False)
     print(f"dataset: {ds.stats}", flush=True)
-    if jitter_on:  # fail fast: the object occupancy must load (a broken item would only be skipped)
+    if jitter_on:
         k0 = ds.keys[0]
         root0, name0, _ = ds.inst[OBJ][k0]
-        o0 = occ64(root0, name0)
-        print(f"occupancy check {k0}: {int(o0.sum())} cells of 64^3", flush=True)
-        assert o0.sum() > 0, "empty object occupancy"
-        a._occ_check = (root0, name0, o0)
+        a._occ_check = (root0, name0)
     srcs = list(mix.parse_sources(a.hand_data))
     if len(srcs) > 1 or a.mix_weights:
         st = ds.reweight(mix.parse_weights(a.mix_weights, srcs), seed=a.mix_seed)
@@ -504,12 +504,24 @@ def main():
             raise KeyError(f"--init-pair lacks {len(miss)} trainable tensors, e.g. {sorted(miss)[:5]}")
         model.load_state_dict({k: v for k, v in sd.items() if k in own}, strict=False)
         print(f"init pair: {len(own)} tensors from {a.init_pair}", flush=True)
-    a._ss_enc = None
+    a._ss_enc = a._ss_dec = None
     if jitter_on:
-        a._ss_enc = TB.load_frozen(SS_ENC)
-        root0, name0, o0 = a._occ_check  # the stored stage 1 target must be the encoder of this occupancy
+        # The train shards keep only the 512 shape latents, so the object's 64^3 occupancy is decoded from its stored
+        # stage 1 latent (ss VAE decoder) and re-encoded after the depth rescale. Check: decode -> encode returns the
+        # stored latent, and (where the 1024 latent exists) the decoded occupancy matches the encoded cells.
+        a._ss_enc, a._ss_dec = TB.load_frozen(SS_ENC), TB.load_frozen(SS_DEC)
+        root0, name0 = a._occ_check
         ss = root0["ss_latent"] if isinstance(root0, dict) else json.loads(root0)["ss_latent"] if isinstance(root0, str) and root0.startswith("{") else str(root0)
         z_st = torch.from_numpy(np.load(Path(ss) / name0 / "view00.npz")["z"].astype(np.float32)).cuda()
+        with torch.no_grad():
+            o0 = (a._ss_dec(z_st[None]) > 0)[0, 0].to(torch.uint8)
+        print(f"occupancy check {name0}: decoded {int(o0.sum())} cells of 64^3", flush=True)
+        assert o0.sum() > 0, "empty decoded object occupancy"
+        try:
+            og = occ64(root0, name0).cuda()
+            print(f"decoded vs encoded cells IoU {float((og & o0).sum() / (og | o0).sum()):.4f}", flush=True)
+        except FileNotFoundError:
+            pass
         with torch.no_grad():
             z_re = a._ss_enc(o0[None, None].float().cuda(), sample_posterior=False)[0].float()
             z_id = a._ss_enc(rescale_occ(o0[None].cuda(), torch.ones(1, device="cuda"),

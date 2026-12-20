@@ -1,5 +1,5 @@
 # Noisy-depth fine-tune smoke test on one GPU: train_pair.py --init-pair pair_s0 --rho-jitter for 20 steps on the DexYCB
-# val encodings standing in for train. Checks the occupancy load, the re-encode match and the jittered step; not results.
+# val encodings standing in for train. Checks the decoded occupancy, the re-encode match and the jittered step; not results.
 set -ex
 W=/workspace; P=s3://xray-hands/work/joint/prep_v1; T=s3://xray-hands/train/b0_dexycb_s0_v1; J=s3://xray-hands/work/b0/jobs
 mkdir -p $W/ch $W/co $W/geo
