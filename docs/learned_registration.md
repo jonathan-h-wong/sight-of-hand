@@ -95,3 +95,26 @@ The NLL-trained sigma is too small: |y - mu| < sigma on 41% of val pairs (68% if
 |y - mu| / sigma gives one temperature, T = 1.89: sigma x T covers 67% within 1 and 90% within 2 (95% if Gaussian, so the
 tail is heavier than Gaussian). sigma does rank the errors (Spearman 0.57; approach frames get 1.64% vs 0.55% median
 sigma), and the top 10% of sigma holds half of the > 5% errors.
+
+## Benchmark: DexYCB lcd_v1 with the v2 head (494 contact frames, test split)
+
+M3 model (m3r_pair + m3r 512 stage 2), object depth from `rho_m3_v2b` on the model's own sampled latents, scored by
+sight-of-hand-eval `score.py` (wrist-aligned; mm). MANO fits from this run (`bench_m3v2_mano`).
+
+| median | hand MPJPE | hand CD | obj CD | obj F@5 | obj F@10 | contact hand F@5 | contact obj F@5 |
+|---|---|---|---|---|---|---|---|
+| Ours, true depth | 8.30 | 3.01 | 3.58 | 0.76 | 1.00 | 0.65 | 0.86 |
+| **Ours, learned depth (v2)** | 8.73 | 3.17 | **6.88** | **0.42** | **0.76** | 0.60 | **0.43** |
+| HORT | 7.92 | 3.25 | 7.54 | 0.36 | 0.69 | 0.62 | 0.36 |
+| HOISDF | 8.10 | 3.33 | 9.50 | 0.29 | 0.57 | 0.62 | 0.24 |
+| MCC-HO | 7.92 | 3.25 | 19.67 | 0.17 | 0.34 | 0.61 | 0.11 |
+
+Means: learned depth obj CD 10.55, F@5 0.47 against HORT 8.59, 0.40 (true depth 5.62, 0.71). Per frame we beat HORT's
+object chamfer on 52%.
+
+- The depth ratio on these frames is worse than on val: |rho_hat / rho - 1| median 1.33%, p90 3.5% (val contact frames
+  0.69%, 2.1%); sigma covers 27%. Test split and sampled latents both differ from val, and this run does not separate
+  them.
+- Object chamfer follows the depth error: < 0.5% (115 frames) 3.8 vs HORT 7.1; 0.5-1% (89) 4.4 vs 6.7; 1-2% (131) 7.2
+  vs 7.5; 2-5% (139) 12.3 vs 8.3; > 5% (21) 28.2 vs 16.2. Below 1% depth error (41% of frames) the reconstruction is
+  close to the true-depth row; above 2% HORT wins.
