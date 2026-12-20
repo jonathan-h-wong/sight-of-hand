@@ -97,3 +97,161 @@ class RhoHead(nn.Module):
 
 def nll(mu, log_sigma, y):
     return (0.5 * ((y - mu) / log_sigma.exp()) ** 2 + log_sigma).mean()
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# v2: per-part self-attention, global self-attention (coarse rho), then a plane sweep of hand -> object
+# cross-attention with relative 3D position (fine rho).
+# ---------------------------------------------------------------------------------------------------------------
+
+def token_positions(R, L, R_ref, res=RES // 2):
+    """Token-centre positions at unit depth, in the reference (hand) crop's frame: (B, res^3, 3)."""
+    B = R.shape[0]
+    g = cell_centres(res, R.device, R.dtype)[None].expand(B, -1, -1)
+    p = grid_to_cam(g, R, torch.ones(B, device=R.device, dtype=R.dtype), L)
+    return torch.einsum("bij,bnj->bni", R_ref, p)
+
+
+class Rope3D(nn.Module):
+    """Rotary encoding of 3D positions, one frequency band per head (log-spaced over all heads), so q . k of a hand
+    token at p_h and an object token at rho p_o depends on p_h - rho p_o only. Positions are in units of the hand's
+    depth (1% of depth ~ 5 mm at 0.5 m). The last head_dim - 6 * n_per_head dims of each head are not rotated."""
+
+    def __init__(self, heads, head_dim, lam_min=0.004, lam_max=2.0):
+        super().__init__()
+        self.n = head_dim // 6  # frequencies per head per axis
+        lam = torch.logspace(math.log10(lam_min), math.log10(lam_max), heads * self.n).view(heads, self.n)
+        self.register_buffer("omega", 2 * math.pi / lam, persistent=False)  # (H, n)
+        self.rot = 6 * self.n
+
+    def angles(self, pos):
+        """pos (..., N, 3) -> (..., H, N, 3n): per head, axis-major angles."""
+        a = pos[..., None, :, :, None] * self.omega[:, None, None, :]  # (..., H, N, 3, n)
+        return a.flatten(-2)
+
+    def apply(self, x, ang):
+        """x (..., H, N, Dh), ang (..., H, N, 3n) broadcastable."""
+        xr, xp = x[..., :self.rot], x[..., self.rot:]
+        x1, x2 = xr[..., 0::2], xr[..., 1::2]
+        c, s = ang.cos().to(x.dtype), ang.sin().to(x.dtype)
+        r = torch.stack([x1 * c - x2 * s, x1 * s + x2 * c], -1).flatten(-2)
+        return torch.cat([r, xp.expand(*r.shape[:-1], -1)], -1)
+
+
+class SweepCross(nn.Module):
+    """Pre-norm cross-attention block (queries: hand tokens; keys/values: object tokens) with 3D RoPE."""
+
+    def __init__(self, dim, heads, rope):
+        super().__init__()
+        self.h, self.dh, self.rope = heads, dim // heads, rope
+        self.nq, self.nk = nn.LayerNorm(dim), nn.LayerNorm(dim)
+        self.q, self.k, self.v, self.o = (nn.Linear(dim, dim) for _ in range(4))
+        self.n2 = nn.LayerNorm(dim)
+        self.mlp = nn.Sequential(nn.Linear(dim, 4 * dim), nn.GELU(), nn.Linear(4 * dim, dim))
+
+    def heads(self, x):
+        return x.unflatten(-1, (self.h, self.dh)).transpose(-2, -3)  # (..., H, N, Dh)
+
+    def forward(self, xh, xo, ang_h, ang_o):
+        """xh (B, [K,] Nh, D) hand tokens (per candidate after the first block); xo (B, No, D); ang_h (B, H, Nh, .);
+        ang_o (B, K, H, No, .) object angles at each candidate rho. -> (B, K, Nh, D)."""
+        B, K = ang_o.shape[:2]
+        q = self.rope.apply(self.heads(self.q(self.nq(xh))), ang_h if xh.dim() == 3 else ang_h[:, None])
+        if q.dim() == 4:
+            q = q[:, None].expand(-1, K, -1, -1, -1)
+        xo_n = self.nk(xo)
+        k = self.rope.apply(self.heads(self.k(xo_n))[:, None], ang_o)  # (B, K, H, No, Dh)
+        v = self.heads(self.v(xo_n))[:, None].expand(-1, K, -1, -1, -1)
+        a = F.scaled_dot_product_attention(q, k, v).transpose(-2, -3).flatten(-2)  # (B, K, Nh, D)
+        x = (xh if xh.dim() == 4 else xh[:, None]) + self.o(a)
+        return x + self.mlp(self.n2(x))
+
+
+class RhoHeadV2(nn.Module):
+    """Stems as v1 (8^3 tokens per part) -> `depth_self` self-attention layers within each part (shared weights, part
+    embedding) -> `depth_joint` global self-attention layers over both parts + CLS -> coarse (mu0, log sigma0).
+    Plane sweep: K candidates log rho_k = c + linspace(-half, half, K) around a centre c (mu0 at test time); the
+    object's token positions become rho_k p_o, the hand's stay p_h (hand depth = 1), and `depth_cross` hand -> object
+    cross-attention blocks with relative 3D RoPE score each candidate (mean-pooled hand tokens -> logit). Fine
+    log rho = soft-argmax over the candidates; sigma from the softmax spread times a learned scale."""
+
+    def __init__(self, dim=256, heads=8, depth_self=2, depth_joint=2, depth_cross=2, K=31, half=0.15, n_freq=6):
+        super().__init__()
+        self.n_freq, self.K, self.half = n_freq, K, half
+        self.stems = nn.ModuleList([Stem(dim), Stem(dim)])
+        self.geo_proj = nn.Linear(GEO_CH * (2 * n_freq + 1), dim)
+        self.part = nn.Parameter(torch.zeros(2, dim))
+        self.cls = nn.Parameter(torch.zeros(1, 1, dim))
+
+        def enc(d):
+            layer = nn.TransformerEncoderLayer(dim, heads, 4 * dim, dropout=0.0, activation="gelu", batch_first=True,
+                                               norm_first=True)
+            return nn.TransformerEncoder(layer, d, enable_nested_tensor=False)
+
+        self.self_tf, self.joint_tf = enc(depth_self), enc(depth_joint)
+        self.norm = nn.LayerNorm(dim)
+        self.out = nn.Sequential(nn.Linear(dim, dim), nn.GELU(), nn.Linear(dim, 2))
+        self.rope = Rope3D(heads, dim // heads)
+        self.cross = nn.ModuleList([SweepCross(dim, heads, self.rope) for _ in range(depth_cross)])
+        self.score = nn.Sequential(nn.LayerNorm(dim), nn.Linear(dim, dim), nn.GELU(), nn.Linear(dim, 1))
+        self.sig_scale = nn.Parameter(torch.zeros(()))
+        for t in (self.part, self.cls):
+            nn.init.trunc_normal_(t, std=0.02)
+        for m in (self.out[-1], self.score[-1]):
+            nn.init.zeros_(m.weight)
+            nn.init.zeros_(m.bias)
+
+    def offsets(self, device):
+        return torch.linspace(-self.half, self.half, self.K, device=device)
+
+    def forward(self, z_h, z_o, R_h, L_h, R_o, L_o, center=None, return_all=False):
+        B = z_h.shape[0]
+        toks, pos = [], []
+        for i, (z, R, L) in enumerate(((z_h, R_h, L_h), (z_o, R_o, L_o))):
+            geo = geometry(R.float(), L.float(), R_h.float()).to(z.dtype)
+            t = self.stems[i](torch.cat([z, geo], 1))
+            gp = F.avg_pool3d(geo.float(), 2).flatten(2).transpose(1, 2)
+            t = t + self.geo_proj(fourier(gp, self.n_freq)).to(t.dtype) + self.part[i].to(t.dtype)
+            toks.append(self.self_tf(t))
+            pos.append(token_positions(R.float(), L.float(), R_h.float()))
+        n = toks[0].shape[1]
+        x = self.joint_tf(torch.cat([self.cls.expand(B, -1, -1).to(toks[0].dtype)] + toks, 1))
+        y0 = self.out(self.norm(x[:, 0])).float()
+        mu0, ls0 = y0[:, 0], y0[:, 1].clamp(-7.0, 1.0)
+        xh, xo = x[:, 1:1 + n], x[:, 1 + n:]
+        c = mu0.detach() if center is None else center
+        lr = c[:, None] + self.offsets(z_h.device)[None]  # (B, K) candidate log rho
+        ang_h = self.rope.angles(pos[0])  # (B, H, N, 3n)
+        ang_o = self.rope.angles(pos[1][:, None] * lr.exp()[..., None, None])  # (B, K, H, N, 3n)
+        for blk in self.cross:
+            xh = blk(xh, xo, ang_h, ang_o)
+        logits = self.score(xh.mean(-2)).squeeze(-1).float()  # (B, K)
+        p = logits.softmax(-1)
+        mu = (p * lr).sum(-1)
+        var = (p * (lr - mu[:, None]) ** 2).sum(-1)
+        ls = (0.5 * (var + 1e-6).log() + self.sig_scale).clamp(-7.0, 1.0)
+        if return_all:
+            return {"mu": mu, "ls": ls, "mu0": mu0, "ls0": ls0, "logits": logits, "lr": lr}
+        return mu, ls
+
+
+def sweep_ce(logits, lr, y):
+    """Cross-entropy against the two-hot target: y linearly split between its neighbouring candidates (clamped to the
+    window). logits, lr (B, K); y (B,)."""
+    K = lr.shape[1]
+    step = lr[:, 1] - lr[:, 0]
+    f = ((y - lr[:, 0]) / step).clamp(0, K - 1 - 1e-4)
+    i0 = f.floor().long()
+    w1 = f - i0
+    tgt = torch.zeros_like(logits)
+    tgt.scatter_(1, i0[:, None], (1 - w1)[:, None])
+    tgt.scatter_add_(1, (i0 + 1).clamp(max=K - 1)[:, None], w1[:, None])
+    return -(tgt * logits.log_softmax(-1)).sum(-1).mean()
+
+
+def build_head(args):
+    """Construct the head a checkpoint's args describe (v1 when no arch is recorded)."""
+    if args.get("arch", "v1") == "v2":
+        return RhoHeadV2(dim=args["dim"], depth_self=args["depth_self"], depth_joint=args["depth_joint"],
+                         depth_cross=args["depth_cross"], K=args["sweep_k"], half=args["sweep_half"])
+    return RhoHead(dim=args["dim"], depth=args["depth"])

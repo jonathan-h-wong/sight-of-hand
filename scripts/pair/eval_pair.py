@@ -320,9 +320,9 @@ def main():
     fm.to("cuda")
     rho_head = None
     if a.obj_depth == "learned":
-        from sight_of_hand.pair.rho_head import RhoHead
+        from sight_of_hand.pair.rho_head import build_head
         ck = torch.load(a.rho_head, map_location="cuda")
-        rho_head = RhoHead(dim=ck["args"]["dim"], depth=ck["args"]["depth"]).cuda().eval()
+        rho_head = build_head(ck["args"]).cuda().eval()
         rho_head.load_state_dict(ck["model"])
         print(f"rho head: val {ck.get('val')}", flush=True)
     fdt = next(fm.parameters()).dtype

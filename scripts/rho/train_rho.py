@@ -29,7 +29,7 @@ import torch
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 from sight_of_hand.b0 import crop as C  # noqa: E402
-from sight_of_hand.pair.rho_head import RhoHead, nll  # noqa: E402
+from sight_of_hand.pair.rho_head import build_head, nll, sweep_ce  # noqa: E402
 
 SS_NAME = "ss_enc_conv3d_16l8_fp16_64_view"
 
@@ -86,21 +86,25 @@ def batch_of(D, idx, dev):
 @torch.no_grad()
 def evaluate(model, D, dev, y_ref, bs=128):
     model.eval()
-    mus, lss = [], []
+    mus, lss, mu0s = [], [], []
     for s in range(0, len(D["y"]), bs):
         b = batch_of(D, torch.arange(s, min(s + bs, len(D["y"]))), dev)
         with torch.autocast(dev if isinstance(dev, str) else "cuda", torch.bfloat16):
-            mu, ls = model(b["zh"].float(), b["zo"].float(), b["Rh"], b["Lh"], b["Ro"], b["Lo"])
+            o = model(b["zh"].float(), b["zo"].float(), b["Rh"], b["Lh"], b["Ro"], b["Lo"], return_all=True) \
+                if hasattr(model, "cross") else None
+            mu, ls = (o["mu"], o["ls"]) if o else model(b["zh"].float(), b["zo"].float(), b["Rh"], b["Lh"], b["Ro"],
+                                                        b["Lo"])
         mus.append(mu.cpu())
         lss.append(ls.cpu())
+        mu0s.append((o["mu0"] if o else mu).cpu())
     model.train()
-    mu, ls, y = torch.cat(mus), torch.cat(lss), D["y"]
+    mu, ls, y, mu0 = torch.cat(mus), torch.cat(lss), D["y"], torch.cat(mu0s)
     pct = lambda d: (d.exp() - 1).abs() * 100  # noqa: E731  |rho_hat / rho - 1| in percent
     e, e1, em = pct(mu - y), pct(-y), pct(y_ref - y)
     return {"err_med": float(e.median()), "err_p90": float(e.quantile(0.9)), "within1": float((e < 1).float().mean()),
             "within2": float((e < 2).float().mean()), "naive_med": float(e1.median()), "naive_p90": float(e1.quantile(0.9)),
             "trainmed_med": float(em.median()), "calib68": float(((mu - y).abs() < ls.exp()).float().mean()),
-            "nll": float(nll(mu, ls, y))}, mu, ls
+            "nll": float(nll(mu, ls, y)), "coarse_med": float(pct(mu0 - y).median())}, mu, ls
 
 
 def main():
@@ -120,6 +124,14 @@ def main():
     ap.add_argument("--noise-max", type=float, default=0.3)
     ap.add_argument("--dim", type=int, default=256)
     ap.add_argument("--depth", type=int, default=4)
+    ap.add_argument("--arch", default="v1", choices=["v1", "v2"], help="v2: plane-sweep cross-attention head")
+    ap.add_argument("--depth-self", type=int, default=2)
+    ap.add_argument("--depth-joint", type=int, default=2)
+    ap.add_argument("--depth-cross", type=int, default=2)
+    ap.add_argument("--sweep-k", type=int, default=31)
+    ap.add_argument("--sweep-half", type=float, default=0.15, help="sweep half-width in log rho")
+    ap.add_argument("--center-gt-p", type=float, default=0.5,
+                    help="v2 training: share of batches whose sweep is centred near the target (else on the coarse mu0)")
     ap.add_argument("--val-every", type=int, default=1000)
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--seed", type=int, default=0)
@@ -143,7 +155,7 @@ def main():
     y_ref = float(tr["y"].median())
     print(f"log rho train: median {y_ref:.4f} sd {float(tr['y'].std()):.4f}; "
           + "; ".join(f"{nm} val n {len(v['y'])} sd {float(v['y'].std()):.4f}" for nm, v in vas.items()), flush=True)
-    model = RhoHead(dim=a.dim, depth=a.depth).to(dev)
+    model = build_head(vars(a)).to(dev)
     print(f"{sum(p.numel() for p in model.parameters()) / 1e6:.2f}M parameters", flush=True)
     opt = torch.optim.AdamW(model.parameters(), lr=a.lr, weight_decay=a.wd)
     sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda s: min(1.0, (s + 1) / a.warmup) * 0.5 *
@@ -159,8 +171,20 @@ def main():
         zh = (1 - th) * zh + th * torch.randn_like(zh)
         zo = (1 - to) * zo + to * torch.randn_like(zo)
         with torch.autocast(dev if isinstance(dev, str) else "cuda", torch.bfloat16):
-            mu, ls = model(zh, zo, b["Rh"], b["Lh"], b["Ro"], b["Lo"])
-        loss = nll(mu, ls, b["y"]) if step > a.warmup else ((mu - b["y"]) ** 2).mean() * 100
+            if a.arch == "v2":
+                c = None
+                if torch.rand(()) < a.center_gt_p:
+                    c = b["y"] + (torch.rand_like(b["y"]) * 2 - 1) * 0.8 * a.sweep_half
+                o = model(zh, zo, b["Rh"], b["Lh"], b["Ro"], b["Lo"], center=c, return_all=True)
+                mu, ls = o["mu"], o["ls"]
+            else:
+                mu, ls = model(zh, zo, b["Rh"], b["Lh"], b["Ro"], b["Lo"])
+        if a.arch == "v2":
+            ce = sweep_ce(o["logits"], o["lr"], b["y"])
+            loss = (nll(o["mu0"], o["ls0"], b["y"]) + ce + nll(mu, ls, b["y"]) if step > a.warmup
+                    else ((o["mu0"] - b["y"]) ** 2).mean() * 100 + ce)
+        else:
+            loss = nll(mu, ls, b["y"]) if step > a.warmup else ((mu - b["y"]) ** 2).mean() * 100
         opt.zero_grad(set_to_none=True)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
