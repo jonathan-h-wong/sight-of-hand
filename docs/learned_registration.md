@@ -118,3 +118,18 @@ object chamfer on 52%.
 - Object chamfer follows the depth error: < 0.5% (115 frames) 3.8 vs HORT 7.1; 0.5-1% (89) 4.4 vs 6.7; 1-2% (131) 7.2
   vs 7.5; 2-5% (139) 12.3 vs 8.3; > 5% (21) 28.2 vs 16.2. Below 1% depth error (41% of frames) the reconstruction is
   close to the true-depth row; above 2% HORT wins.
+
+### Encoded vs sampled latents, on contact frames
+
+The earlier "no encoded -> sampled gap" for v1 was measured over all val frames, where the approach frames dominate the
+error. On contact frames alone there is a gap. On the 280 DexYCB val contact frames that also have a sampled-latent
+eval (E1, pair_s0, v1 head), v1 is 0.94% median on encoded latents and 1.34% on sampled ones (p90 3.1 -> 4.1); v2 is
+0.53% on the same frames, encoded. On the benchmark (test split, sampled) v2 is 1.33%. So most of the remaining
+benchmark error is probably the head reading sampled rather than encoded latents: the case for training it on
+sampled latents.
+
+### Detecting approach frames
+
+v2's sigma separates approach from contact frames with AUROC 0.85 (DexYCB 0.92, HOI4D 0.91, HO3D 0.80, ARCTIC 0.67).
+Keeping the 80% of frames with the lowest sigma drops the approach share from 26% to 13% and keeps 93% of contact frames
+(error median 0.69%, p90 2.5%). Every reconstruction eval so far (E1, lcd_v1) is contact frames only.
