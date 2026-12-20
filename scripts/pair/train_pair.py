@@ -304,7 +304,7 @@ def install_losses(trainer_cls, a, model_raw):
         terms["loss"] = terms["mse_hand"] + terms["mse_obj"]
         terms["exchange_on"] = (gate.amax(1) > 0).float().mean().detach()
         terms["inside_frac"] = gate.mean().detach()
-        if occ is not None:
+        if a._ss_dec is not None:
             terms["rho_eps_abs"] = torch.tensor(a._eps_abs, device=dev)
         if not a._checked:
             a._checked = True
