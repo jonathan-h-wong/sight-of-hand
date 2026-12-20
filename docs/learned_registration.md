@@ -62,3 +62,36 @@ Val on encoded (GT) stage 1 latents, |rho_hat / rho - 1| in percent; best checkp
   is not the sweep window missing: it is frames the latents do not settle.
 - sigma is overconfident (calib68 0.26-0.49, 0.68 if calibrated); a temperature fit on val is needed before using it.
 - Not yet measured on sampled latents (eval_pair --obj-depth learned); v1 showed no encoded -> sampled gap.
+
+### Where v2 fails: approach frames, not grasps
+
+Every set mixes grounded contact frames with "approach" frames: the hand within a few cm of the object but not
+touching it (`kind`, `min_sd_mm` in each build's index.parquet). Joined to the v2 val predictions (3,982 pairs):
+
+| set | contact median | contact p90 | approach median | approach p90 |
+|---|---|---|---|---|
+| DexYCB | **0.69** | 2.1 | 2.53 | 9.3 |
+| ARCTIC | **0.50** | 2.9 | 0.94 | 5.5 |
+| HO3D | **1.12** | 3.7 | 4.28 | 10.2 |
+| HOI4D | **0.86** | 3.0 | 3.21 | 11.2 |
+
+| v2 error bin | frames | share approach |
+|---|---|---|
+| < 0.5% | 1287 | 11% |
+| 0.5-1% | 855 | 14% |
+| 1-2% | 832 | 22% |
+| 2-5% | 653 | 47% |
+| 5-13% | 311 | 73% |
+| > 13% | 44 | 93% |
+
+Approach frames are 26% of val but 73% of the > 5% errors and 93% of the > 13% ones. By the GT hand-object distance:
+penetrating or touching 0.68% median, 0-5 mm 0.69%, 5-20 mm 1.30%, 20-50 mm 3.14% (p90 10.4%). Without contact the
+depth gap is genuinely unobserved: a 3-5 cm gap at 0.8 m is 4-6% of depth, the size of the errors. The DexYCB
+benchmark split (lcd_v1, 495 frames) is all contact frames, where v2's val error is 0.69% median, 2.1% p90.
+
+### Calibration
+
+The NLL-trained sigma is too small: |y - mu| < sigma on 41% of val pairs (68% if calibrated). The median of
+|y - mu| / sigma gives one temperature, T = 1.89: sigma x T covers 67% within 1 and 90% within 2 (95% if Gaussian, so the
+tail is heavier than Gaussian). sigma does rank the errors (Spearman 0.57; approach frames get 1.64% vs 0.55% median
+sigma), and the top 10% of sigma holds half of the > 5% errors.
