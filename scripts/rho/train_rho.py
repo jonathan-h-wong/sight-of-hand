@@ -84,7 +84,7 @@ def batch_of(D, idx, dev):
 
 
 @torch.no_grad()
-def evaluate(model, D, dev, y_ref, bs=128):
+def evaluate(model, D, dev, y_ref, bs=32):
     model.eval()
     mus, lss, mu0s = [], [], []
     for s in range(0, len(D["y"]), bs):

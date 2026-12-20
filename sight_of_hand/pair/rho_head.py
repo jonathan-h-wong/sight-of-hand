@@ -21,6 +21,7 @@ import math
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+import torch.utils.checkpoint
 
 from sight_of_hand.joint.exchange import grid_to_cam
 from sight_of_hand.pair.exchange import cell_centres
@@ -162,7 +163,9 @@ class SweepCross(nn.Module):
         xo_n = self.nk(xo)
         k = self.rope.apply(self.heads(self.k(xo_n))[:, None], ang_o)  # (B, K, H, No, Dh)
         v = self.heads(self.v(xo_n))[:, None].expand(-1, K, -1, -1, -1)
-        a = F.scaled_dot_product_attention(q, k, v).transpose(-2, -3).flatten(-2)  # (B, K, Nh, D)
+        sh = q.shape  # fold (B, K) so the fused (flash / memory-efficient) kernels apply; 5D inputs fall back to math
+        q, k, v = (t.expand(sh).reshape(B * K, *sh[2:]) for t in (q, k, v))
+        a = F.scaled_dot_product_attention(q, k, v).view(sh).transpose(-2, -3).flatten(-2)  # (B, K, Nh, D)
         x = (xh if xh.dim() == 4 else xh[:, None]) + self.o(a)
         return x + self.mlp(self.n2(x))
 
@@ -224,7 +227,10 @@ class RhoHeadV2(nn.Module):
         ang_h = self.rope.angles(pos[0])  # (B, H, N, 3n)
         ang_o = self.rope.angles(pos[1][:, None] * lr.exp()[..., None, None])  # (B, K, H, N, 3n)
         for blk in self.cross:
-            xh = blk(xh, xo, ang_h, ang_o)
+            if self.training and torch.is_grad_enabled():
+                xh = torch.utils.checkpoint.checkpoint(blk, xh, xo, ang_h, ang_o, use_reentrant=False)
+            else:
+                xh = blk(xh, xo, ang_h, ang_o)
         logits = self.score(xh.mean(-2)).squeeze(-1).float()  # (B, K)
         p = logits.softmax(-1)
         mu = (p * lr).sum(-1)
