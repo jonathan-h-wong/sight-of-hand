@@ -133,3 +133,24 @@ sampled latents.
 v2's sigma separates approach from contact frames with AUROC 0.85 (DexYCB 0.92, HOI4D 0.91, HO3D 0.80, ARCTIC 0.67).
 Keeping the 80% of frames with the lowest sigma drops the approach share from 26% to 13% and keeps 93% of contact frames
 (error median 0.69%, p90 2.5%). Every reconstruction eval so far (E1, lcd_v1) is contact frames only.
+
+## Noisy-depth stage 1 fine-tune on the benchmark
+
+`pair_s0_rhojit4`: pair_s0 (DexYCB) fine-tuned 4k steps with the object's depth jittered (sd 0.021 in log rho, 5% tail
+at 0.08, 20% exact); its target is the GT occupancy seen from the jittered crop (decoded from the stored stage 1 latent,
+rescaled, re-encoded). GT-depth val loss unchanged (obj t0.5 0.0502 -> 0.0504). Stage 2 s0_hand_512 / s0_obj_512,
+v2 head. DexYCB lcd_v1, 495 frames:
+
+| | median obj CD | median obj F@5 | mean obj CD | mean obj F@5 | median hand CD |
+|---|---|---|---|---|---|
+| M3, true depth | 3.58 | 0.76 | 5.62 | 0.71 | 3.01 |
+| M3, learned (v2) | 6.90 | 0.42 | 10.64 | 0.47 | 3.17 |
+| DexYCB + depth-noise fine-tune, learned (v2) | 6.99 | 0.40 | 9.71 | 0.48 | 2.85 |
+| HORT | 7.54 | 0.36 | 8.59 | 0.40 | 3.25 |
+
+The fine-tune does not absorb the depth error. On the eval's own object chamfer by rho-error bin it is better below
+0.5% (3.1 vs 3.8) and worse at 2-5% (11.2 vs 8.7), the frames it was meant to fix. The base models differ (DexYCB-only
+vs M3), so this is not a clean ablation, but the 2-5% bin moving the wrong way is not explained by that.
+
+Gating on v2's sigma (M3 row, same frames for both methods): lowest 80% sigma, ours 6.48 / 8.99 (median / mean obj CD)
+vs HORT 7.45 / 8.36; lowest 40%, 5.42 / 7.39 vs 7.38 / 8.17. Only the most confident 40% beats HORT on both.
