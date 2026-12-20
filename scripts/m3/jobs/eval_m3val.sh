@@ -4,12 +4,14 @@
 # (obj_geo_val.parquet), oracle depth and matte, as E1. Same frames and boxes for every model.
 # Env: PAIR, LORA_512_HAND, LORA_512_OBJ (S3), ROW, SETS (default "ho3d hoi4d arctic"), EVAL_ARGS.
 # OBJ_DEPTHS (e.g. "hand union"): one run per object-depth mode (eval_pair --obj-depth), rows <ROW>_<mode>,
-#   out eval_<ds>_<mode>; unset = the oracle depth as before.
+#   out eval_<ds>_<mode>; unset = the oracle depth as before. RHO_HEAD (S3 rho_head.pt) for --obj-depth learned.
 #   bash scripts/runpod/b0_submit.sh JOB scripts/m3/jobs/eval_m3val.sh GPU 14400 150 ROW=... PAIR=... LORA_512_*=...
 set -ex
 W=/workspace; E=s3://xray-hands/work/m3/eval_m3val_v1
 mkdir -p $W/lora
 for v in PAIR LORA_512_HAND LORA_512_OBJ; do aws s3 cp --quiet ${!v} $W/lora/$v.pt; done
+RH=""
+if [ -n "${RHO_HEAD:-}" ]; then aws s3 cp --quiet $RHO_HEAD $W/rho_head.pt; RH="--rho-head $W/rho_head.pt"; fi
 cd $PX
 for ds in ${SETS:-ho3d hoi4d arctic}; do
   B=s3://xray-hands/work/m3/boxes_${ds}_v1; mkdir -p $W/$ds
@@ -21,6 +23,6 @@ for ds in ${SETS:-ho3d hoi4d arctic}; do
     python3 /root/code/scripts/pair/eval_pair.py --meta $W/$ds/meta_val.parquet --obj-geo $W/$ds/obj_geo_val.parquet \
       --keys $W/$ds/keys.txt --prefix train/m3_${ds}_v1 --pair $W/lora/PAIR.pt \
       --lora-512-hand $W/lora/LORA_512_HAND.pt --lora-512-obj $W/lora/LORA_512_OBJ.pt \
-      --row $R --out $O --obj-depth $dm ${EVAL_ARGS:-}
+      --row $R --out $O --obj-depth $dm $RH ${EVAL_ARGS:-}
   done
 done
