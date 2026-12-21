@@ -197,3 +197,28 @@ hand-object depth offset itself. Absolute hand depth is off by 9% median, which 
 nearly uncorrelated with the head's (r = 0.14), but averaging in log space helps little: 0.2·MoGe-3-g + 0.8·head gives
 1.16% median vs 1.24%, and p90 gets worse. On these frames a general monocular depth model does not replace the
 learned head; it is 2–3× worse.
+
+### Is MoGe's relative depth right? And real stereo (DexYCB's D415 sensor depth)
+
+`scripts/depthmodels/analysis/depth_diag.py` compares each depth map with the GT surface depth on the same mask pixels,
+after one global scale that matches the hand's median (so only relative depth is tested). The GT hand-object gap
+(median object depth minus median hand depth) is 42 mm median on these frames.
+
+| depth source | order right (gap > 10 mm) | gap error, median / p90 (mm) | local shape error hand / object (mm) | ratio error median / p90 |
+|---|---|---|---|---|
+| MoGe-2 ViT-L | 78% | 34 / 94 | 13.2 / 9.3 | 4.02% / 11.3% |
+| MoGe-3 ViT-L | 82% | 28 / 90 | 11.4 / 8.8 | 3.14% / 11.9% |
+| MoGe-3 ViT-g | 88% | 22 / 83 | 9.9 / 7.2 | 2.73% / 10.3% |
+| D415 sensor depth (active IR stereo, 55 mm baseline) | 92% | 9 / 38 | 7.3 / 6.4 | 1.39% / 4.9% |
+| learned v2 head | | ~9 (1.24% of ~0.7 m) | | 1.22% / 3.7% |
+
+MoGe usually gets the order right and is unbiased, but its gap error (22–34 mm) is about half the gap itself, and even
+within one part its surface is off by about 1 cm. Fitting it affinely to the predicted hand mesh's depth (to fix
+shift as well as scale) makes it worse (3.8–4.1%), so the error is not a global affine one. Eroding the masks by 5 px
+changes nothing, so it is not edge bleeding.
+
+Real stereo depth is what the learned head should be compared with: the D415 sensor depth that ships with DexYCB is
+a stereo measurement on exactly these frames. It is about as accurate as the learned head (1.39% vs 1.22% median),
+and its errors are almost uncorrelated with the head's (r = 0.07). Averaging the two in log space gives **0.96%**
+median (p90 3.4%), the first result under 1%. Note that DexYCB's GT poses were fitted partly to this depth, which
+favours the sensor.
