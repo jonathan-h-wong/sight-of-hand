@@ -7,8 +7,8 @@ python3 -c 'import torch' 2>/dev/null || pip install -q torch==2.7.1 torchvision
 PY="python3 -m pip install -q"
 git clone -q https://github.com/microsoft/MoGe.git $W/MoGe
 $PY "numpy>=2" opencv-python-headless scipy pillow matplotlib "trimesh>=4.11" huggingface-hub requests tqdm click
-$PY --no-deps "git+https://github.com/EasternJournalist/utils3d-moge.git@62f09d58509485564e24d5d9f6aac9ee9ebc0c37" \
-  "git+https://github.com/EasternJournalist/pipeline.git@1c511390d90226c00c101f34b84df26a0f8789b4"
+$PY --no-deps "utils3d_moge @ git+https://github.com/EasternJournalist/utils3d-moge.git@62f09d58509485564e24d5d9f6aac9ee9ebc0c37"
+$PY --no-deps "pipeline @ git+https://github.com/EasternJournalist/pipeline.git@1c511390d90226c00c101f34b84df26a0f8789b4"
 $PY --no-build-isolation --no-deps "git+https://github.com/JeffreyXiang/FlexGEMM.git@b2fadb29d41846c7981ade6801ffc689fae119cf" || echo "FlexGEMM install failed (MoGe-3 may not run)"
 export PYTHONPATH=$W/MoGe:${PYTHONPATH:-}
 python3 -c "import moge.model.v2; print('moge v2 ok')"
