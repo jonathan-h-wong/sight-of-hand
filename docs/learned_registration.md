@@ -222,3 +222,24 @@ a stereo measurement on exactly these frames. It is about as accurate as the lea
 and its errors are almost uncorrelated with the head's (r = 0.07). Averaging the two in log space gives **0.96%**
 median (p90 3.4%), the first result under 1%. Note that DexYCB's GT poses were fitted partly to this depth, which
 favours the sensor.
+
+## Test-time sweep variants on the trained v2 head (no retraining)
+
+`train_rho.py --eval-only CKPT --eval-variants` re-runs the sweep of `rho_m3_v2b` in different ways on the four
+validation sets (encoded latents, 3,982 pairs; 2,955 contact, 1,027 approach). Median |ratio error|:
+
+| variant | all | contact | contact p90 | approach |
+|---|---|---|---|---|
+| coarse guess only | 1.28% | 1.11% | 3.68% | 2.51% |
+| v2 as trained (31 candidates at 1%) | 0.89% | 0.69% | 2.52% | 2.40% |
+| parabola fit to the peak | 0.88% | 0.70% | 2.51% | 2.61% |
+| 151 candidates at 0.2% | 0.89% | 0.69% | 2.54% | 2.42% |
+| second pass, 31 at 0.2% around the answer | 0.88% | 0.69% | 2.51% | 2.46% |
+| re-centre on own answer, same window, ×6 | 0.89% | 0.69% | 2.56% | 2.44% |
+| re-centre with shrinking window (6, 3, 1.5%) | 0.88% | 0.69% | 2.49% | 2.50% |
+
+Nothing moves. Candidate spacing is not the bottleneck: the scorer is a smooth function of ρ whose peak is already
+located to well under 1%, so sampling it more densely or more locally returns the same answer. Re-centring is a fixed
+point for the same reason: the score at a given ρ does not depend on where the window is. Iterative refinement can only
+help if something changes between steps (new evidence, or features updated at the current estimate, as in RAFT-style
+update operators); the precision limit is in what the scorer sees, not in how it is searched.
