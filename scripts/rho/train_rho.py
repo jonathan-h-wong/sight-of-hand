@@ -125,6 +125,59 @@ def evaluate(model, D, dev, y_ref, bs=32):
             "nll": float(nll(mu, ls, y)), "coarse_med": float(pct(mu0 - y).median())}, mu, ls
 
 
+def parabola(logits, lr):
+    """Sub-candidate peak: vertex of the parabola through the top score and its two neighbours (stereo-style)."""
+    K = logits.shape[1]
+    i = logits.argmax(1).clamp(1, K - 2)
+    g = lambda j: logits.gather(1, j[:, None])[:, 0]  # noqa: E731
+    a, b, c = g(i - 1), g(i), g(i + 1)
+    den = a - 2 * b + c
+    off = torch.where(den < -1e-6, 0.5 * (a - c) / den, torch.zeros_like(den)).clamp(-1, 1)
+    step = lr[:, 1] - lr[:, 0]
+    return lr.gather(1, i[:, None])[:, 0] + off * step
+
+
+@torch.no_grad()
+def eval_variants(model, D, dev, bs=16):
+    """Test-time variants of the v2 sweep on a trained checkpoint (no retraining): finer candidate spacing, a parabola
+    peak fit, a second fine pass, and iterating the sweep re-centred on its own answer (same or shrinking window).
+    Returns {variant: mu (N,)}."""
+    model.eval()
+    K0, h0 = model.K, model.half
+    out = {}
+
+    def sweep(b, center, K, half):
+        model.K, model.half = K, half
+        with torch.autocast("cuda", torch.bfloat16):
+            o = model(b["zh"].float(), b["zo"].float(), b["Rh"], b["Lh"], b["Ro"], b["Lo"], center=center,
+                      return_all=True)
+        model.K, model.half = K0, h0
+        return o
+
+    for s in range(0, len(D["y"]), bs):
+        b = batch_of(D, torch.arange(s, min(s + bs, len(D["y"]))), dev)
+        r = {}
+        o = sweep(b, None, K0, h0)
+        r["base"], r["coarse"] = o["mu"], o["mu0"]
+        r["base_parabola"] = parabola(o["logits"], o["lr"])
+        r["dense151"] = sweep(b, o["mu0"], 151, h0)["mu"]
+        f = sweep(b, o["mu"], 31, 0.03)
+        r["fine2pass"], r["fine2pass_parabola"] = f["mu"], parabola(f["logits"], f["lr"])
+        mu = o["mu"]
+        for it in range(1, 6):  # same window, re-centred on the previous answer
+            mu = sweep(b, mu, K0, h0)["mu"]
+            if it in (1, 2, 5):
+                r[f"iter_same_{it + 1}"] = mu
+        mu = o["mu"]
+        for it, h in enumerate((0.06, 0.03, 0.015), 2):  # shrinking window
+            mu = sweep(b, mu, 31, h)["mu"]
+            r[f"iter_shrink_{it}"] = mu
+        for k, v in r.items():
+            out.setdefault(k, []).append(v.float().cpu())
+    model.train()
+    return {k: torch.cat(v) for k, v in out.items()}
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--hand-root", required=True, help="comma-separated, one per source")
@@ -139,6 +192,7 @@ def main():
                     "its pairs become an extra train / val source <name>_s")
     ap.add_argument("--sampled-weight", type=float, default=1.0,
                     help="sampling weight of each <name>_s train source relative to its size-based default")
+    ap.add_argument("--eval-variants", action="store_true", help="with --eval-only: also score test-time sweep variants")
     ap.add_argument("--steps", type=int, default=20000)
     ap.add_argument("--batch", type=int, default=64)
     ap.add_argument("--lr", type=float, default=3e-4)
@@ -200,8 +254,14 @@ def main():
         for nm, va in vas.items():
             mv, mu_v, ls_v = evaluate(model, va, dev, y_ref)
             m.update({f"{nm}/{k}": v for k, v in mv.items()})
-            preds.append(pd.DataFrame({"source": nm, "key": va["keys"], "y": va["y"].numpy(), "mu": mu_v.numpy(),
-                                       "log_sigma": ls_v.numpy()}))
+            df = pd.DataFrame({"source": nm, "key": va["keys"], "y": va["y"].numpy(), "mu": mu_v.numpy(),
+                               "log_sigma": ls_v.numpy()})
+            if a.eval_variants and hasattr(model, "cross"):
+                for k, v in eval_variants(model, va, dev).items():
+                    df[f"mu_{k}"] = v.numpy()
+                    e = ((v - va["y"]).exp() - 1).abs() * 100
+                    m[f"{nm}/var_{k}_med"], m[f"{nm}/var_{k}_p90"] = float(e.median()), float(e.quantile(0.9))
+            preds.append(df)
         print("eval " + json.dumps({k: (round(v, 4) if isinstance(v, float) else v) for k, v in m.items()}), flush=True)
         json.dump(m, open(out / "eval.json", "w"), indent=1)
         pd.concat(preds).to_parquet(out / "val_pred.parquet")

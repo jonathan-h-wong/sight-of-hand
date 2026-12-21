@@ -40,8 +40,9 @@ i=0
 for ck in ${EVAL_CKPTS:-}; do
   aws s3 cp --quiet $ck $W/eval_$i.pt
   python3 scripts/rho/train_rho.py --hand-root "$HR" --obj-root "$OR" --hand-geo "$HG" --obj-geo "$OG" --names "$NM" \
-    $SA --eval-only $W/eval_$i.pt --out $OUT/eval_$i
+    $SA --eval-only $W/eval_$i.pt --out $OUT/eval_$i ${EVAL_ARGS:-}
   i=$((i + 1))
 done
+[ -n "${EVAL_ONLY:-}" ] && exit 0  # EVAL_ONLY=1: only the EVAL_CKPTS scoring
 python3 scripts/rho/train_rho.py --hand-root "$HR" --obj-root "$OR" --hand-geo "$HG" --obj-geo "$OG" --names "$NM" \
   $SA --out $OUT/rho ${TRAIN_ARGS:-}
