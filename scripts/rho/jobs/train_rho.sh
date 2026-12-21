@@ -1,7 +1,9 @@
 # Learned registration head (scripts/rho/train_rho.py) on one GPU pod (light bootstrap: installs torch itself).
 # Pulls only the ss64 latents out of the box-crop encodings (every train_<i>.tar plus val.tar) and their crop records.
 # Env: SOURCES = space-separated name|hand_encoding|obj_encoding (default: DexYCB s0, the pair_s0 encodings);
-# TRAIN_ARGS (e.g. --weights, --select, --steps).
+# TRAIN_ARGS (e.g. --weights, --select, --steps). SAMPLED: space-separated name|s3_prefix of sample_latents.py
+# outputs (<prefix>/<split>/<key>.npz), passed as --sampled in source order. EVAL_CKPTS: space-separated S3 rho_head.pt
+# to score on every val source (train_rho --eval-only) before training, out $OUT/eval_<i>.json.
 set -ex -o pipefail
 W=/workspace; T=s3://xray-hands/train
 SOURCES=${SOURCES:-"dexycb|$T/b0_dexycb_s0_v1/encoded_box_hand_p15|$T/b0_dexycb_s0_v1/encoded_box_obj"}
@@ -21,7 +23,25 @@ for src in $SOURCES; do
   HR=$HR${HR:+,}$W/$name/h; OR=$OR${OR:+,}$W/$name/o
   HG=$HG${HG:+,}"$W/$name/h_geo/*.parquet"; OG=$OG${OG:+,}"$W/$name/o_geo/*.parquet"; NM=$NM${NM:+,}$name
 done
+SM=
+for src in $SOURCES; do
+  IFS='|' read -r name eh eo <<< "$src"; d=""
+  for sp in ${SAMPLED:-}; do
+    IFS='|' read -r sn sp3 <<< "$sp"
+    if [ "$sn" = "$name" ]; then d=$W/samp/$name; mkdir -p $d; aws s3 sync --quiet $sp3 $d & fi
+  done
+  SM=$SM,$d
+done
+SM=${SM#,}
 wait
-du -sh $W/*/h $W/*/o
+du -sh $W/*/h $W/*/o; [ -d $W/samp ] && du -sh $W/samp/*
+SA=""; [ -n "${SAMPLED:-}" ] && SA="--sampled $SM"
+i=0
+for ck in ${EVAL_CKPTS:-}; do
+  aws s3 cp --quiet $ck $W/eval_$i.pt
+  python3 scripts/rho/train_rho.py --hand-root "$HR" --obj-root "$OR" --hand-geo "$HG" --obj-geo "$OG" --names "$NM" \
+    $SA --eval-only $W/eval_$i.pt --out $OUT/eval_$i
+  i=$((i + 1))
+done
 python3 scripts/rho/train_rho.py --hand-root "$HR" --obj-root "$OR" --hand-geo "$HG" --obj-geo "$OG" --names "$NM" \
-  --out $OUT/rho ${TRAIN_ARGS:-}
+  $SA --out $OUT/rho ${TRAIN_ARGS:-}

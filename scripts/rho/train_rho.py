@@ -158,6 +158,8 @@ def main():
     ap.add_argument("--val-every", type=int, default=1000)
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--eval-only", help="score this checkpoint on every val source, write <out>/eval.json and "
+                    "val_pred.parquet, and exit")
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
     torch.manual_seed(a.seed)
@@ -190,6 +192,20 @@ def main():
     y_ref = float(tr["y"].median())
     print(f"log rho train: median {y_ref:.4f} sd {float(tr['y'].std()):.4f}; "
           + "; ".join(f"{nm} val n {len(v['y'])} sd {float(v['y'].std()):.4f}" for nm, v in vas.items()), flush=True)
+    if a.eval_only:
+        ck = torch.load(a.eval_only, map_location=dev, weights_only=False)
+        model = build_head(ck["args"]).to(dev)
+        model.load_state_dict(ck["model"])
+        m, preds = {"checkpoint": a.eval_only}, []
+        for nm, va in vas.items():
+            mv, mu_v, ls_v = evaluate(model, va, dev, y_ref)
+            m.update({f"{nm}/{k}": v for k, v in mv.items()})
+            preds.append(pd.DataFrame({"source": nm, "key": va["keys"], "y": va["y"].numpy(), "mu": mu_v.numpy(),
+                                       "log_sigma": ls_v.numpy()}))
+        print("eval " + json.dumps({k: (round(v, 4) if isinstance(v, float) else v) for k, v in m.items()}), flush=True)
+        json.dump(m, open(out / "eval.json", "w"), indent=1)
+        pd.concat(preds).to_parquet(out / "val_pred.parquet")
+        return
     model = build_head(vars(a)).to(dev)
     print(f"{sum(p.numel() for p in model.parameters()) / 1e6:.2f}M parameters", flush=True)
     opt = torch.optim.AdamW(model.parameters(), lr=a.lr, weight_decay=a.wd)
