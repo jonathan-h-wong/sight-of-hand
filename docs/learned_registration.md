@@ -301,3 +301,19 @@ Validation pairs re-generated with the M3 pair model (`rho_sampled/`: DexYCB 2,3
 The encoded -> generated gap is confirmed (v2 contact 0.69% -> 1.08%). v3 loses less in the shift (its image tokens
 are the same either way), so on generated latents it matches v2's median and has a better tail (contact p90 3.74% vs
 4.19%), although it is worse on encoded latents. Neither head has yet been trained on generated latents.
+
+## v3b: v2's sweep inside every loop (`--arch v3b`, `RhoHeadV3b`)
+
+v3 regressed one correction per loop from a single placement and lost v2's side-by-side comparison of placements.
+v3b is the RAFT-shaped fix: at every loop, score candidates around the current estimate (RAFT's per-iteration
+correlation lookup is this local sweep), then update a state so the next sweep sees new features.
+
+- Loop 0 is v2 exactly: 31 candidates over ±15% around rho_0, hand -> object cross-attention with 3D RoPE, scores,
+  soft-argmax. Loading a v2 checkpoint therefore reproduces v2 at loop 0 (checked).
+- Loop t ≥ 1: 15 candidates over ±4% · 0.5^(t-1) (min ±0.5%) centred on the previous answer.
+- Between loops: hand tokens move toward the probability-weighted post-cross-attention tokens (learned gate, 0 at
+  init), then read both crop images (frozen DINOv2-S, 2 x 256 tokens with mask fraction and ray direction; output
+  projections zero-initialised).
+- Loss: v2's loss on loop 0 (NLL on rho_0, two-hot CE, NLL), plus two-hot CE + NLL at every later loop (gamma 0.8).
+  2–4 loops in training, 5 at evaluation.
+- Warm-started from the v2 retrain on generated latents (rho_m3_v2s), 30k steps at lr 1e-4; about 0.45 s/step.
