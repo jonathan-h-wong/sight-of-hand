@@ -257,6 +257,11 @@ def sweep_ce(logits, lr, y):
 
 def build_head(args):
     """Construct the head a checkpoint's args describe (v1 when no arch is recorded)."""
+    if args.get("arch") == "v4":
+        return RhoHeadV4(dim=args["dim"], depth_self=args["depth_self"], depth_joint=args["depth_joint"],
+                         depth_cross=args["depth_cross"], K=args["sweep_k"], half=args["sweep_half"],
+                         K_fine=args.get("fine_k", 33), half_fine=args.get("fine_half", 0.04),
+                         n_sel=args.get("fine_sel", 384))
     if args.get("arch") == "v3b":
         return RhoHeadV3b(dim=args["dim"], depth_self=args["depth_self"], depth_joint=args["depth_joint"],
                           depth_cross=args["depth_cross"], K=args["sweep_k"], half=args["sweep_half"],
@@ -500,6 +505,153 @@ class RhoHeadV3b(RhoHeadV2):
                 xh = xh + self.gate.to(xh.dtype) * (xe - xh)
                 xh = self.img_blk(xh, img)
                 c = mu.detach()
+        if return_all:
+            return {"mu": outs[-1]["mu"], "ls": outs[-1]["ls"], "mu0": mu0, "ls0": ls0, "loops": outs,
+                    "mus": [o["mu"] for o in outs]}
+        return outs[-1]["mu"], outs[-1]["ls"]
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# v4: v2 + a fine contact stage at the latent's native 16^3 resolution. v2's coarse sweep (8^3 tokens, +-15%) gives a
+# first answer; then each part is re-tokenised at 16^3 (no stride; each fine token also gets its coarse token's
+# context), and only the tokens in the contact zone are kept: hand tokens nearest the object and object tokens nearest
+# the hand at the current rho, ranked by distance minus a learned saliency (empty space vs surface). A fine sweep (33
+# candidates over +-4%) scores them with 3D-RoPE hand -> object cross-attention. Looped (loops > 2): each later fine
+# loop re-centres on the previous answer, halves the window, re-selects the contact tokens, and moves the selected
+# hand tokens toward the probability-weighted post-cross tokens (gate, 0 at init). Output format matches v3b: loop 0
+# is the coarse (v2) sweep, loops 1.. the fine ones.
+# ---------------------------------------------------------------------------------------------------------------
+
+class FineStem(nn.Module):
+    def __init__(self, dim):
+        super().__init__()
+        c = LAT_CH + GEO_CH
+        self.net = nn.Sequential(
+            nn.Conv3d(c, 64, 3, padding=1), nn.GroupNorm(8, 64), nn.GELU(),
+            nn.Conv3d(64, dim, 3, padding=1))
+
+    def forward(self, x):
+        return self.net(x).flatten(2).transpose(1, 2)  # (B, 16^3, dim)
+
+
+def upsample_tokens(x, res=RES // 2):
+    """(B, res^3, D) coarse tokens -> (B, (2 res)^3, D) by nearest upsampling on the grid."""
+    B, _, D = x.shape
+    g = x.transpose(1, 2).reshape(B, D, res, res, res)
+    return F.interpolate(g, scale_factor=2, mode="nearest").flatten(2).transpose(1, 2)
+
+
+def gather_tokens(x, idx):
+    return torch.gather(x, 1, idx[..., None].expand(-1, -1, x.shape[-1]))
+
+
+class RhoHeadV4(RhoHeadV2):
+    def __init__(self, dim=256, heads=8, depth_self=2, depth_joint=2, depth_cross=2, K=31, half=0.15, n_freq=6,
+                 K_fine=33, half_fine=0.04, n_sel=384, depth_fine=2):
+        super().__init__(dim=dim, heads=heads, depth_self=depth_self, depth_joint=depth_joint, depth_cross=depth_cross,
+                         K=K, half=half, n_freq=n_freq)
+        self.K_fine, self.half_fine, self.n_sel = K_fine, half_fine, n_sel
+        self.fine_stems = nn.ModuleList([FineStem(dim), FineStem(dim)])
+        self.fine_ctx = nn.Sequential(nn.LayerNorm(dim), nn.Linear(dim, dim))
+        self.fine_geo = nn.Linear(GEO_CH * (2 * n_freq + 1), dim)
+        self.fine_part = nn.Parameter(torch.zeros(2, dim))
+        nn.init.trunc_normal_(self.fine_part, std=0.02)
+        self.sal = nn.Sequential(nn.LayerNorm(dim), nn.Linear(dim, 1))
+        nn.init.zeros_(self.sal[-1].weight)
+        nn.init.zeros_(self.sal[-1].bias)
+        layer = nn.TransformerEncoderLayer(dim, heads, 4 * dim, dropout=0.0, activation="gelu", batch_first=True,
+                                           norm_first=True)
+        self.fine_self = nn.TransformerEncoder(layer, 1, enable_nested_tensor=False)
+        self.fine_cross = nn.ModuleList([SweepCross(dim, heads, self.rope) for _ in range(depth_fine)])
+        self.fine_score = nn.Sequential(nn.LayerNorm(dim), nn.Linear(dim, dim), nn.GELU(), nn.Linear(dim, 1))
+        nn.init.zeros_(self.fine_score[-1].weight)
+        nn.init.zeros_(self.fine_score[-1].bias)
+        self.fine_sig = nn.Parameter(torch.zeros(()))
+        self.gate = nn.Parameter(torch.zeros(()))
+
+    def window(self, t):
+        return (self.K, self.half) if t == 0 else (self.K_fine, max(self.half_fine * 0.5 ** (t - 1), 0.005))
+
+    def run_cross(self, blocks, xh, xo, ang_h, pos_o, lr, score):
+        ang_o = self.rope.angles(pos_o[:, None] * lr.exp()[..., None, None])
+        for blk in blocks:
+            if self.training and torch.is_grad_enabled():
+                xh = torch.utils.checkpoint.checkpoint(blk, xh, xo, ang_h, ang_o, use_reentrant=False)
+            else:
+                xh = blk(xh, xo, ang_h, ang_o)
+        return score(xh.mean(-2)).squeeze(-1).float(), xh
+
+    def select(self, fh, fo, sh, so, ph, po, pch, pco, c, cell):
+        """Contact-zone tokens at log rho c: hand fine tokens nearest the coarse object tokens (at rho) and object fine
+        tokens (at rho) nearest the coarse hand tokens; rank = saliency - distance / cell."""
+        rho = c.exp()[:, None, None]
+        dh = torch.cdist(ph, pco * rho).amin(-1)  # (B, Nf)
+        do = torch.cdist(po * rho, pch).amin(-1)
+        k = min(self.n_sel, fh.shape[1])
+        ih = (sh.detach() - dh / cell).topk(k, -1).indices
+        io = (so.detach() - do / cell).topk(k, -1).indices
+        return ih, io
+
+    def forward(self, z_h, z_o, R_h, L_h, R_o, L_o, img_h=None, img_o=None, m_h=None, m_o=None, fov_h=None,
+                fov_o=None, init=None, loops=2, return_all=False):
+        B = z_h.shape[0]
+        toks, pos, geos = [], [], []
+        for i, (z, R, L) in enumerate(((z_h, R_h, L_h), (z_o, R_o, L_o))):
+            geo = geometry(R.float(), L.float(), R_h.float()).to(z.dtype)
+            geos.append(geo)
+            t = self.stems[i](torch.cat([z, geo], 1))
+            gp = F.avg_pool3d(geo.float(), 2).flatten(2).transpose(1, 2)
+            t = t + self.geo_proj(fourier(gp, self.n_freq)).to(t.dtype) + self.part[i].to(t.dtype)
+            toks.append(self.self_tf(t))
+            pos.append(token_positions(R.float(), L.float(), R_h.float()))
+        n = toks[0].shape[1]
+        x = self.joint_tf(torch.cat([self.cls.expand(B, -1, -1).to(toks[0].dtype)] + toks, 1))
+        y0 = self.out(self.norm(x[:, 0])).float()
+        mu0, ls0 = y0[:, 0], y0[:, 1].clamp(-7.0, 1.0)
+        xh, xo = x[:, 1:1 + n], x[:, 1 + n:]
+        c = (mu0.detach() if init is None else init).float()
+        outs = []
+        # loop 0: v2's coarse sweep
+        lr = c[:, None] + self.offsets(z_h.device)[None]
+        logits, _ = self.run_cross(self.cross, xh, xo, self.rope.angles(pos[0]), pos[1], lr, self.score)
+        p = logits.softmax(-1)
+        mu = (p * lr).sum(-1)
+        ls = (0.5 * ((p * (lr - mu[:, None]) ** 2).sum(-1) + 1e-6).log() + self.sig_scale).clamp(-7.0, 1.0)
+        outs.append({"logits": logits, "lr": lr, "mu": mu, "ls": ls})
+        if loops > 1:
+            fine, fpos, sal = [], [], []
+            for i, (z, R, L, xc) in enumerate(((z_h, R_h, L_h, xh), (z_o, R_o, L_o, xo))):
+                geo = geos[i]
+                f = self.fine_stems[i](torch.cat([z, geo], 1))
+                gf = geo.float().flatten(2).transpose(1, 2)
+                f = (f + self.fine_geo(fourier(gf, self.n_freq)).to(f.dtype) + self.fine_ctx(upsample_tokens(xc))
+                     + self.fine_part[i].to(f.dtype))
+                fine.append(f)
+                sal.append(self.sal(f).squeeze(-1).float())
+                fpos.append(token_positions(R.float(), L.float(), R_h.float(), res=RES))
+            cell = (fpos[0][:, 1] - fpos[0][:, 0]).norm(dim=-1)[:, None]  # fine cell size at unit depth
+            fh_state = fine[0]
+            for t in range(1, loops):
+                c = mu.detach()
+                ih, io = self.select(fh_state, fine[1], sal[0], sal[1], fpos[0], fpos[1], pos[0], pos[1], c, cell)
+                gh = 2 * torch.sigmoid(gather_tokens(sal[0][..., None], ih)).to(fh_state.dtype)
+                go = 2 * torch.sigmoid(gather_tokens(sal[1][..., None], io)).to(fh_state.dtype)
+                xs_h = self.fine_self(gather_tokens(fh_state, ih) * gh)
+                xs_o = self.fine_self(gather_tokens(fine[1], io) * go)
+                ph, po = gather_tokens(fpos[0], ih), gather_tokens(fpos[1], io)
+                K, h = self.window(t)
+                lr = c[:, None] + torch.linspace(-h, h, K, device=c.device)[None]
+                logits, xk = self.run_cross(self.fine_cross, xs_h, xs_o, self.rope.angles(ph), po, lr,
+                                            self.fine_score)
+                p = logits.softmax(-1)
+                mu = (p * lr).sum(-1)
+                ls = (0.5 * ((p * (lr - mu[:, None]) ** 2).sum(-1) + 1e-6).log() + self.fine_sig).clamp(-7.0, 1.0)
+                outs.append({"logits": logits, "lr": lr, "mu": mu, "ls": ls})
+                if t < loops - 1:
+                    xe = (p[..., None, None].to(xk.dtype) * xk).sum(1)  # (B, n_sel, D)
+                    d = self.gate.to(xe.dtype) * (xe - xs_h)
+                    fh_state = fh_state + torch.zeros_like(fh_state).scatter(
+                        1, ih[..., None].expand(-1, -1, d.shape[-1]), d.to(fh_state.dtype))
         if return_all:
             return {"mu": outs[-1]["mu"], "ls": outs[-1]["ls"], "mu0": mu0, "ls0": ls0, "loops": outs,
                     "mus": [o["mu"] for o in outs]}

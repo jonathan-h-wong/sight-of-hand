@@ -138,7 +138,7 @@ def batch_of(D, idx, dev):
 
 
 def v3_call(model, b, zh, zo, init=None, loops=6):
-    return model(zh, zo, b["Rh"], b["Lh"], b["Ro"], b["Lo"], b["ih"], b["io"], b["mh"], b["mo"], b["fh"], b["fo"],
+    return model(zh, zo, b["Rh"], b["Lh"], b["Ro"], b["Lo"], *(b.get(k) for k in ("ih", "io", "mh", "mo", "fh", "fo")),
                  init=init, loops=loops, return_all=True)
 
 
@@ -149,7 +149,7 @@ def evaluate(model, D, dev, y_ref, bs=32, loops=8):
     for s in range(0, len(D["y"]), bs):
         b = batch_of(D, torch.arange(s, min(s + bs, len(D["y"]))), dev)
         with torch.autocast(dev if isinstance(dev, str) else "cuda", torch.bfloat16):
-            if hasattr(model, "loop_block") or hasattr(model, "img_blk"):
+            if hasattr(model, "loop_block") or hasattr(model, "img_blk") or hasattr(model, "fine_cross"):
                 o = v3_call(model, b, b["zh"].float(), b["zo"].float(), loops=loops)
                 per.append(torch.stack(o["mus"], 1).cpu())
             else:
@@ -248,8 +248,11 @@ def main():
     ap.add_argument("--noise-max", type=float, default=0.3)
     ap.add_argument("--dim", type=int, default=256)
     ap.add_argument("--depth", type=int, default=4)
-    ap.add_argument("--arch", default="v1", choices=["v1", "v2", "v3", "v3b"],
+    ap.add_argument("--arch", default="v1", choices=["v1", "v2", "v3", "v3b", "v4"],
                     help="v2: plane-sweep cross-attention head; v3: looped refinement that also reads the crop images")
+    ap.add_argument("--fine-k", type=int, default=33, help="v4: fine-sweep candidates")
+    ap.add_argument("--fine-half", type=float, default=0.04, help="v4: first fine window half-width, halved each loop")
+    ap.add_argument("--fine-sel", type=int, default=384, help="v4: contact-zone fine tokens kept per part")
     ap.add_argument("--sweep-k-loc", type=int, default=15, help="v3b: candidates per later loop")
     ap.add_argument("--sweep-half-loc", type=float, default=0.04, help="v3b: loop-1 window half-width, halved each loop")
     ap.add_argument("--init-from", help="warm start: load this checkpoint's weights where names and shapes match")
@@ -318,7 +321,7 @@ def main():
             m.update({f"{nm}/{k}": v for k, v in mv.items()})
             df = pd.DataFrame({"source": nm, "key": va["keys"], "y": va["y"].numpy(), "mu": mu_v.numpy(),
                                "log_sigma": ls_v.numpy()})
-            if a.eval_variants and hasattr(model, "cross") and not hasattr(model, "img_blk"):
+            if a.eval_variants and hasattr(model, "cross") and not hasattr(model, "img_blk") and not hasattr(model, "fine_cross"):
                 for k, v in eval_variants(model, va, dev).items():
                     df[f"mu_{k}"] = v.numpy()
                     e = ((v - va["y"]).exp() - 1).abs() * 100
@@ -356,7 +359,7 @@ def main():
                     c = b["y"] + (torch.rand_like(b["y"]) * 2 - 1) * 0.8 * a.sweep_half
                 o = model(zh, zo, b["Rh"], b["Lh"], b["Ro"], b["Lo"], center=c, return_all=True)
                 mu, ls = o["mu"], o["ls"]
-            elif a.arch == "v3b":
+            elif a.arch in ("v3b", "v4"):
                 init = None
                 if torch.rand(()) < a.center_gt_p:
                     init = b["y"] + (torch.rand_like(b["y"]) * 2 - 1) * 0.8 * a.sweep_half
@@ -376,7 +379,7 @@ def main():
             ce = sweep_ce(o["logits"], o["lr"], b["y"])
             loss = (nll(o["mu0"], o["ls0"], b["y"]) + ce + nll(mu, ls, b["y"]) if step > a.warmup
                     else ((o["mu0"] - b["y"]) ** 2).mean() * 100 + ce)
-        elif a.arch == "v3b":
+        elif a.arch in ("v3b", "v4"):
             L = o["loops"]
             T = len(L)
             terms = [sweep_ce(l_["logits"], l_["lr"], b["y"]) + (nll(l_["mu"], l_["ls"], b["y"]) if step > a.warmup
