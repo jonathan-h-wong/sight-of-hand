@@ -175,3 +175,25 @@ there. Hands are untouched. lcd_v1, 495 contact frames, object CD in mm.
 With depth equalised, ours halves HORT's median object error (3.58 vs 6.60) and nearly doubles F@5; the gap is shape
 and contact, not depth. With learned depth, ours roughly matches HORT at its own depth. The remaining lever is the depth
 ratio itself.
+
+## Monocular depth models for the ratio (MoGe-2, MoGe-3)
+
+A depth model is an extra perception pass instead of the learned head. Per frame: run the model with the GT field of
+view, take the median depth over the hand mask and over the object mask, and divide. Medians see the front surface,
+not the bounding-box centre, so each is corrected by the predicted mesh's centre / median z-buffer depth over the same
+pixels (scale-invariant). With GT depth maps this correction using our generated meshes gives 0.46% median, which is
+the ceiling for the approach. `scripts/depthmodels/moge_masked.py`, lcd_v1, 485–490 frames; |ratio error|.
+
+| ratio source | median | p75 | p90 | < 1% |
+|---|---|---|---|---|
+| GT depth map, corrected with our meshes (ceiling) | 0.46% | 0.86% | 1.94% | 78% |
+| MoGe-2 ViT-L (normal), corrected | 4.02% | 6.57% | 11.05% | 12% |
+| MoGe-3 ViT-L, corrected | 3.14% | 5.73% | 11.87% | 16% |
+| MoGe-3 ViT-g, corrected | 2.73% | 5.09% | 10.27% | 20% |
+| learned v2 head (sampled latents) | 1.24% | | 3.82% | |
+
+The MoGe errors are unbiased (signed median about 0) but noisy: 3% of 70 cm is about 2 cm, the order of the
+hand-object depth offset itself. Absolute hand depth is off by 9% median, which the ratio cancels. MoGe's error is
+nearly uncorrelated with the head's (r = 0.14), but averaging in log space helps little: 0.2·MoGe-3-g + 0.8·head gives
+1.16% median vs 1.24%, and p90 gets worse. On these frames a general monocular depth model does not replace the
+learned head; it is 2–3× worse.
