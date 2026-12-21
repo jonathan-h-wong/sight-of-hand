@@ -317,3 +317,22 @@ correlation lookup is this local sweep), then update a state so the next sweep s
 - Loss: v2's loss on loop 0 (NLL on rho_0, two-hot CE, NLL), plus two-hot CE + NLL at every later loop (gamma 0.8).
   2–4 loops in training, 5 at evaluation.
 - Warm-started from the v2 retrain on generated latents (rho_m3_v2s), 30k steps at lr 1e-4; about 0.45 s/step.
+
+## Retraining on generated latents (rho_m3_v2s, rho_m3_v3s)
+
+Both heads retrained with the generated latents added as extra sources (weight 3×; ARCTIC 2,000, HO3D 2,368, HOI4D
+2,000 train pairs; no DexYCB generated train pairs, as its sampling pod's network failed), checkpoint chosen on
+generated val. Generated val, median |ratio error|:
+
+| set | v2b | v2s | v3 | v3s |
+|---|---|---|---|---|
+| DexYCB | 1.27 | 1.26 | 1.28 | 1.41 |
+| ARCTIC | 0.84 | 0.89 | 0.82 | 1.00 |
+| HO3D | 3.08 | 3.04 | 2.62 | 2.35 |
+| HOI4D | 1.78 | 1.77 | 1.55 | 1.69 |
+| contact, median / p90 | 1.08 / 4.19 | 1.08 / 3.94 | 1.06 / 3.74 | 1.16 / 4.15 |
+
+Training on generated latents does not close the encoded -> generated gap (contact median 1.08% either way; only the
+tail improves a little). With these amounts of data, the generated shapes appear to carry less depth information than
+the encoded ones, rather than a learnable shift. That points at inputs other than the shape latents (the image) as
+the remaining source of precision.
