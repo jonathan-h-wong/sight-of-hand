@@ -336,3 +336,29 @@ Training on generated latents does not close the encoded -> generated gap (conta
 tail improves a little). With these amounts of data, the generated shapes appear to carry less depth information than
 the encoded ones, rather than a learnable shift. That points at inputs other than the shape latents (the image) as
 the remaining source of precision.
+
+## v3b result (`rho_m3_v3bs`, warm-started from `rho_m3_v2s`, 30k steps, generated + encoded latents, images on)
+
+Best checkpoint by the generated-val select metric: step 15,000. Median |ρ̂/ρ − 1| (%):
+
+| val set | v2s | v3b loop 1 (v2 sweep) | v3b final (loop 5) |
+|---|---|---|---|
+| DexYCB generated | 1.26 | 1.27 | 1.29 |
+| ARCTIC generated | 0.89 | 0.94 | 0.89 |
+| HO3D generated | 3.04 | 2.97 | 2.97 |
+| HOI4D generated | 1.77 | 1.78 | 1.82 |
+| DexYCB encoded | — | 0.93 | 0.92 |
+
+Contact / approach frames (median / p90):
+
+| head | generated contact | generated approach | encoded contact |
+|---|---|---|---|
+| v2b | 1.08 / 4.19 | 2.86 / 9.65 | 0.69 / 2.51 |
+| v2s | 1.08 / 3.94 | 2.72 / 9.85 | 0.76 / 2.66 |
+| v3b | 1.09 / 4.13 | 2.72 / 9.60 | 0.73 / 2.51 |
+
+The refining loops move the median by about ±0.03 at every checkpoint, which is noise. Image tokens and the local
+re-sweep add nothing on top of v2. Taken with the null test-time variants, v3, and the generated-latent retrains, the
+learned head appears to be at the limit of what these inputs give: about 1.1% on generated contact frames. Further
+architecture work on the head is unlikely to pay. The remaining options are a different depth signal (stereo, where
+available: 0.96% when fused) or accepting about 1% and measuring what it costs downstream.
