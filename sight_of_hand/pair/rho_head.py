@@ -257,6 +257,10 @@ def sweep_ce(logits, lr, y):
 
 def build_head(args):
     """Construct the head a checkpoint's args describe (v1 when no arch is recorded)."""
+    if args.get("arch") == "v3b":
+        return RhoHeadV3b(dim=args["dim"], depth_self=args["depth_self"], depth_joint=args["depth_joint"],
+                          depth_cross=args["depth_cross"], K=args["sweep_k"], half=args["sweep_half"],
+                          K_loc=args.get("sweep_k_loc", 15), half_loc=args.get("sweep_half_loc", 0.04))
     if args.get("arch") == "v3":
         return RhoHeadV3(dim=args["dim"], depth_self=args["depth_self"], depth_joint=args["depth_joint"],
                          step=args.get("loop_step", 0.1))
@@ -399,3 +403,104 @@ class RhoHeadV3(RhoHeadV2):
         if return_all:
             return {"mu": mus[-1], "ls": lss[-1], "mu0": mu0, "ls0": ls0, "mus": mus, "lss": lss}
         return mus[-1], lss[-1]
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# v3b: v2's sweep inside every loop (RAFT-style: score candidates around the current estimate, then update a state).
+# Loop 0 is exactly v2 (31 candidates over +-15% around rho_0), so v3b warm-starts from a v2 checkpoint. Each later
+# loop sweeps K_loc candidates in a window that halves every loop, centred on the previous answer. Between loops the
+# hand tokens move toward the probability-weighted post-cross-attention tokens (a learned gate, 0 at init) and then
+# read the two crop images (frozen DINOv2; zero-initialised block), so the next sweep scores with updated features.
+# ---------------------------------------------------------------------------------------------------------------
+
+class ImgCross(nn.Module):
+    """Hand tokens read image tokens: pre-norm cross-attention + MLP, output projections zero-initialised."""
+
+    def __init__(self, dim, heads):
+        super().__init__()
+        self.h, self.dh = heads, dim // heads
+        self.nq, self.nk, self.n2 = nn.LayerNorm(dim), nn.LayerNorm(dim), nn.LayerNorm(dim)
+        self.q, self.kv, self.o = nn.Linear(dim, dim), nn.Linear(dim, 2 * dim), nn.Linear(dim, dim)
+        self.mlp = nn.Sequential(nn.Linear(dim, 4 * dim), nn.GELU(), nn.Linear(4 * dim, dim))
+        for m in (self.o, self.mlp[-1]):
+            nn.init.zeros_(m.weight)
+            nn.init.zeros_(m.bias)
+
+    def heads(self, x):
+        return x.unflatten(-1, (self.h, self.dh)).transpose(1, 2)
+
+    def forward(self, x, img):
+        q = self.heads(self.q(self.nq(x)))
+        k, v = (self.heads(t) for t in self.kv(self.nk(img)).chunk(2, -1))
+        x = x + self.o(F.scaled_dot_product_attention(q, k, v).transpose(1, 2).flatten(-2))
+        return x + self.mlp(self.n2(x))
+
+
+class RhoHeadV3b(RhoHeadV2):
+    def __init__(self, dim=256, heads=8, depth_self=2, depth_joint=2, depth_cross=2, K=31, half=0.15, n_freq=6,
+                 K_loc=15, half_loc=0.04, img_dim=384):
+        super().__init__(dim=dim, heads=heads, depth_self=depth_self, depth_joint=depth_joint, depth_cross=depth_cross,
+                         K=K, half=half, n_freq=n_freq)
+        self.K_loc, self.half_loc = K_loc, half_loc
+        self.dino = FrozenDino()
+        self.img_proj = nn.Linear(img_dim + 1 + 3 * (2 * n_freq + 1), dim)
+        self.crop = nn.Parameter(torch.zeros(2, dim))
+        nn.init.trunc_normal_(self.crop, std=0.02)
+        self.img_blk = ImgCross(dim, heads)
+        self.gate = nn.Parameter(torch.zeros(()))  # state update toward the expected post-cross tokens
+
+    image_tokens = RhoHeadV3.image_tokens
+
+    def window(self, t):
+        return (self.K, self.half) if t == 0 else (self.K_loc, max(self.half_loc * 0.5 ** (t - 1), 0.005))
+
+    def sweep(self, xh, xo, ang_h, pos_o, lr):
+        ang_o = self.rope.angles(pos_o[:, None] * lr.exp()[..., None, None])
+        for blk in self.cross:
+            if self.training and torch.is_grad_enabled():
+                xh = torch.utils.checkpoint.checkpoint(blk, xh, xo, ang_h, ang_o, use_reentrant=False)
+            else:
+                xh = blk(xh, xo, ang_h, ang_o)
+        return self.score(xh.mean(-2)).squeeze(-1).float(), xh  # (B, K), (B, K, Nh, D)
+
+    def forward(self, z_h, z_o, R_h, L_h, R_o, L_o, img_h, img_o, m_h, m_o, fov_h, fov_o, init=None, loops=4,
+                return_all=False):
+        B = z_h.shape[0]
+        toks, pos = [], []
+        for i, (z, R, L) in enumerate(((z_h, R_h, L_h), (z_o, R_o, L_o))):
+            geo = geometry(R.float(), L.float(), R_h.float()).to(z.dtype)
+            t = self.stems[i](torch.cat([z, geo], 1))
+            gp = F.avg_pool3d(geo.float(), 2).flatten(2).transpose(1, 2)
+            t = t + self.geo_proj(fourier(gp, self.n_freq)).to(t.dtype) + self.part[i].to(t.dtype)
+            toks.append(self.self_tf(t))
+            pos.append(token_positions(R.float(), L.float(), R_h.float()))
+        n = toks[0].shape[1]
+        x = self.joint_tf(torch.cat([self.cls.expand(B, -1, -1).to(toks[0].dtype)] + toks, 1))
+        y0 = self.out(self.norm(x[:, 0])).float()
+        mu0, ls0 = y0[:, 0], y0[:, 1].clamp(-7.0, 1.0)
+        xh, xo = x[:, 1:1 + n], x[:, 1 + n:]
+        img = None
+        if loops > 1:
+            img = torch.cat([self.image_tokens(img_h, m_h, fov_h, R_h, R_h, 0),
+                             self.image_tokens(img_o, m_o, fov_o, R_o, R_h, 1)], 1).to(xh.dtype)
+        ang_h = self.rope.angles(pos[0])
+        c = (mu0.detach() if init is None else init).float()
+        outs = []
+        for t in range(loops):
+            K, h = self.window(t)
+            lr = c[:, None] + torch.linspace(-h, h, K, device=c.device)[None]
+            logits, xk = self.sweep(xh, xo, ang_h, pos[1], lr)
+            p = logits.softmax(-1)
+            mu = (p * lr).sum(-1)
+            var = (p * (lr - mu[:, None]) ** 2).sum(-1)
+            ls = (0.5 * (var + 1e-6).log() + self.sig_scale).clamp(-7.0, 1.0)
+            outs.append({"logits": logits, "lr": lr, "mu": mu, "ls": ls})
+            if t < loops - 1:
+                xe = (p[..., None, None].to(xk.dtype) * xk).sum(1)  # expected hand tokens after the cross blocks
+                xh = xh + self.gate.to(xh.dtype) * (xe - xh)
+                xh = self.img_blk(xh, img)
+                c = mu.detach()
+        if return_all:
+            return {"mu": outs[-1]["mu"], "ls": outs[-1]["ls"], "mu0": mu0, "ls0": ls0, "loops": outs,
+                    "mus": [o["mu"] for o in outs]}
+        return outs[-1]["mu"], outs[-1]["ls"]

@@ -48,6 +48,7 @@ for ck in ${EVAL_CKPTS:-}; do
     $SA --eval-only $W/eval_$i.pt --out $OUT/eval_$i ${EVAL_ARGS:-}
   i=$((i + 1))
 done
+[ -n "${INIT_CKPT:-}" ] && aws s3 cp --quiet $INIT_CKPT $W/init.pt  # warm start: pass --init-from /workspace/init.pt
 [ -n "${EVAL_ONLY:-}" ] && exit 0  # EVAL_ONLY=1: only the EVAL_CKPTS scoring
 python3 scripts/rho/train_rho.py --hand-root "$HR" --obj-root "$OR" --hand-geo "$HG" --obj-geo "$OG" --names "$NM" \
   $SA --out $OUT/rho ${TRAIN_ARGS:-}

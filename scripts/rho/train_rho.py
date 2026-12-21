@@ -149,7 +149,7 @@ def evaluate(model, D, dev, y_ref, bs=32, loops=8):
     for s in range(0, len(D["y"]), bs):
         b = batch_of(D, torch.arange(s, min(s + bs, len(D["y"]))), dev)
         with torch.autocast(dev if isinstance(dev, str) else "cuda", torch.bfloat16):
-            if hasattr(model, "loop_block"):
+            if hasattr(model, "loop_block") or hasattr(model, "img_blk"):
                 o = v3_call(model, b, b["zh"].float(), b["zo"].float(), loops=loops)
                 per.append(torch.stack(o["mus"], 1).cpu())
             else:
@@ -248,8 +248,11 @@ def main():
     ap.add_argument("--noise-max", type=float, default=0.3)
     ap.add_argument("--dim", type=int, default=256)
     ap.add_argument("--depth", type=int, default=4)
-    ap.add_argument("--arch", default="v1", choices=["v1", "v2", "v3"],
+    ap.add_argument("--arch", default="v1", choices=["v1", "v2", "v3", "v3b"],
                     help="v2: plane-sweep cross-attention head; v3: looped refinement that also reads the crop images")
+    ap.add_argument("--sweep-k-loc", type=int, default=15, help="v3b: candidates per later loop")
+    ap.add_argument("--sweep-half-loc", type=float, default=0.04, help="v3b: loop-1 window half-width, halved each loop")
+    ap.add_argument("--init-from", help="warm start: load this checkpoint's weights where names and shapes match")
     ap.add_argument("--img-size", type=int, default=224, help="v3: crop image size fed to the frozen DINOv2 (x14)")
     ap.add_argument("--loops-min", type=int, default=2, help="v3 training: loops per step drawn from [min, max]")
     ap.add_argument("--loops-max", type=int, default=6)
@@ -276,8 +279,8 @@ def main():
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     dev = "cuda" if torch.cuda.is_available() else "cpu"
-    if a.arch == "v3" or (a.eval_only and torch.load(a.eval_only, map_location="cpu", weights_only=False)["args"]
-                          .get("arch") == "v3"):
+    if a.arch in ("v3", "v3b") or (a.eval_only and torch.load(a.eval_only, map_location="cpu", weights_only=False)
+                                   ["args"].get("arch") in ("v3", "v3b")):
         IMG["size"] = a.img_size
     srcs = list(zip(*(x.split(",") for x in (a.hand_root, a.obj_root, a.hand_geo, a.obj_geo))))
     names = a.names.split(",") if a.names else [f"s{i}" for i in range(len(srcs))]
@@ -315,7 +318,7 @@ def main():
             m.update({f"{nm}/{k}": v for k, v in mv.items()})
             df = pd.DataFrame({"source": nm, "key": va["keys"], "y": va["y"].numpy(), "mu": mu_v.numpy(),
                                "log_sigma": ls_v.numpy()})
-            if a.eval_variants and hasattr(model, "cross"):
+            if a.eval_variants and hasattr(model, "cross") and not hasattr(model, "img_blk"):
                 for k, v in eval_variants(model, va, dev).items():
                     df[f"mu_{k}"] = v.numpy()
                     e = ((v - va["y"]).exp() - 1).abs() * 100
@@ -326,6 +329,12 @@ def main():
         pd.concat(preds).to_parquet(out / "val_pred.parquet")
         return
     model = build_head(vars(a)).to(dev)
+    if a.init_from:
+        sd, own = torch.load(a.init_from, map_location=dev, weights_only=False)["model"], model.state_dict()
+        keep = {k: v for k, v in sd.items() if k in own and own[k].shape == v.shape}
+        model.load_state_dict(keep, strict=False)
+        print(f"warm start from {a.init_from}: {len(keep)} tensors loaded, new: "
+              f"{sorted(k.split('.')[0] for k in own if k not in keep)}", flush=True)
     print(f"{sum(p.numel() for p in model.parameters()) / 1e6:.2f}M parameters", flush=True)
     opt = torch.optim.AdamW(model.parameters(), lr=a.lr, weight_decay=a.wd)
     sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda s: min(1.0, (s + 1) / a.warmup) * 0.5 *
@@ -347,6 +356,13 @@ def main():
                     c = b["y"] + (torch.rand_like(b["y"]) * 2 - 1) * 0.8 * a.sweep_half
                 o = model(zh, zo, b["Rh"], b["Lh"], b["Ro"], b["Lo"], center=c, return_all=True)
                 mu, ls = o["mu"], o["ls"]
+            elif a.arch == "v3b":
+                init = None
+                if torch.rand(()) < a.center_gt_p:
+                    init = b["y"] + (torch.rand_like(b["y"]) * 2 - 1) * 0.8 * a.sweep_half
+                T = int(torch.randint(a.loops_min, a.loops_max + 1, ()))
+                o = v3_call(model, b, zh, zo, init=init, loops=T)
+                mu, ls = o["mu"], o["ls"]
             elif a.arch == "v3":
                 init = None
                 if torch.rand(()) < a.center_gt_p:
@@ -360,6 +376,14 @@ def main():
             ce = sweep_ce(o["logits"], o["lr"], b["y"])
             loss = (nll(o["mu0"], o["ls0"], b["y"]) + ce + nll(mu, ls, b["y"]) if step > a.warmup
                     else ((o["mu0"] - b["y"]) ** 2).mean() * 100 + ce)
+        elif a.arch == "v3b":
+            L = o["loops"]
+            T = len(L)
+            terms = [sweep_ce(l_["logits"], l_["lr"], b["y"]) + (nll(l_["mu"], l_["ls"], b["y"]) if step > a.warmup
+                                                                 else 0.0) for l_ in L]
+            wt = [1.0] + [a.loop_gamma ** (T - 1 - t) for t in range(1, T)]
+            c0 = nll(o["mu0"], o["ls0"], b["y"]) if step > a.warmup else ((o["mu0"] - b["y"]) ** 2).mean() * 100
+            loss = c0 + sum(w_ * t_ for w_, t_ in zip(wt, terms)) / sum(wt)
         elif a.arch == "v3":
             T = len(o["mus"])
             wt = [a.loop_gamma ** (T - 1 - t) for t in range(T)]
