@@ -12,7 +12,11 @@ for src in $SOURCES; do
     enc=$he; [ $part = o ] && enc=$oe
     mkdir -p $W/$name/$part
     for t in val train_${TRAIN_SHARD:-0}; do
-      aws s3 cp --quiet $enc/$t.tar - | tar -xf - -C $W/$name/$part --wildcards '*/renders_cond/*'
+      # a streamed download has hung for hours on some pods: time-limit it and retry
+      for try in 1 2 3; do
+        timeout 2400 bash -c "aws s3 cp --quiet $enc/$t.tar - | tar -xf - -C $W/$name/$part --wildcards '*/renders_cond/*'" \
+          && break || echo "download $enc/$t.tar failed or timed out (try $try)"
+      done
     done
   done
 done
