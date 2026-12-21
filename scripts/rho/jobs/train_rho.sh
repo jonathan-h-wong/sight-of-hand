@@ -9,7 +9,7 @@ set -ex -o pipefail
 W=/workspace; T=s3://xray-hands/train
 SOURCES=${SOURCES:-"dexycb|$T/b0_dexycb_s0_v1/encoded_box_hand_p15|$T/b0_dexycb_s0_v1/encoded_box_obj"}
 python3 -c 'import torch' 2>/dev/null || pip install -q torch==2.7.1 --index-url https://download.pytorch.org/whl/cu126
-python3 -c 'import pandas, pyarrow, scipy' 2>/dev/null || pip install -q pandas pyarrow scipy numpy
+python3 -c 'import pandas, pyarrow, scipy, PIL' 2>/dev/null || pip install -q pandas pyarrow scipy numpy pillow
 HR=; OR=; HG=; OG=; NM=
 for src in $SOURCES; do
   IFS='|' read -r name eh eo <<< "$src"
@@ -18,9 +18,9 @@ for src in $SOURCES; do
     mkdir -p $2 $2_geo
     for t in $(aws s3 ls $1/ | awk '/(train_[0-9]+|val)\.tar$/{print $4}'); do
       if [ -n "${IMAGES:-}" ]; then  # v3 reads the conditioning crops (renders_cond view00.png + transforms.json)
-        aws s3 cp --quiet $1/$t - | tar -x -C $2 --wildcards '*/ss_latents/*' '*/renders_cond/*' &
+        (aws s3 cp --quiet $1/$t - | tar -x -C $2 --wildcards '*/ss_latents/*' '*/renders_cond/*'; echo "got $1/$t") &
       else
-        aws s3 cp --quiet $1/$t - | tar -x -C $2 --wildcards '*/ss_latents/*' &
+        (aws s3 cp --quiet $1/$t - | tar -x -C $2 --wildcards '*/ss_latents/*'; echo "got $1/$t") &
       fi
     done
     for f in $(aws s3 ls $1/ | awk '/crop_geo_.*\.parquet/{print $4}'); do aws s3 cp --quiet $1/$f $2_geo/$f; done
