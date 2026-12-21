@@ -116,9 +116,14 @@ def sampled_split(D, sdir, split, tag=""):
     ii = torch.tensor(idx)
     out = {k: D[k][ii] for k in TENSORS if k in D and k not in ("zh", "zo")}
     out["keys"] = [D["keys"][i] for i in idx]
-    zs = [np.load(d / f"{k}.npz") for k in out["keys"]]
-    out["zh"] = torch.from_numpy(np.stack([z["z_h"] for z in zs]).astype(np.float16))
-    out["zo"] = torch.from_numpy(np.stack([z["z_o"] for z in zs]).astype(np.float16))
+    def one(k):  # read and close (an open NpzFile per pair runs out of file handles)
+        with np.load(d / f"{k}.npz") as z:
+            return z["z_h"].astype(np.float16), z["z_o"].astype(np.float16)
+
+    with ThreadPoolExecutor(16) as ex:
+        zs = list(ex.map(one, out["keys"]))
+    out["zh"] = torch.from_numpy(np.stack([z[0] for z in zs]))
+    out["zo"] = torch.from_numpy(np.stack([z[1] for z in zs]))
     return out
 
 
