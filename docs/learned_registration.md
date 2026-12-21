@@ -262,3 +262,21 @@ step) from rho_0 or, for half the batches, from a perturbed start y + U(±8%); t
 gamma-weighted NLL at every loop (gamma 0.8, later loops weigh more). Gradients stop through rho between loops (as in
 RAFT) and flow through the token state. Evaluation runs 8 loops and reports the error after each. 7.05M trained
 parameters (DINOv2 frozen, not saved); about 0.2 s per step at batch 32 on an RTX 6000 Ada.
+
+### v3 result (rho_m3_v3, encoded latents, same data and steps as v2b)
+
+Validation median |ratio error|, last checkpoint (50k steps); v3 shown as coarse -> loop 1 / 2 / 4 / 8:
+
+| set | v2b (coarse -> sweep) | v3 coarse | v3 loop 1 | loop 2 | loop 4 | loop 8 |
+|---|---|---|---|---|---|---|
+| DexYCB | 1.34 -> 0.91 | 1.38 | 1.11 | 1.01 | 1.00 | 1.04 |
+| ARCTIC | -> 0.56 | 0.84 | 0.68 | 0.67 | 0.62 | 0.65 |
+| HO3D | -> 1.62 | 2.41 | 1.90 | 1.91 | 2.02 | 2.14 |
+| HOI4D | -> 1.17 | 1.62 | 1.26 | 1.23 | 1.17 | 1.10 |
+
+v3 does not beat v2: about 10% worse on DexYCB and ARCTIC, worse on HO3D, level on HOI4D. The loops do refine (coarse
+-> loop 4 removes 25–30% of the error), mostly in the first two loops, and drift slightly past the 6 loops seen in
+training. It is not overfitting more than v2 (train median 0.54% vs v2's 0.37%); it fits less well. Likely reasons:
+a single correction regressed from one placement is a weaker signal than the sweep's side-by-side comparison of 31
+placements; and the frozen 224 px DINOv2-S features add little at the millimetre scale. A hybrid (a local sweep inside
+each loop, with the recurrent state) keeps both.
