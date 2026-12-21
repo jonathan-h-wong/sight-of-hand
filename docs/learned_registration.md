@@ -280,3 +280,24 @@ training. It is not overfitting more than v2 (train median 0.54% vs v2's 0.37%);
 a single correction regressed from one placement is a weaker signal than the sweep's side-by-side comparison of 31
 placements; and the frozen 224 px DINOv2-S features add little at the millimetre scale. A hybrid (a local sweep inside
 each loop, with the recurrent state) keeps both.
+
+### v2 and v3 on generated latents (what the benchmark feeds the head)
+
+Validation pairs re-generated with the M3 pair model (`rho_sampled/`: DexYCB 2,336, ARCTIC 855, HO3D 377, HOI4D
+294). Median |ratio error| (v3 at loop 8):
+
+| set | v2 encoded | v2 generated | v3 encoded | v3 generated |
+|---|---|---|---|---|
+| DexYCB | 0.92 | 1.27 | 1.03 | 1.28 (1.23 at loop 2–4) |
+| ARCTIC | 0.56 | 0.84 | 0.66 | 0.82 |
+| HO3D | 1.60 | 3.08 | 2.07 | 2.62 |
+| HOI4D | 1.17 | 1.78 | 1.11 | 1.55 |
+
+| frames (same pairs) | v2 encoded | v2 generated | v3 encoded | v3 generated |
+|---|---|---|---|---|
+| contact, median / p90 | 0.69 / 2.54 | 1.08 / 4.19 | 0.82 / 2.76 | 1.06 / 3.74 |
+| approach, median / p90 | 2.43 / 8.85 | 2.86 / 9.65 | 2.42 / 8.74 | 2.62 / 9.33 |
+
+The encoded -> generated gap is confirmed (v2 contact 0.69% -> 1.08%). v3 loses less in the shift (its image tokens
+are the same either way), so on generated latents it matches v2's median and has a better tail (contact p90 3.74% vs
+4.19%), although it is worse on encoded latents. Neither head has yet been trained on generated latents.
