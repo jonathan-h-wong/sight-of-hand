@@ -94,7 +94,7 @@ def with_depth(geo, r):
     return g
 
 
-def sample_free(fm, smp, sp, conds, labels, seed):
+def sample_free(fm, smp, sp, conds, labels, seed, noise=None):
     """Stage 1 samples with the exchange off, one per (cond, part label) pair, batched: label -1 = stock Pixal3D (both
     adapters and the part embedding off), 0 / 1 = the hand / object slot. Same sampler, CFG and rescale as the paired
     loop; sample i starts from the noise of seed `seed` (as the paired loop's first pair)."""
@@ -105,7 +105,7 @@ def sample_free(fm, smp, sp, conds, labels, seed):
     X.set_exchange(fm, lab, None, None, enabled=False)
     pos = {k: torch.cat([c["cond"][k] for c in conds]) for k in conds[0]["cond"]}
     neg = {k: torch.cat([c["neg_cond"][k] for c in conds]) for k in conds[0]["neg_cond"]}
-    x = torch.cat([torch.randn(1, fm.in_channels, *[fm.resolution] * 3, device="cuda",
+    x = noise if noise is not None else torch.cat([torch.randn(1, fm.in_channels, *[fm.resolution] * 3, device="cuda",
                                generator=torch.Generator(device="cuda").manual_seed(seed)) for _ in range(n)])
     gi = sp["guidance_interval"]
     for t, tp in t_grid(sp["steps"], sp["rescale_t"]):

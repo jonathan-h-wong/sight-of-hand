@@ -73,6 +73,24 @@ def load_split(hand_root, obj_root, split, geo_h, geo_o, limit=0, tag=""):
     return {"keys": keys, "zh": zh, "zo": zo, "Rh": Rh, "Ro": Ro, "Lh": Lh, "Lo": Lo, "y": y}
 
 
+def sampled_split(D, sdir, split, tag=""):
+    """The pairs of D that have sampled latents (sample_latents.py: <sdir>/<split>/<key>.npz z_h, z_o), with those in
+    place of the encoded ones; geometry and target unchanged."""
+    d = Path(sdir) / split
+    have = {p.stem for p in d.glob("*.npz")} if d.exists() else set()
+    idx = [i for i, k in enumerate(D["keys"]) if k in have]
+    print(f"{tag}{split}: {len(idx)} of {len(D['keys'])} pairs with sampled latents", flush=True)
+    if not idx:
+        return None
+    ii = torch.tensor(idx)
+    out = {k: D[k][ii] for k in ("Rh", "Ro", "Lh", "Lo", "y")}
+    out["keys"] = [D["keys"][i] for i in idx]
+    zs = [np.load(d / f"{k}.npz") for k in out["keys"]]
+    out["zh"] = torch.from_numpy(np.stack([z["z_h"] for z in zs]).astype(np.float16))
+    out["zo"] = torch.from_numpy(np.stack([z["z_o"] for z in zs]).astype(np.float16))
+    return out
+
+
 def cat_splits(Ds):
     out = {k: torch.cat([D[k] for D in Ds]) for k in ("zh", "zo", "Rh", "Ro", "Lh", "Lo", "y")}
     out["keys"] = [k for D in Ds for k in D["keys"]]
@@ -115,7 +133,12 @@ def main():
     ap.add_argument("--obj-geo", required=True)
     ap.add_argument("--names", default="", help="comma-separated source names (val metrics per source)")
     ap.add_argument("--weights", default="", help="comma-separated sampling weights per source (default: by size)")
-    ap.add_argument("--select", default="", help="source whose val err_med picks the best checkpoint (default: mean)")
+    ap.add_argument("--select", default="", help="comma-separated sources whose mean val err_med picks the best "
+                    "checkpoint (default: all); sampled-latent sources are named <name>_s")
+    ap.add_argument("--sampled", default="", help="comma-separated per source: sample_latents.py output dir (or empty); "
+                    "its pairs become an extra train / val source <name>_s")
+    ap.add_argument("--sampled-weight", type=float, default=1.0,
+                    help="sampling weight of each <name>_s train source relative to its size-based default")
     ap.add_argument("--steps", type=int, default=20000)
     ap.add_argument("--batch", type=int, default=64)
     ap.add_argument("--lr", type=float, default=3e-4)
@@ -148,7 +171,19 @@ def main():
         geo_h, geo_o = geo_table(hg), geo_table(og)
         trs.append(load_split(hr, orr, "train", geo_h, geo_o, a.limit, f"[{nm}] "))
         vas[nm] = load_split(hr, orr, "val", geo_h, geo_o, a.limit // 5 if a.limit else 0, f"[{nm}] ")
-    sizes = torch.tensor([float(len(t["y"])) for t in trs])
+    wmul = [1.0] * len(trs)
+    sdirs = a.sampled.split(",") if a.sampled else []
+    for nm, sd in zip(list(names), sdirs):
+        if not sd:
+            continue
+        i = names.index(nm)
+        st, sv = sampled_split(trs[i], sd, "train", f"[{nm}_s] "), sampled_split(vas[nm], sd, "val", f"[{nm}_s] ")
+        if st is not None:
+            trs.append(st)
+            wmul.append(a.sampled_weight)
+        if sv is not None:
+            vas[f"{nm}_s"] = sv
+    sizes = torch.tensor([float(len(t["y"])) for t in trs]) * torch.tensor(wmul)
     w = torch.tensor([float(x) for x in a.weights.split(",")]) if a.weights else sizes
     p_row = torch.cat([torch.full((len(t["y"]),), float(wi) / len(t["y"])) for t, wi in zip(trs, w)])
     tr = cat_splits(trs)
@@ -202,7 +237,8 @@ def main():
                 m.update({f"{nm}/{k}": v for k, v in mv.items()})
                 preds.append(pd.DataFrame({"source": nm, "key": va["keys"], "y": va["y"].numpy(), "mu": mu_v.numpy(),
                                            "log_sigma": ls_v.numpy()}))
-            sel = m[f"{a.select}/err_med"] if a.select else float(np.mean([m[f"{nm}/err_med"] for nm in vas]))
+            sel_names = [nm for nm in (a.select.split(",") if a.select else vas) if nm in vas] or list(vas)
+            sel = float(np.mean([m[f"{nm}/err_med"] for nm in sel_names]))
             m["select"] = sel
             print("val " + json.dumps({k: round(v, 4) for k, v in m.items()}), flush=True)
             log.write(json.dumps(m) + "\n")
