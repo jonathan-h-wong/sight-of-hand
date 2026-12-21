@@ -3,7 +3,8 @@
 # Env: SOURCES = space-separated name|hand_encoding|obj_encoding (default: DexYCB s0, the pair_s0 encodings);
 # TRAIN_ARGS (e.g. --weights, --select, --steps). SAMPLED: space-separated name|s3_prefix of sample_latents.py
 # outputs (<prefix>/<split>/<key>.npz), passed as --sampled in source order. EVAL_CKPTS: space-separated S3 rho_head.pt
-# to score on every val source (IMAGES=1: also extract the crop images, for --arch v3) (train_rho --eval-only) before training, out $OUT/eval_<i>.json.
+# to score on every val source (train_rho --eval-only) before training, out $OUT/eval_<i>.json. IMAGES=1: also extract
+# the conditioning crop images (needed by --arch v3).
 set -ex -o pipefail
 W=/workspace; T=s3://xray-hands/train
 SOURCES=${SOURCES:-"dexycb|$T/b0_dexycb_s0_v1/encoded_box_hand_p15|$T/b0_dexycb_s0_v1/encoded_box_obj"}
