@@ -362,3 +362,22 @@ re-sweep add nothing on top of v2. Taken with the null test-time variants, v3, a
 learned head appears to be at the limit of what these inputs give: about 1.1% on generated contact frames. Further
 architecture work on the head is unlikely to pay. The remaining options are a different depth signal (stereo, where
 available: 0.96% when fused) or accepting about 1% and measuring what it costs downstream.
+
+## v4: fine contact tokens (`--arch v4`, `RhoHeadV4`)
+
+v2's tokens are 8^3 per part (each about 3 cm of the crop cube), but the target is about 0.5% of depth (about 4 mm).
+Every sweep and loop variant on those tokens stalls at the same about 1%, while the geometric contact search on true
+meshes at full resolution reached 0.23%. v4 adds resolution where the parts meet:
+
+- Loop 0 is exactly v2 (warm start from `rho_m3_v2s`; checked equal on CPU).
+- Fine tokens: each part re-tokenised at the latent's native 16^3 (conv stem without stride), plus a Fourier code of
+  the cell geometry and its coarse token's context (nearest-upsampled v2 tokens after global attention).
+- Contact zone: at the current rho, keep the 384 hand tokens nearest the object's coarse tokens and the 384 object
+  tokens nearest the hand's, ranked by distance / cell minus a learned saliency (lets it prefer surface over empty
+  space; the kept tokens are scaled by 2 sigmoid(saliency) so the saliency gets a gradient).
+- One self-attention layer per part over the kept tokens, then a fine sweep: 33 candidates over +-4% (0.25% steps)
+  around v2's answer, 2 hand -> object cross-attention blocks with 3D RoPE, and the same CE + NLL loss.
+- v4L (looped): later fine loops re-centre on the previous answer, halve the window (+-2%, +-1%), re-select the contact
+  tokens, and move the kept hand tokens toward the probability-weighted post-cross tokens (gate, 0 at init).
+- 10.6M parameters. Runs: `rho_m3_v4s` (one fine loop) and `rho_m3_v4ls` (1-3 fine loops in training, 4 at eval), 30k
+  steps each on the same encoded + generated mix as v2s.
