@@ -1,0 +1,236 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>How the depth head finds the object</title>
+<meta name="claude:search" content="An illustrated explainer of a learned depth-ratio head for hand-object 3D reconstruction: two generated 3D shapes, a coarse guess from global self-attention, then a plane sweep that slides the object along the camera rays and scores each candidate depth with hand-to-object cross-attention. An interactive top-down camera diagram shows the sweep and its softmax. Covers the training losses and compares a coarse-to-fine sweep with a single fine sweep.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Hanken+Grotesk:wght@400;500;700&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#ffffff,#1a1a19);--ink:light-dark(#111111,#ededea);--mute:light-dark(#55554f,#a9a9a3);--con:light-dark(#d8d8d4,#33332f);--con2:light-dark(#ececE9,#262624);--y:#ffe600;--obj:light-dark(#6d6d66,#a3a39b)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+html{scroll-padding-top:72px}
+body{margin:0;background:var(--bg);color:var(--ink);font:16.5px/1.6 "Hanken Grotesk",system-ui,sans-serif;overflow-x:clip}
+.band{padding-block:clamp(28px,4vw,60px);padding-inline:max(5vw,16px)}
+.wrap{max-width:1240px;margin:0 auto}
+.con{background:var(--con)}.con2{background:var(--con2)}
+h1{font-weight:500;font-size:clamp(32px,4.6vw,50px);line-height:1.05;margin:0 0 14px;letter-spacing:-.01em}
+h2{font-weight:500;font-size:clamp(24px,3vw,32px);line-height:1.12;margin:0 0 14px}
+h3{font-weight:700;font-size:18px;margin:22px 0 6px}
+p{margin:0 0 12px;max-width:68ch}
+.lead{font-size:19px;max-width:62ch}
+.mute{color:var(--mute)}.small{font-size:14px}
+code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.92em;overflow-wrap:anywhere}
+.nav{display:flex;gap:18px;overflow-x:auto;padding-block:12px;font-size:15px;border-bottom:1px solid var(--con)}
+.nav a{flex:none;color:var(--ink);text-decoration:none}.nav a:hover{text-decoration:underline}
+.hero{display:grid;grid-template-columns:minmax(0,.9fr) minmax(0,1.3fr);gap:clamp(20px,4vw,56px);align-items:start}
+.two{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:clamp(16px,3vw,40px)}
+@media(max-width:860px){.hero,.two{grid-template-columns:minmax(0,1fr)}}
+figure{margin:0}figcaption{font-size:14px;color:var(--mute);margin-top:8px;max-width:68ch}
+svg{display:block;max-width:100%;height:auto}
+.panel{background:var(--bg);border-radius:8px;padding:clamp(10px,2vw,18px)}
+.con .panel{background:var(--bg)}
+.row{display:flex;flex-wrap:wrap;gap:10px 18px;align-items:center;margin-top:12px}
+label{font-size:15px}
+input[type=range]{width:min(320px,100%);accent-color:#111;height:44px}
+button{font:inherit;font-size:15px;min-height:44px;padding:0 16px;border-radius:6px;border:1px solid var(--ink);background:var(--bg);color:var(--ink);cursor:pointer}
+button[aria-pressed=true]{background:var(--ink);color:var(--bg)}
+button:focus-visible,input:focus-visible{outline:3px solid #2a6fdb;outline-offset:2px}
+.key{background:var(--y);color:#111;padding:0 .25em}
+.loss{display:grid;grid-template-columns:minmax(0,1fr);gap:14px;margin-top:10px}
+.loss>div{background:var(--bg);border-radius:8px;padding:14px 16px}
+.eq{font-family:ui-monospace,Menlo,monospace;font-size:15px;overflow-x:auto;white-space:nowrap;padding:6px 0}
+table{border-collapse:collapse;width:100%;font-size:15px}
+th,td{text-align:left;padding:8px 10px;border-bottom:1px solid var(--con);vertical-align:top}
+th{font-weight:700}
+.big{font-size:clamp(30px,4vw,44px);font-weight:500;line-height:1}
+.stats{display:flex;flex-wrap:wrap;gap:28px;margin:14px 0 6px}
+@media(max-width:600px){table{font-size:13px}.stack thead{display:none}.stack tr{display:grid;padding-block:10px}.stack td{display:flow-root;border:0;padding:3px 0;padding-inline-start:8em;text-align:start}.stack td::before{content:attr(data-l);float:inline-start;width:7.5em;margin-inline-start:-8em;font-weight:700}.stack td:empty{display:none}}
+</style>
+<script>new MutationObserver(()=>{for(const c of document.querySelectorAll('.stack td:not([data-l])')){let i=0,p=c;while(p=p.previousElementSibling)i+=p.colSpan;c.dataset.l=c.closest('table').rows[0].cells[i]?.textContent||''}}).observe(document,{childList:true,subtree:true})</script>
+</head>
+<body>
+<div class="band" style="padding-block:0"><div class="wrap"><nav class="nav" aria-label="Sections">
+<a href="#sweep">The sweep</a><a href="#arch">Architecture</a><a href="#loss">Objective</a><a href="#finer">Coarse-to-fine vs fine</a><a href="#next">What to try</a>
+</nav></div></div>
+
+<section class="band" id="sweep"><div class="wrap hero">
+<div>
+<h1>The depth head tries 31 depths and asks which one makes the object fit the hand</h1>
+<p class="lead">The image fixes where each part appears, not how far away it is. The hand's distance comes from the hand model; the object's distance is the unknown ratio <b>ρ = r<sub>object</sub> / r<sub>hand</sub></b>. Changing ρ slides the object along its viewing rays and grows or shrinks it, so it still covers the same pixels.</p>
+<p>v2 first makes a coarse guess ρ<sub>0</sub>, then tests 31 candidate depths around it. For each candidate, the hand's 3D tokens look at the object's tokens at that depth and score how plausible the pair looks. A softmax over the scores gives the answer and its uncertainty.</p>
+<p class="mute small">Drag the slider to move the object through the candidates. The scores below are illustrative, not from a real frame.</p>
+</div>
+<figure class="panel">
+<svg id="sv" viewBox="0 0 640 400" role="img" aria-label="Top-down view: the camera on the left, rays to the hand and object, and the object drawn at the selected candidate depth; below, one score bar per candidate and the softmax result."></svg>
+<div class="row">
+<label for="k">Candidate depth</label>
+<input id="k" type="range" min="0" max="30" value="15">
+<span id="kl" class="small"></span>
+</div>
+<figcaption>Top: camera seen from above. The hand stays put; the object (grey) slides along its rays. Bottom: the score for each of the 31 candidates, spaced 1% apart in ρ over ±15% around the coarse guess. The yellow tick is the soft-argmax answer, the bracket is ±σ.</figcaption>
+</figure>
+</div></section>
+
+<section class="band con" id="arch"><div class="wrap">
+<h2>Architecture: two shapes in, one depth ratio and its uncertainty out</h2>
+<p>The inputs are the two shapes Pixal3D generated (the hand's and the object's sparse-structure latents) and the crop geometry: where each box sits in the image and its distance, with the hand's set to 1. It is 7.1M parameters and runs in a few milliseconds.</p>
+<figure class="panel">
+<svg viewBox="0 0 1000 330" role="img" aria-label="Pipeline: hand and object latents go through a conv stem into 512 tokens each, then per-part self-attention, then global self-attention with a summary token that gives the coarse guess; the sweep then shifts object token positions to each candidate depth and runs hand-to-object cross-attention, giving one score per candidate.">
+<defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0L10,5L0,10z" fill="currentColor"/></marker></defs>
+<g font-size="13" fill="currentColor" font-family="Hanken Grotesk,system-ui,sans-serif">
+<g fill="none" stroke="currentColor" stroke-width="1.5">
+<rect x="10" y="40" width="120" height="70" rx="6"/><rect x="10" y="200" width="120" height="70" rx="6"/>
+<rect x="170" y="40" width="120" height="70" rx="6"/><rect x="170" y="200" width="120" height="70" rx="6"/>
+<rect x="330" y="40" width="130" height="70" rx="6"/><rect x="330" y="200" width="130" height="70" rx="6"/>
+<rect x="500" y="40" width="150" height="230" rx="6"/>
+<rect x="690" y="150" width="140" height="120" rx="6"/>
+<rect x="870" y="150" width="120" height="120" rx="6"/>
+</g>
+<rect x="690" y="40" width="140" height="80" rx="6" fill="#ffe600"/>
+<g stroke="currentColor" stroke-width="1.5" fill="none" marker-end="url(#a)">
+<path d="M130,75H168"/><path d="M130,235H168"/><path d="M290,75H328"/><path d="M290,235H328"/>
+<path d="M460,75H498"/><path d="M460,235H498"/>
+<path d="M650,80H688"/><path d="M650,210H688"/><path d="M760,120V148"/><path d="M830,210H868"/>
+</g>
+<text x="70" y="68" text-anchor="middle" font-weight="700">Hand latent</text><text x="70" y="88" text-anchor="middle">+ crop geometry</text>
+<text x="70" y="228" text-anchor="middle" font-weight="700">Object latent</text><text x="70" y="248" text-anchor="middle">+ crop geometry</text>
+<text x="230" y="68" text-anchor="middle" font-weight="700">Conv stem</text><text x="230" y="88" text-anchor="middle">8×8×8 = 512 tokens</text>
+<text x="230" y="228" text-anchor="middle" font-weight="700">Conv stem</text><text x="230" y="248" text-anchor="middle">+ 3D position code</text>
+<text x="395" y="68" text-anchor="middle" font-weight="700">Self-attention</text><text x="395" y="88" text-anchor="middle">within part ×2</text>
+<text x="395" y="228" text-anchor="middle" font-weight="700">Self-attention</text><text x="395" y="248" text-anchor="middle">shared weights</text>
+<text x="575" y="130" text-anchor="middle" font-weight="700">Global</text><text x="575" y="150" text-anchor="middle" font-weight="700">self-attention ×2</text>
+<text x="575" y="175" text-anchor="middle">all 1,024 tokens</text><text x="575" y="195" text-anchor="middle">+ summary token</text>
+<text x="760" y="72" text-anchor="middle" font-weight="700" fill="#111">Coarse guess</text><text x="760" y="94" text-anchor="middle" fill="#111">ρ₀ ± σ₀</text>
+<text x="760" y="180" text-anchor="middle" font-weight="700">Plane sweep</text><text x="760" y="202" text-anchor="middle">31 depths around ρ₀</text>
+<text x="760" y="224" text-anchor="middle">hand → object</text><text x="760" y="246" text-anchor="middle">cross-attention ×2</text>
+<text x="930" y="185" text-anchor="middle" font-weight="700">Score each</text><text x="930" y="207" text-anchor="middle">softmax →</text><text x="930" y="229" text-anchor="middle">ρ ± σ</text>
+<text x="500" y="312" font-size="12" class="mute">same object tokens for every candidate; only their 3D positions change</text>
+</g></svg>
+<figcaption>Stages 1–3 run once. The sweep reuses the object tokens for every candidate depth and changes only where they sit in 3D, so 31 candidates cost 31 cheap cross-attention passes, not 31 full models.</figcaption>
+</figure>
+
+<div class="two" style="margin-top:22px">
+<div>
+<h3>1. Tokens and global reasoning (the part like the hand classifier)</h3>
+<p>Each part's latent becomes a grid of 512 tokens, each tagged with its 3D position in the camera frame and a "hand" or "object" label. Two self-attention layers read each shape on its own; two global layers then let every hand token attend to every object token and to a summary token. The summary token outputs the coarse guess ρ<sub>0</sub> and its uncertainty σ<sub>0</sub>. On its own this gets <b>1.34%</b> median error on DexYCB validation.</p>
+</div>
+<div>
+<h3>2. The sweep (cross-attention between shapes)</h3>
+<p>For each candidate ρ<sub>k</sub>, every object token's position is multiplied by ρ<sub>k</sub>: the object moves along its rays. Hand tokens then cross-attend to object tokens with a <b>3D rotary position code</b>, so attention depends only on the 3D offset between a hand token and an object token, at scales from 4 mm to 2 m across heads. At the right depth, fingertips line up with the object's surface and the attention pattern looks like a grasp. The hand tokens are averaged into one score per candidate. This brings the error to <b>0.91%</b>.</p>
+</div>
+</div>
+</div></section>
+
+<section class="band" id="loss"><div class="wrap">
+<h2>Objective: be right, and know how sure you are, at both stages</h2>
+<p>Everything is in log ρ, so an error of 0.01 means 1%. Three terms are added together:</p>
+<div class="loss con" style="padding:14px;border-radius:8px">
+<div><b>1. Coarse guess: Gaussian likelihood</b>
+<div class="eq">L₀ = (y − μ₀)² / 2σ₀² + log σ₀</div>
+<p class="small">Pulls ρ<sub>0</sub> toward the truth y and teaches σ<sub>0</sub> how wrong it usually is. A confident wrong answer costs much more than an unsure one. For the first steps this is a plain squared error, until the guesses are sensible.</p></div>
+<div><b>2. Sweep scores: cross-entropy against a "two-hot" target</b>
+<div class="eq">L_sweep = − Σₖ tₖ · log softmax(score)ₖ</div>
+<svg viewBox="0 0 520 90" style="max-width:560px" role="img" aria-label="The true value falls between two candidates; the target puts weight 0.7 and 0.3 on those two neighbours and zero elsewhere."><g fill="currentColor" font-size="12" font-family="Hanken Grotesk,system-ui,sans-serif">
+<g id="th"></g><line x1="10" y1="70" x2="510" y2="70" stroke="currentColor"/>
+<line x1="271" y1="8" x2="271" y2="70" stroke="#c9a800" stroke-width="2" stroke-dasharray="4 3"/><text x="276" y="18">truth y</text>
+<text x="10" y="88" class="mute">candidates, 1% apart</text></g></svg>
+<p class="small">The truth usually falls between two candidates. The target splits its weight between those two in proportion to how close each is (here 0.7 and 0.3), so the scores learn a smooth peak rather than a single bin.</p></div>
+<div><b>3. Final answer: Gaussian likelihood again</b>
+<div class="eq">μ = Σₖ pₖ · log ρₖ &nbsp;&nbsp; σ = spread of p × learned scale &nbsp;&nbsp; L₁ = (y − μ)² / 2σ² + log σ</div>
+<p class="small">The answer is the probability-weighted average of the candidates (the soft-argmax), which can land between candidates. σ comes from how spread out the probabilities are, times one learned scale. On held-out data σ is still about 1.9× too small (a temperature fit fixes that).</p></div>
+</div>
+<h3>One training trick: don't let the sweep cheat</h3>
+<p>At test time the sweep is centred on ρ<sub>0</sub>. If it were always centred there in training too, it could learn "the answer is near the middle" and ignore the geometry. So half the time the window is centred on a random point within ±12% of the truth. The sweep then has to find the right candidate wherever it sits in the window.</p>
+</div></section>
+
+<section class="band con2" id="finer"><div class="wrap">
+<h2>Coarse-to-fine vs a fine sweep from the start: the difference is cost against coverage</h2>
+<p>The candidates are 1% apart and the error is about 1%, so finer candidates look like the obvious fix. There are three ways to do it:</p>
+<figure class="panel">
+<svg id="cmp" viewBox="0 0 900 315" role="img" aria-label="Three rows of candidate ticks on the same log-rho axis: today 31 ticks over plus or minus 15 percent; a wide fine sweep with 151 ticks over the same window; a narrow fine sweep with 31 ticks over plus or minus 3 percent, which misses a truth 5 percent away; and coarse-to-fine, 31 wide ticks then 31 fine ticks centred on the first result."></svg>
+<figcaption>Same axis, ±15% around the coarse guess. Each tick is one candidate, and each candidate costs one pass of the two cross-attention blocks. The dashed line is a frame where the coarse guess is 5% off, which happens on a minority of frames.</figcaption>
+</figure>
+<div class="scroll" style="margin-top:16px"><table class="stack">
+<thead><tr><th>Option</th><th>Candidates</th><th>Sweep cost</th><th>Covers a 5% miss</th><th>Code change</th></tr></thead>
+<tbody>
+<tr><td>Today</td><td>31 at 1%</td><td>1×</td><td>Yes</td><td>None</td></tr>
+<tr><td>Fine from the start, wide</td><td>151 at 0.2%</td><td>about 5×, more memory</td><td>Yes</td><td>Two settings</td></tr>
+<tr><td>Fine from the start, narrow</td><td>31 at 0.2%</td><td>1×</td><td>No: that frame is stuck at 3%</td><td>Two settings</td></tr>
+<tr><td>Coarse-to-fine</td><td>31 at 1%, then 31 at 0.2%</td><td>2×</td><td>Yes</td><td>About 20 lines</td></tr>
+</tbody></table></div>
+<p style="margin-top:16px">You're right that a fine sweep from the start is easier to write. It's a config change: <code>--sweep-k 151</code>, or <code>--sweep-half 0.03</code>. The catch is that it forces a choice. The wide version pays 5× in the sweep, and the sweep's memory is what ran out on the first v2 run. The narrow version is free, but it trusts the coarse guess, so frames where that guess is off by more than 3% can't recover. That tail is exactly where the error p90 lives.</p>
+<p>Coarse-to-fine gets coverage and precision for 2×. The code is a short loop: the sweep already accepts a centre, so the fine pass calls it again, centred on the wide pass's answer, with narrower offsets, plus a second cross-entropy term. v2 is itself already two-level: the summary token's guess is the coarse stage and the sweep is the fine one. This would add a third level.</p>
+<h3>Caveat: the candidate spacing may not be the bottleneck</h3>
+<p>The soft-argmax already lands between candidates, and v2 reaches 0.69% on contact frames with 1% spacing. What limits precision may instead be what the scorer can see: object and hand tokens about 1–2 cm apart (an 8³ grid), and no image pixels at all. Finer candidates can't help if the score can't tell two neighbouring candidates apart.</p>
+</div></section>
+
+<section class="band" id="next"><div class="wrap">
+<h2>What to try, cheapest first</h2>
+<div class="stats">
+<div><div class="big">1.34%</div><div class="small mute">coarse guess alone</div></div>
+<div><div class="big">0.91%</div><div class="small mute">after the sweep</div></div>
+<div><div class="big"><span class="key">0.46%</span></div><div class="small mute">best possible with our meshes</div></div>
+</div>
+<p class="small mute">DexYCB validation, encoded latents; the last is the depth-map method's ceiling on the benchmark.</p>
+<h3>1. Free check, no training</h3>
+<p>Run today's v2 a second time at test time with a narrow fine window centred on its own answer (31 candidates at 0.2%). The 3D position code is continuous, so the scorer may already tell 0.2% steps apart. If error drops, train the coarse-to-fine version; if it doesn't, spacing isn't the bottleneck.</p>
+<h3>2. Tonight's retrain on generated shapes</h3>
+<p>This closes the gap between training on encoded shapes and testing on generated ones.</p>
+<h3>3. v3: let the sweep see the image</h3>
+<p>Add Pixal3D's existing image features as extra keys in the cross-attention, and use only surface tokens at finer resolution. This is the change most likely to move the number, because the stereo test showed the image carries depth information the head doesn't have.</p>
+</div></section>
+
+<script>
+{
+const S=document.getElementById('sv'),K=document.getElementById('k'),KL=document.getElementById('kl');
+const N=31,half=.15,truth=.048,rh=230,cx=40,cy=150;
+const lr=Array.from({length:N},(_,i)=>-half+2*half*i/(N-1));
+const sc=lr.map((v,i)=>3.2*Math.exp(-((v-truth)**2)/(2*.022**2))+.35*Math.sin(i*2.3)+.2*Math.cos(i*5.1));
+const mx=Math.max(...sc),ex=sc.map(s=>Math.exp(3*(s-mx))),Z=ex.reduce((a,b)=>a+b),p=ex.map(e=>e/Z);
+const mu=p.reduce((a,q,i)=>a+q*lr[i],0),sd=Math.sqrt(p.reduce((a,q,i)=>a+q*(lr[i]-mu)**2,0));
+const r0=1.12;
+function hand(){return `<g transform="translate(${cx+rh},${cy-30})"><path d="M-14,-6 q4,-26 10,-4 q3,-30 9,-2 q4,-26 8,2 q6,-16 7,8 q2,22 -14,30 q-16,4 -20,-34z" fill="var(--ink)"/></g>`}
+function draw(){
+ const k=+K.value,rho=r0*Math.exp(lr[k]),d=rh*rho,s=rho/r0;
+ const ox=cx+d,oy=cy+18*s,w=40*s,h=56*s;
+ let g=`<g font-family="Hanken Grotesk,system-ui,sans-serif" font-size="12" fill="currentColor">`;
+ g+=`<polygon points="${cx-14},${cy-12} ${cx+6},${cy} ${cx-14},${cy+12}" fill="currentColor"/><text x="${cx-14}" y="${cy+30}">camera</text>`;
+ for(const [x,y] of [[cx+rh,cy-58],[cx+rh,cy],[ox,oy-h/2],[ox,oy+h/2]]){const t=600/(x-cx);g+=`<line x1="${cx}" y1="${cy}" x2="${cx+(x-cx)*t}" y2="${cy+(y-cy)*t}" stroke="currentColor" stroke-opacity=".18"/>`}
+ for(const kk of [0,30]){const rr=rh*r0*Math.exp(lr[kk]),ss=Math.exp(lr[kk]);g+=`<rect x="${cx+rr-20*ss}" y="${cy+18*ss-28*ss}" width="${40*ss}" height="${56*ss}" rx="4" fill="none" stroke="var(--obj)" stroke-dasharray="3 3"/>`}
+ g+=`<rect x="${ox-w/2}" y="${oy-h/2}" width="${w}" height="${h}" rx="5" fill="var(--obj)"/>`;
+ g+=hand();
+ g+=`<text x="${cx+rh-10}" y="${cy-70}">hand (depth fixed)</text><text x="${cx+rh*r0*Math.exp(half)+34}" y="${cy+22}">object, candidate ${k+1}</text>`;
+ g+=`<text x="${cx+rh*r0*Math.exp(-half)-40}" y="${cy+86}" class="mute">−15%</text><text x="${cx+rh*r0*Math.exp(half)-6}" y="${cy+86}">+15%</text>`;
+ const bx=40,bw=560,by=380,bh=110,step=bw/(N-1);
+ sc.forEach((s,i)=>{const H=Math.max(2,(s+.8)/(mx+.8)*bh);g+=`<rect x="${bx+i*step-6}" y="${by-H}" width="12" height="${H}" fill="${i===k?'var(--ink)':'var(--con)'}"/>`});
+ const X=v=>bx+(v+half)/(2*half)*bw;
+ g+=`<line x1="${X(mu)}" y1="${by-bh-12}" x2="${X(mu)}" y2="${by+4}" stroke="#ffe600" stroke-width="4"/>`;
+ g+=`<path d="M${X(mu-sd)},${by-bh-6}v-6H${X(mu+sd)}v6" fill="none" stroke="currentColor"/>`;
+ g+=`<text x="${X(mu)+8}" y="${by-bh-14}">answer ± σ</text><text x="${bx}" y="${by+16}" class="mute">scores for the 31 candidates</text></g>`;
+ S.innerHTML=g;
+ KL.textContent=`ρ = ρ₀ × ${Math.exp(lr[k]).toFixed(3)} (${(lr[k]*100>=0?'+':'')}${(lr[k]*100).toFixed(0)}%)`;
+}
+K.addEventListener('input',draw);draw();
+
+const th=document.getElementById('th');let t='';
+for(let i=0;i<11;i++){const x=20+i*48,w=i===5?.7:i===6?.3:0;t+=`<rect x="${x-8}" y="${70-50*w}" width="16" height="${Math.max(1,50*w)}" fill="${w?'currentColor':'none'}" stroke="currentColor" stroke-opacity=".4"/>`;if(w)t+=`<text x="${x}" y="${62-50*w}" text-anchor="middle">${w}</text>`}
+th.innerHTML=t;
+
+const C=document.getElementById('cmp');
+const X=v=>140+(v+.15)/.3*740;let c=`<g font-family="Hanken Grotesk,system-ui,sans-serif" font-size="13" fill="currentColor">`;
+const rows=[["Today",31,.15,0],["Fine, wide",151,.15,0],["Fine, narrow",31,.03,0],["Coarse→fine",31,.15,1]];
+rows.forEach(([n,k,h,two],j)=>{const y=40+j*62;c+=`<text x="0" y="${y+5}" font-weight="700">${n}</text><line x1="140" y1="${y}" x2="880" y2="${y}" stroke="currentColor" stroke-opacity=".25"/>`;
+ for(let i=0;i<k;i++){const v=-h+2*h*i/(k-1);c+=`<line x1="${X(v)}" y1="${y-9}" x2="${X(v)}" y2="${y+9}" stroke="currentColor" stroke-width="${k>100?1:1.6}"/>`}
+ if(two){for(let i=0;i<31;i++){const v=.05+(-.03+.06*i/30);c+=`<line x1="${X(v)}" y1="${y+14}" x2="${X(v)}" y2="${y+28}" stroke="#c9a800" stroke-width="1.6"/>`}c+=`<text x="${X(.05)}" y="${y+44}" text-anchor="middle" class="mute">second pass, centred on the first answer</text>`}
+ if(n==="Fine, narrow")c+=`<text x="${X(.03)+10}" y="${y+24}">misses it</text>`;});
+c+=`<line x1="${X(.05)}" y1="18" x2="${X(.05)}" y2="230" stroke="#c9a800" stroke-width="2" stroke-dasharray="5 4"/><text x="${X(.05)+6}" y="14">truth, 5% from the coarse guess</text>`;
+c+=`<line x1="${X(0)}" y1="22" x2="${X(0)}" y2="285" stroke="currentColor" stroke-opacity=".5"/><text x="${X(0)}" y="300" text-anchor="middle" class="mute">coarse guess ρ₀</text>`;
+c+=`<text x="${X(-.15)}" y="300" text-anchor="middle" class="mute">−15%</text><text x="${X(.15)}" y="300" text-anchor="middle" class="mute">+15%</text></g>`;
+C.innerHTML=c;
+}
+</script>
+</body>
+</html>
