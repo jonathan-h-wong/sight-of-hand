@@ -2,7 +2,7 @@
 # Env: FRAMES (S3 tar of <key>.jpg/.png/.npz), MODELS (space-separated "hf_id:v2|v3").
 set -ex -o pipefail
 W=/workspace
-python3 -c 'import torch' 2>/dev/null || pip install -q torch==2.7.1 torchvision==0.22.1 --index-url https://download.pytorch.org/whl/cu126
+python3 -c 'import torch' 2>/dev/null || pip install -q torch==2.9.1 torchvision==0.24.1 --index-url https://download.pytorch.org/whl/cu126  # triton 3.5: FlexGEMM (MoGe-3) needs dtype.itemsize
 # The MoGe package pins its own torch index; clone it and install its runtime deps without touching torch.
 PY="python3 -m pip install -q"
 git clone -q https://github.com/microsoft/MoGe.git $W/MoGe
