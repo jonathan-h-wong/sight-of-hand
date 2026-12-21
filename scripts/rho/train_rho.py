@@ -334,10 +334,10 @@ def main():
         keep = {k: v for k, v in sd.items() if k in own and own[k].shape == v.shape}
         model.load_state_dict(keep, strict=False)
         print(f"warm start from {a.init_from}: {len(keep)} tensors loaded, new: "
-              f"{sorted(k.split('.')[0] for k in own if k not in keep)}", flush=True)
+              f"{sorted({k.split('.')[0] for k in own if k not in keep})}", flush=True)
     print(f"{sum(p.numel() for p in model.parameters()) / 1e6:.2f}M parameters", flush=True)
     opt = torch.optim.AdamW(model.parameters(), lr=a.lr, weight_decay=a.wd)
-    sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda s: min(1.0, (s + 1) / a.warmup) * 0.5 *
+    sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda s: min(1.0, (s + 1) / max(1, a.warmup)) * 0.5 *
                                               (1 + math.cos(math.pi * min(1.0, s / a.steps))))
     log = open(out / "log.jsonl", "a")
     t0, best = time.time(), None
