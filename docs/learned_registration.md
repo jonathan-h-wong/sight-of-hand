@@ -243,3 +243,22 @@ located to well under 1%, so sampling it more densely or more locally returns th
 point for the same reason: the score at a given ρ does not depend on where the window is. Iterative refinement can only
 help if something changes between steps (new evidence, or features updated at the current estimate, as in RAFT-style
 update operators); the precision limit is in what the scorer sees, not in how it is searched.
+
+## v3: looped refinement with image features (`--arch v3`, `RhoHeadV3`)
+
+Motivation: the test-time variants above show the v2 sweep is a fixed point; refinement can only help if each step
+sees something new. v3 keeps v2's encoder (stems, per-part and global self-attention, coarse rho_0 from the summary
+token) and replaces the sweep with one weight-shared block applied T times:
+
+1. place the object tokens at the current rho (positions rho_t p_o; the hand stays at p_h);
+2. 3D-RoPE self-attention over all hand + object tokens, so attention depends on relative 3D offsets at this rho;
+3. cross-attention to image tokens: both conditioning crops (full unmasked RGB, 224 px) through a frozen DINOv2
+   ViT-S/14, 2 x 256 patch tokens, each with its mask fraction and a Fourier code of its ray direction in the hand
+   crop's frame; re-read every loop as an anchor (as LoopMap re-injects DINOv3 features);
+4. attention-pooled readout -> correction and sigma: log rho_{t+1} = sg(log rho_t) + 0.1 tanh(delta).
+
+The encoder tokens are re-injected each loop (zero-initialised projection). Training unrolls 2–6 loops (random per
+step) from rho_0 or, for half the batches, from a perturbed start y + U(±8%); the loss is NLL on rho_0 plus
+gamma-weighted NLL at every loop (gamma 0.8, later loops weigh more). Gradients stop through rho between loops (as in
+RAFT) and flow through the token state. Evaluation runs 8 loops and reports the error after each. 7.05M trained
+parameters (DINOv2 frozen, not saved); about 0.2 s per step at batch 32 on an RTX 6000 Ada.
