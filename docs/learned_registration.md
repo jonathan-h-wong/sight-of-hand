@@ -154,3 +154,24 @@ vs M3), so this is not a clean ablation, but the 2-5% bin moving the wrong way i
 
 Gating on v2's sigma (M3 row, same frames for both methods): lowest 80% sigma, ours 6.48 / 8.99 (median / mean obj CD)
 vs HORT 7.45 / 8.36; lowest 40%, 5.42 / 7.39 vs 7.38 / 8.17. Only the most confident 40% beats HORT on both.
+
+## Baselines given the true depth ratio (oracle depth)
+
+To separate shape quality from depth, each baseline's object is moved along the camera ray (scaled about the real
+camera centre) so that its bounding-box centre distance over the hand's equals the ground-truth ratio. HORT predicts
+in a virtual crop camera; its `hand_v_cam` is the same hand translated into the real camera, so the scaling is done
+there. Hands are untouched. lcd_v1, 495 contact frames, object CD in mm.
+
+| row | obj CD median | obj CD mean | obj F@5 median | contact obj F@5 |
+|---|---|---|---|---|
+| ours, true depth ratio | 3.58 | 5.62 | 0.76 | 0.69 |
+| HORT, true depth ratio | 6.60 | 7.54 | 0.42 | 0.48 |
+| HOISDF, true depth ratio | 7.32 | 9.58 | 0.39 | 0.43 |
+| MCC-HO, true depth ratio | 18.39 | 20.85 | 0.17 | 0.13 |
+| ours, v2 learned ratio | 6.90 | 10.64 | 0.42 | 0.46 |
+| HORT, own depth | 7.54 | 8.59 | 0.36 | 0.42 |
+| HOISDF, own depth | 9.52 | 11.93 | 0.29 | 0.31 |
+
+With depth equalised, ours halves HORT's median object error (3.58 vs 6.60) and nearly doubles F@5; the gap is shape
+and contact, not depth. With learned depth, ours roughly matches HORT at its own depth. The remaining lever is the depth
+ratio itself.
