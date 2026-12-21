@@ -257,7 +257,145 @@ def sweep_ce(logits, lr, y):
 
 def build_head(args):
     """Construct the head a checkpoint's args describe (v1 when no arch is recorded)."""
+    if args.get("arch") == "v3":
+        return RhoHeadV3(dim=args["dim"], depth_self=args["depth_self"], depth_joint=args["depth_joint"],
+                         step=args.get("loop_step", 0.1))
     if args.get("arch", "v1") == "v2":
         return RhoHeadV2(dim=args["dim"], depth_self=args["depth_self"], depth_joint=args["depth_joint"],
                          depth_cross=args["depth_cross"], K=args["sweep_k"], half=args["sweep_half"])
     return RhoHead(dim=args["dim"], depth=args["depth"])
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# v3: looped refinement. The v2 encoder gives hand + object tokens and a coarse rho_0; then one weight-shared block is
+# applied T times. Each loop places the object tokens at the current rho (3D RoPE self-attention over both parts),
+# cross-attends to the two crops' image tokens (frozen DINOv2, re-read every loop as an anchor, LoopMap-style), and
+# predicts a correction: log rho_{t+1} = sg(log rho_t) + 0.1 tanh(delta). The encoder tokens are re-injected each
+# loop. Trained unrolled with a likelihood loss at every loop, so it learns to correct its own estimates.
+# ---------------------------------------------------------------------------------------------------------------
+
+IMG_MEAN = (0.485, 0.456, 0.406)
+IMG_STD = (0.229, 0.224, 0.225)
+
+
+def patch_rays(fov, R, R_ref, g):
+    """Unit ray directions of a g x g patch grid of a crop image, in the hand crop's frame: (B, g*g, 3). The crop
+    camera is OpenCV-like (x right, y down, z forward) with the cube centre on its axis; fov (B,) its horizontal FoV;
+    camera-frame direction p = R^T q as in grid_to_cam."""
+    B = R.shape[0]
+    c = (torch.arange(g, device=R.device, dtype=R.dtype) + 0.5) / g * 2 - 1
+    v, u = torch.meshgrid(c, c, indexing="ij")
+    t = (fov / 2).tan().view(B, 1, 1)
+    q = torch.stack([u[None] * t, v[None] * t, torch.ones_like(u)[None].expand(B, -1, -1)], -1).reshape(B, -1, 3)
+    p = torch.einsum("bnc,bcd->bnd", q, R)
+    p = p / p.norm(dim=-1, keepdim=True)
+    return torch.einsum("bij,bnj->bni", R_ref, p)
+
+
+class FrozenDino:
+    """Frozen DINOv2 ViT-S/14 patch features, kept out of the module tree (not trained, not saved)."""
+
+    def __init__(self, name="dinov2_vits14"):
+        self.name, self.net = name, None
+
+    def __call__(self, img):
+        """img (B, 3, S, S) uint8 -> (B, (S/14)^2, 384)."""
+        if self.net is None:
+            self.net = torch.hub.load("facebookresearch/dinov2", self.name).eval().requires_grad_(False)
+        if next(self.net.parameters()).device != img.device:
+            self.net = self.net.to(img.device)
+        m = torch.tensor(IMG_MEAN, device=img.device).view(1, 3, 1, 1)
+        s = torch.tensor(IMG_STD, device=img.device).view(1, 3, 1, 1)
+        with torch.no_grad():
+            return self.net.forward_features((img.float() / 255 - m) / s)["x_norm_patchtokens"]
+
+
+class LoopBlock(nn.Module):
+    """Pre-norm: 3D-RoPE self-attention over hand + object tokens, cross-attention to image tokens, MLP."""
+
+    def __init__(self, dim, heads, rope):
+        super().__init__()
+        self.h, self.dh, self.rope = heads, dim // heads, rope
+        self.n1, self.n2, self.n3, self.ni = (nn.LayerNorm(dim) for _ in range(4))
+        self.qkv, self.o1 = nn.Linear(dim, 3 * dim), nn.Linear(dim, dim)
+        self.q2, self.kv2, self.o2 = nn.Linear(dim, dim), nn.Linear(dim, 2 * dim), nn.Linear(dim, dim)
+        self.mlp = nn.Sequential(nn.Linear(dim, 4 * dim), nn.GELU(), nn.Linear(4 * dim, dim))
+
+    def heads(self, x):
+        return x.unflatten(-1, (self.h, self.dh)).transpose(1, 2)
+
+    def forward(self, x, ang, img):
+        q, k, v = (self.heads(t) for t in self.qkv(self.n1(x)).chunk(3, -1))
+        q, k = self.rope.apply(q, ang), self.rope.apply(k, ang)
+        x = x + self.o1(F.scaled_dot_product_attention(q, k, v).transpose(1, 2).flatten(-2))
+        q = self.heads(self.q2(self.n2(x)))
+        k, v = (self.heads(t) for t in self.kv2(self.ni(img)).chunk(2, -1))
+        x = x + self.o2(F.scaled_dot_product_attention(q, k, v).transpose(1, 2).flatten(-2))
+        return x + self.mlp(self.n3(x))
+
+
+class RhoHeadV3(RhoHeadV2):
+    """v2's encoder (stems, per-part and global self-attention, coarse rho_0) + a looped refinement block that also
+    reads the two crop images."""
+
+    def __init__(self, dim=256, heads=8, depth_self=2, depth_joint=2, n_freq=6, img_dim=384, step=0.1):
+        super().__init__(dim=dim, heads=heads, depth_self=depth_self, depth_joint=depth_joint, depth_cross=0, K=1,
+                         half=0.0, n_freq=n_freq)
+        del self.cross, self.score, self.sig_scale
+        self.step = step
+        self.dino = FrozenDino()
+        self.img_proj = nn.Linear(img_dim + 1 + 3 * (2 * n_freq + 1), dim)
+        self.crop = nn.Parameter(torch.zeros(2, dim))
+        self.loop_block = LoopBlock(dim, heads, self.rope)
+        self.inj = nn.Sequential(nn.LayerNorm(dim), nn.Linear(dim, dim))
+        self.pool_q = nn.Parameter(torch.zeros(1, 1, dim))
+        self.pool = nn.MultiheadAttention(dim, heads, batch_first=True)
+        self.read = nn.Sequential(nn.LayerNorm(dim), nn.Linear(dim, dim), nn.GELU(), nn.Linear(dim, 2))
+        for t in (self.crop, self.pool_q):
+            nn.init.trunc_normal_(t, std=0.02)
+        for m in (self.inj[-1], self.read[-1]):
+            nn.init.zeros_(m.weight)
+            nn.init.zeros_(m.bias)
+
+    def image_tokens(self, img, mfrac, fov, R, R_h, i):
+        f = self.dino(img)  # (B, g*g, 384)
+        g = int(round(f.shape[1] ** 0.5))
+        rays = patch_rays(fov.float(), R.float(), R_h.float(), g)
+        x = torch.cat([f.float(), mfrac.flatten(1)[..., None].float() / 255, fourier(rays, self.n_freq)], -1)
+        return self.img_proj(x) + self.crop[i]
+
+    def forward(self, z_h, z_o, R_h, L_h, R_o, L_o, img_h, img_o, m_h, m_o, fov_h, fov_o, init=None, loops=6,
+                return_all=False):
+        B = z_h.shape[0]
+        toks, pos = [], []
+        for i, (z, R, L) in enumerate(((z_h, R_h, L_h), (z_o, R_o, L_o))):
+            geo = geometry(R.float(), L.float(), R_h.float()).to(z.dtype)
+            t = self.stems[i](torch.cat([z, geo], 1))
+            gp = F.avg_pool3d(geo.float(), 2).flatten(2).transpose(1, 2)
+            t = t + self.geo_proj(fourier(gp, self.n_freq)).to(t.dtype) + self.part[i].to(t.dtype)
+            toks.append(self.self_tf(t))
+            pos.append(token_positions(R.float(), L.float(), R_h.float()))
+        n = toks[0].shape[1]
+        x = self.joint_tf(torch.cat([self.cls.expand(B, -1, -1).to(toks[0].dtype)] + toks, 1))
+        y0 = self.out(self.norm(x[:, 0])).float()
+        mu0, ls0 = y0[:, 0], y0[:, 1].clamp(-7.0, 1.0)
+        x_enc = x[:, 1:]
+        img = torch.cat([self.image_tokens(img_h, m_h, fov_h, R_h, R_h, 0),
+                         self.image_tokens(img_o, m_o, fov_o, R_o, R_h, 1)], 1).to(x_enc.dtype)
+        lr = (mu0.detach() if init is None else init).float()
+        h, mus, lss = x_enc, [], []
+        for _ in range(loops):
+            h = h + self.inj(x_enc)
+            ang = self.rope.angles(torch.cat([pos[0], pos[1] * lr.exp()[:, None, None]], 1))
+            if self.training and torch.is_grad_enabled():
+                h = torch.utils.checkpoint.checkpoint(self.loop_block, h, ang, img, use_reentrant=False)
+            else:
+                h = self.loop_block(h, ang, img)
+            p, _ = self.pool(self.pool_q.expand(B, -1, -1).to(h.dtype), h, h, need_weights=False)
+            d = self.read(p[:, 0]).float()
+            lr = lr.detach() + self.step * torch.tanh(d[:, 0])
+            mus.append(lr)
+            lss.append(d[:, 1].clamp(-7.0, 1.0))
+        if return_all:
+            return {"mu": mus[-1], "ls": lss[-1], "mu0": mu0, "ls0": ls0, "mus": mus, "lss": lss}
+        return mus[-1], lss[-1]

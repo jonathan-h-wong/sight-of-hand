@@ -23,6 +23,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
+from PIL import Image
 import pandas as pd
 import torch
 
@@ -51,9 +52,29 @@ def lat_keys(root, split):
     return {p.parent.name: p for p in d.glob("*/view00.npz")}
 
 
+IMG = {"size": 0}  # set from --img-size when the head reads images (v3)
+TENSORS = ("zh", "zo", "Rh", "Ro", "Lh", "Lo", "y", "ih", "io", "mh", "mo", "fh", "fo")
+
+
+def load_crop(root, split, key, size, g):
+    """A part's conditioning crop (renders_cond/<key>/view00.png: full unmasked RGB + mask in alpha; transforms.json
+    FoV) -> RGB (3, size, size) uint8, mask fraction per patch (g, g) uint8, horizontal FoV."""
+    d = Path(root) / split / "renders_cond" / key
+    im = Image.open(d / "view00.png").convert("RGBA")
+    rgb = np.asarray(im.convert("RGB").resize((size, size), Image.BILINEAR)).transpose(2, 0, 1)
+    a = np.asarray(im)[..., 3].astype(np.float32)
+    s = a.shape[0] // g
+    m = a[:s * g, :s * g].reshape(g, s, g, s).mean((1, 3))
+    fov = json.load(open(d / "transforms.json"))["camera_angle_x"]
+    return rgb, m.astype(np.uint8), float(fov)
+
+
 def load_split(hand_root, obj_root, split, geo_h, geo_o, limit=0, tag=""):
     kh, ko = lat_keys(hand_root, split), lat_keys(obj_root, split)
     keys = sorted(k for k in kh if k in ko and k in geo_h and k in geo_o)
+    if IMG["size"]:
+        keys = [k for k in keys if (Path(hand_root) / split / "renders_cond" / k / "view00.png").exists()
+                and (Path(obj_root) / split / "renders_cond" / k / "view00.png").exists()]
     if limit:
         keys = keys[:limit]
     print(f"{tag}{split}: hand {len(kh)} obj {len(ko)} latents, {len(keys)} pairs with both crops' records", flush=True)
@@ -70,7 +91,17 @@ def load_split(hand_root, obj_root, split, geo_h, geo_o, limit=0, tag=""):
     Lh = torch.tensor([geo_h[k][2] for k in keys])
     Lo = torch.tensor([geo_o[k][2] for k in keys])
     y = torch.tensor([math.log(geo_o[k][1] / geo_h[k][1]) for k in keys])
-    return {"keys": keys, "zh": zh, "zo": zo, "Rh": Rh, "Ro": Ro, "Lh": Lh, "Lo": Lo, "y": y}
+    out = {"keys": keys, "zh": zh, "zo": zo, "Rh": Rh, "Ro": Ro, "Lh": Lh, "Lo": Lo, "y": y}
+    if IMG["size"]:
+        S, g = IMG["size"], IMG["size"] // 14
+        for tag2, root in (("h", hand_root), ("o", obj_root)):
+            with ThreadPoolExecutor(16) as ex:
+                cs = list(ex.map(lambda k: load_crop(root, split, k, S, g), keys))
+            out["i" + tag2] = torch.from_numpy(np.stack([c[0] for c in cs]))
+            out["m" + tag2] = torch.from_numpy(np.stack([c[1] for c in cs]))
+            out["f" + tag2] = torch.tensor([c[2] for c in cs])
+        print(f"{tag}{split}: images {tuple(out['ih'].shape)}", flush=True)
+    return out
 
 
 def sampled_split(D, sdir, split, tag=""):
@@ -83,7 +114,7 @@ def sampled_split(D, sdir, split, tag=""):
     if not idx:
         return None
     ii = torch.tensor(idx)
-    out = {k: D[k][ii] for k in ("Rh", "Ro", "Lh", "Lo", "y")}
+    out = {k: D[k][ii] for k in TENSORS if k in D and k not in ("zh", "zo")}
     out["keys"] = [D["keys"][i] for i in idx]
     zs = [np.load(d / f"{k}.npz") for k in out["keys"]]
     out["zh"] = torch.from_numpy(np.stack([z["z_h"] for z in zs]).astype(np.float16))
@@ -92,24 +123,33 @@ def sampled_split(D, sdir, split, tag=""):
 
 
 def cat_splits(Ds):
-    out = {k: torch.cat([D[k] for D in Ds]) for k in ("zh", "zo", "Rh", "Ro", "Lh", "Lo", "y")}
+    out = {k: torch.cat([D[k] for D in Ds]) for k in TENSORS if k in Ds[0]}
     out["keys"] = [k for D in Ds for k in D["keys"]]
     return out
 
 
 def batch_of(D, idx, dev):
-    return {k: D[k][idx].to(dev, non_blocking=True) for k in ("zh", "zo", "Rh", "Ro", "Lh", "Lo", "y")}
+    return {k: D[k][idx].to(dev, non_blocking=True) for k in TENSORS if k in D}
+
+
+def v3_call(model, b, zh, zo, init=None, loops=6):
+    return model(zh, zo, b["Rh"], b["Lh"], b["Ro"], b["Lo"], b["ih"], b["io"], b["mh"], b["mo"], b["fh"], b["fo"],
+                 init=init, loops=loops, return_all=True)
 
 
 @torch.no_grad()
-def evaluate(model, D, dev, y_ref, bs=32):
+def evaluate(model, D, dev, y_ref, bs=32, loops=8):
     model.eval()
-    mus, lss, mu0s = [], [], []
+    mus, lss, mu0s, per = [], [], [], []
     for s in range(0, len(D["y"]), bs):
         b = batch_of(D, torch.arange(s, min(s + bs, len(D["y"]))), dev)
         with torch.autocast(dev if isinstance(dev, str) else "cuda", torch.bfloat16):
-            o = model(b["zh"].float(), b["zo"].float(), b["Rh"], b["Lh"], b["Ro"], b["Lo"], return_all=True) \
-                if hasattr(model, "cross") else None
+            if hasattr(model, "loop_block"):
+                o = v3_call(model, b, b["zh"].float(), b["zo"].float(), loops=loops)
+                per.append(torch.stack(o["mus"], 1).cpu())
+            else:
+                o = model(b["zh"].float(), b["zo"].float(), b["Rh"], b["Lh"], b["Ro"], b["Lo"], return_all=True) \
+                    if hasattr(model, "cross") else None
             mu, ls = (o["mu"], o["ls"]) if o else model(b["zh"].float(), b["zo"].float(), b["Rh"], b["Lh"], b["Ro"],
                                                         b["Lo"])
         mus.append(mu.cpu())
@@ -122,7 +162,9 @@ def evaluate(model, D, dev, y_ref, bs=32):
     return {"err_med": float(e.median()), "err_p90": float(e.quantile(0.9)), "within1": float((e < 1).float().mean()),
             "within2": float((e < 2).float().mean()), "naive_med": float(e1.median()), "naive_p90": float(e1.quantile(0.9)),
             "trainmed_med": float(em.median()), "calib68": float(((mu - y).abs() < ls.exp()).float().mean()),
-            "nll": float(nll(mu, ls, y)), "coarse_med": float(pct(mu0 - y).median())}, mu, ls
+            "nll": float(nll(mu, ls, y)), "coarse_med": float(pct(mu0 - y).median()),
+            **({f"loop{t + 1}_med": float(pct(m - y).median()) for t, m in enumerate(torch.cat(per).unbind(1))}
+               if per else {})}, mu, ls
 
 
 def parabola(logits, lr):
@@ -201,7 +243,16 @@ def main():
     ap.add_argument("--noise-max", type=float, default=0.3)
     ap.add_argument("--dim", type=int, default=256)
     ap.add_argument("--depth", type=int, default=4)
-    ap.add_argument("--arch", default="v1", choices=["v1", "v2"], help="v2: plane-sweep cross-attention head")
+    ap.add_argument("--arch", default="v1", choices=["v1", "v2", "v3"],
+                    help="v2: plane-sweep cross-attention head; v3: looped refinement that also reads the crop images")
+    ap.add_argument("--img-size", type=int, default=224, help="v3: crop image size fed to the frozen DINOv2 (x14)")
+    ap.add_argument("--loops-min", type=int, default=2, help="v3 training: loops per step drawn from [min, max]")
+    ap.add_argument("--loops-max", type=int, default=6)
+    ap.add_argument("--loops-eval", type=int, default=8)
+    ap.add_argument("--loop-gamma", type=float, default=0.8, help="v3: loss weight gamma^(T-t) on loop t")
+    ap.add_argument("--loop-step", type=float, default=0.1, help="v3: max log-rho correction per loop")
+    ap.add_argument("--init-half", type=float, default=0.08,
+                    help="v3 training: perturbed starts y + U(+-init_half) for --center-gt-p of the batches")
     ap.add_argument("--depth-self", type=int, default=2)
     ap.add_argument("--depth-joint", type=int, default=2)
     ap.add_argument("--depth-cross", type=int, default=2)
@@ -220,6 +271,9 @@ def main():
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     dev = "cuda" if torch.cuda.is_available() else "cpu"
+    if a.arch == "v3" or (a.eval_only and torch.load(a.eval_only, map_location="cpu", weights_only=False)["args"]
+                          .get("arch") == "v3"):
+        IMG["size"] = a.img_size
     srcs = list(zip(*(x.split(",") for x in (a.hand_root, a.obj_root, a.hand_geo, a.obj_geo))))
     names = a.names.split(",") if a.names else [f"s{i}" for i in range(len(srcs))]
     trs, vas = [], {}
@@ -252,7 +306,7 @@ def main():
         model.load_state_dict(ck["model"])
         m, preds = {"checkpoint": a.eval_only}, []
         for nm, va in vas.items():
-            mv, mu_v, ls_v = evaluate(model, va, dev, y_ref)
+            mv, mu_v, ls_v = evaluate(model, va, dev, y_ref, loops=a.loops_eval)
             m.update({f"{nm}/{k}": v for k, v in mv.items()})
             df = pd.DataFrame({"source": nm, "key": va["keys"], "y": va["y"].numpy(), "mu": mu_v.numpy(),
                                "log_sigma": ls_v.numpy()})
@@ -288,12 +342,28 @@ def main():
                     c = b["y"] + (torch.rand_like(b["y"]) * 2 - 1) * 0.8 * a.sweep_half
                 o = model(zh, zo, b["Rh"], b["Lh"], b["Ro"], b["Lo"], center=c, return_all=True)
                 mu, ls = o["mu"], o["ls"]
+            elif a.arch == "v3":
+                init = None
+                if torch.rand(()) < a.center_gt_p:
+                    init = b["y"] + (torch.rand_like(b["y"]) * 2 - 1) * a.init_half
+                T = int(torch.randint(a.loops_min, a.loops_max + 1, ()))
+                o = v3_call(model, b, zh, zo, init=init, loops=T)
+                mu, ls = o["mu"], o["ls"]
             else:
                 mu, ls = model(zh, zo, b["Rh"], b["Lh"], b["Ro"], b["Lo"])
         if a.arch == "v2":
             ce = sweep_ce(o["logits"], o["lr"], b["y"])
             loss = (nll(o["mu0"], o["ls0"], b["y"]) + ce + nll(mu, ls, b["y"]) if step > a.warmup
                     else ((o["mu0"] - b["y"]) ** 2).mean() * 100 + ce)
+        elif a.arch == "v3":
+            T = len(o["mus"])
+            wt = [a.loop_gamma ** (T - 1 - t) for t in range(T)]
+            if step > a.warmup:
+                lt = sum(w_ * nll(m_, l_, b["y"]) for w_, m_, l_ in zip(wt, o["mus"], o["lss"])) / sum(wt)
+                loss = nll(o["mu0"], o["ls0"], b["y"]) + lt
+            else:
+                lt = sum(w_ * ((m_ - b["y"]) ** 2).mean() for w_, m_ in zip(wt, o["mus"])) / sum(wt)
+                loss = (((o["mu0"] - b["y"]) ** 2).mean() + lt) * 100
         else:
             loss = nll(mu, ls, b["y"]) if step > a.warmup else ((mu - b["y"]) ** 2).mean() * 100
         opt.zero_grad(set_to_none=True)
@@ -309,7 +379,7 @@ def main():
         if step % a.val_every == 0 or step == a.steps:
             m, preds = {"step": step}, []
             for nm, va in vas.items():
-                mv, mu_v, ls_v = evaluate(model, va, dev, y_ref)
+                mv, mu_v, ls_v = evaluate(model, va, dev, y_ref, loops=a.loops_eval)
                 m.update({f"{nm}/{k}": v for k, v in mv.items()})
                 preds.append(pd.DataFrame({"source": nm, "key": va["keys"], "y": va["y"].numpy(), "mu": mu_v.numpy(),
                                            "log_sigma": ls_v.numpy()}))

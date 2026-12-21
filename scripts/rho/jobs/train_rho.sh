@@ -3,7 +3,7 @@
 # Env: SOURCES = space-separated name|hand_encoding|obj_encoding (default: DexYCB s0, the pair_s0 encodings);
 # TRAIN_ARGS (e.g. --weights, --select, --steps). SAMPLED: space-separated name|s3_prefix of sample_latents.py
 # outputs (<prefix>/<split>/<key>.npz), passed as --sampled in source order. EVAL_CKPTS: space-separated S3 rho_head.pt
-# to score on every val source (train_rho --eval-only) before training, out $OUT/eval_<i>.json.
+# to score on every val source (IMAGES=1: also extract the crop images, for --arch v3) (train_rho --eval-only) before training, out $OUT/eval_<i>.json.
 set -ex -o pipefail
 W=/workspace; T=s3://xray-hands/train
 SOURCES=${SOURCES:-"dexycb|$T/b0_dexycb_s0_v1/encoded_box_hand_p15|$T/b0_dexycb_s0_v1/encoded_box_obj"}
@@ -16,7 +16,11 @@ for src in $SOURCES; do
     set -- $E_D
     mkdir -p $2 $2_geo
     for t in $(aws s3 ls $1/ | awk '/(train_[0-9]+|val)\.tar$/{print $4}'); do
-      aws s3 cp --quiet $1/$t - | tar -x -C $2 --wildcards '*/ss_latents/*' &
+      if [ -n "${IMAGES:-}" ]; then  # v3 reads the conditioning crops (renders_cond view00.png + transforms.json)
+        aws s3 cp --quiet $1/$t - | tar -x -C $2 --wildcards '*/ss_latents/*' '*/renders_cond/*' &
+      else
+        aws s3 cp --quiet $1/$t - | tar -x -C $2 --wildcards '*/ss_latents/*' &
+      fi
     done
     for f in $(aws s3 ls $1/ | awk '/crop_geo_.*\.parquet/{print $4}'); do aws s3 cp --quiet $1/$f $2_geo/$f; done
   done
