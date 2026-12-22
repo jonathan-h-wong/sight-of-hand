@@ -257,6 +257,11 @@ def sweep_ce(logits, lr, y):
 
 def build_head(args):
     """Construct the head a checkpoint's args describe (v1 when no arch is recorded)."""
+    if args.get("arch") == "v5":
+        return RhoHeadV5(dim=args["dim"], depth_self=args["depth_self"], depth_joint=args["depth_joint"],
+                         depth_cross=args["depth_cross"], K=args["sweep_k"], half=args["sweep_half"],
+                         K_fine=args.get("fine_k", 33), half_fine=args.get("fine_half", 0.04),
+                         n_sel=args.get("fine_sel", 256))
     if args.get("arch") == "v4":
         return RhoHeadV4(dim=args["dim"], depth_self=args["depth_self"], depth_joint=args["depth_joint"],
                          depth_cross=args["depth_cross"], K=args["sweep_k"], half=args["sweep_half"],
@@ -652,6 +657,142 @@ class RhoHeadV4(RhoHeadV2):
                     d = self.gate.to(xe.dtype) * (xe - xs_h)
                     fh_state = fh_state + torch.zeros_like(fh_state).scatter(
                         1, ih[..., None].expand(-1, -1, d.shape[-1]), d.to(fh_state.dtype))
+        if return_all:
+            return {"mu": outs[-1]["mu"], "ls": outs[-1]["ls"], "mu0": mu0, "ls0": ls0, "loops": outs,
+                    "mus": [o["mu"] for o in outs]}
+        return outs[-1]["mu"], outs[-1]["ls"]
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# v5: v2 + a fine stage on the decoded surfaces. Each part's latent is decoded once (frozen ss decoder, 64^3
+# occupancy; rho-free, since a part is decoded in its own crop cube) to surface points with normals. Loop 0 is v2's
+# coarse sweep. Each fine loop: at the current rho, keep the n_sel hand surface points nearest the object's surface
+# and the n_sel object points nearest the hand's (true contact patches, ~3.5 mm cells), embed each from its latent
+# feature (trilinear), normal, cell geometry and its coarse v2 token; one self-attention layer per part; then a fine
+# sweep (33 candidates over +-4%, halved each later loop) of 3D-RoPE hand -> object cross-attention, scored as v2.
+# Looped: re-centre, re-select the contact points at the new rho (ICP-like), and move the hand point features toward
+# the probability-weighted post-cross features (gate, 0 at init). Output format as v3b / v4.
+# ---------------------------------------------------------------------------------------------------------------
+
+def point_positions(idx, R, L, R_ref, res=64):
+    """idx (B, n, 3) cell indices of a res^3 grid -> unit-depth positions in the reference crop frame (B, n, 3) and the
+    grid coordinates g in [-0.5, 0.5]."""
+    B = R.shape[0]
+    g = (idx.float() + 0.5) / res - 0.5
+    p = grid_to_cam(g, R, torch.ones(B, device=R.device, dtype=R.dtype), L)
+    return torch.einsum("bij,bnj->bni", R_ref, p), g
+
+
+class RhoHeadV5(RhoHeadV2):
+    def __init__(self, dim=256, heads=8, depth_self=2, depth_joint=2, depth_cross=2, K=31, half=0.15, n_freq=6,
+                 K_fine=33, half_fine=0.04, n_sel=256, depth_fine=2, n_sub=1024):
+        super().__init__(dim=dim, heads=heads, depth_self=depth_self, depth_joint=depth_joint, depth_cross=depth_cross,
+                         K=K, half=half, n_freq=n_freq)
+        self.K_fine, self.half_fine, self.n_sel, self.n_sub = K_fine, half_fine, n_sel, n_sub
+        self.pts_in = nn.Sequential(nn.Linear(LAT_CH + 3 + GEO_CH * (2 * n_freq + 1), dim), nn.GELU(),
+                                    nn.Linear(dim, dim))
+        self.fine_ctx = nn.Sequential(nn.LayerNorm(dim), nn.Linear(dim, dim))
+        self.fine_part = nn.Parameter(torch.zeros(2, dim))
+        nn.init.trunc_normal_(self.fine_part, std=0.02)
+        layer = nn.TransformerEncoderLayer(dim, heads, 4 * dim, dropout=0.0, activation="gelu", batch_first=True,
+                                           norm_first=True)
+        self.fine_self = nn.TransformerEncoder(layer, 1, enable_nested_tensor=False)
+        self.fine_rope = Rope3D(heads, dim // heads, lam_min=0.002, lam_max=0.5)
+        self.fine_cross = nn.ModuleList([SweepCross(dim, heads, self.fine_rope) for _ in range(depth_fine)])
+        self.fine_score = nn.Sequential(nn.LayerNorm(dim), nn.Linear(dim, dim), nn.GELU(), nn.Linear(dim, 1))
+        nn.init.zeros_(self.fine_score[-1].weight)
+        nn.init.zeros_(self.fine_score[-1].bias)
+        self.fine_sig = nn.Parameter(torch.zeros(()))
+        self.gate = nn.Parameter(torch.zeros(()))
+
+    window = RhoHeadV4.window
+
+    def run_cross(self, blocks, rope, xh, xo, pos_h, pos_o, lr, score):
+        ang_h = rope.angles(pos_h)
+        ang_o = rope.angles(pos_o[:, None] * lr.exp()[..., None, None])
+        for blk in blocks:
+            if self.training and torch.is_grad_enabled():
+                xh = torch.utils.checkpoint.checkpoint(blk, xh, xo, ang_h, ang_o, use_reentrant=False)
+            else:
+                xh = blk(xh, xo, ang_h, ang_o)
+        return score(xh.mean(-2)).squeeze(-1).float(), xh
+
+    def point_feats(self, z, idx, nrm, R, L, R_h, xc, i):
+        """Per surface point: latent (trilinear), normal and cell geometry in the hand frame, + its coarse token."""
+        pos, g = point_positions(idx, R.float(), L.float(), R_h.float())
+        grid = (g.flip(-1) * 2)[:, :, None, None]  # (B, n, 1, 1, 3): grid_sample's (x, y, z) = (k, j, i)
+        lat = F.grid_sample(z.float(), grid, align_corners=False).squeeze(-1).squeeze(-1).transpose(1, 2)
+        n = nrm.float() / 127
+        n_cam = torch.einsum("bnc,bcd->bnd", torch.stack([n[..., 0], -n[..., 1], -n[..., 2]], -1), R.float())
+        n_ref = torch.einsum("bij,bnj->bni", R_h.float(), n_cam)
+        nr = pos.norm(dim=-1, keepdim=True)
+        geo = torch.cat([pos / nr, nr.log()], -1)
+        f = self.pts_in(torch.cat([lat, n_ref, fourier(geo, self.n_freq)], -1).to(xc.dtype))
+        c = (idx.long() // 8)
+        ci = c[..., 0] * 64 + c[..., 1] * 8 + c[..., 2]
+        f = f + self.fine_ctx(torch.gather(xc, 1, ci[..., None].expand(-1, -1, xc.shape[-1]))) + self.fine_part[i]
+        return f, pos
+
+    @torch.no_grad()
+    def select(self, ph, vh, po, vo, c):
+        rho = c.exp()[:, None, None]
+        B = ph.shape[0]
+
+        def sub(p, v):
+            s = torch.rand(v.shape, device=v.device).masked_fill(~v, -1.0).topk(min(self.n_sub, v.shape[1]), -1)
+            return torch.gather(p, 1, s.indices[..., None].expand(-1, -1, 3)), torch.gather(v, 1, s.indices)
+
+        oh, ovh = sub(ph, vh)
+        oo, ovo = sub(po * rho, vo)
+        dh = torch.cdist(ph, oo).masked_fill(~ovo[:, None], 1e3).amin(-1).masked_fill(~vh, 1e4)
+        do = torch.cdist(po * rho, oh).masked_fill(~ovh[:, None], 1e3).amin(-1).masked_fill(~vo, 1e4)
+        k = min(self.n_sel, ph.shape[1])
+        return (-dh).topk(k, -1).indices, (-do).topk(k, -1).indices
+
+    def forward(self, z_h, z_o, R_h, L_h, R_o, L_o, pts=None, init=None, loops=2, return_all=False, **_):
+        B = z_h.shape[0]
+        toks, pos = [], []
+        for i, (z, R, L) in enumerate(((z_h, R_h, L_h), (z_o, R_o, L_o))):
+            geo = geometry(R.float(), L.float(), R_h.float()).to(z.dtype)
+            t = self.stems[i](torch.cat([z, geo], 1))
+            gp = F.avg_pool3d(geo.float(), 2).flatten(2).transpose(1, 2)
+            t = t + self.geo_proj(fourier(gp, self.n_freq)).to(t.dtype) + self.part[i].to(t.dtype)
+            toks.append(self.self_tf(t))
+            pos.append(token_positions(R.float(), L.float(), R_h.float()))
+        n = toks[0].shape[1]
+        x = self.joint_tf(torch.cat([self.cls.expand(B, -1, -1).to(toks[0].dtype)] + toks, 1))
+        y0 = self.out(self.norm(x[:, 0])).float()
+        mu0, ls0 = y0[:, 0], y0[:, 1].clamp(-7.0, 1.0)
+        xh, xo = x[:, 1:1 + n], x[:, 1 + n:]
+        c = (mu0.detach() if init is None else init).float()
+        lr = c[:, None] + self.offsets(z_h.device)[None]
+        logits, _ = self.run_cross(self.cross, self.rope, xh, xo, pos[0], pos[1], lr, self.score)
+        p = logits.softmax(-1)
+        mu = (p * lr).sum(-1)
+        ls = (0.5 * ((p * (lr - mu[:, None]) ** 2).sum(-1) + 1e-6).log() + self.sig_scale).clamp(-7.0, 1.0)
+        outs = [{"logits": logits, "lr": lr, "mu": mu, "ls": ls}]
+        if loops > 1:
+            ih_, nh_, vh, io_, no_, vo = pts
+            fh, ph = self.point_feats(z_h, ih_, nh_, R_h, L_h, R_h, xh, 0)
+            fo, po = self.point_feats(z_o, io_, no_, R_o, L_o, R_h, xo, 1)
+            for t in range(1, loops):
+                c = mu.detach()
+                sh, so = self.select(ph, vh, po, vo, c)
+                xs_h = self.fine_self(gather_tokens(fh, sh))
+                xs_o = self.fine_self(gather_tokens(fo, so))
+                K, h = self.window(t)
+                lr = c[:, None] + torch.linspace(-h, h, K, device=c.device)[None]
+                logits, xk = self.run_cross(self.fine_cross, self.fine_rope, xs_h, xs_o, gather_tokens(ph, sh),
+                                            gather_tokens(po, so), lr, self.fine_score)
+                p = logits.softmax(-1)
+                mu = (p * lr).sum(-1)
+                ls = (0.5 * ((p * (lr - mu[:, None]) ** 2).sum(-1) + 1e-6).log() + self.fine_sig).clamp(-7.0, 1.0)
+                outs.append({"logits": logits, "lr": lr, "mu": mu, "ls": ls})
+                if t < loops - 1:
+                    xe = (p[..., None, None].to(xk.dtype) * xk).sum(1)
+                    d = self.gate.to(xe.dtype) * (xe - xs_h)
+                    fh = fh + torch.zeros_like(fh).scatter(1, sh[..., None].expand(-1, -1, d.shape[-1]),
+                                                           d.to(fh.dtype))
         if return_all:
             return {"mu": outs[-1]["mu"], "ls": outs[-1]["ls"], "mu0": mu0, "ls0": ls0, "loops": outs,
                     "mus": [o["mu"] for o in outs]}

@@ -9,7 +9,7 @@ set -ex -o pipefail
 W=/workspace; T=s3://xray-hands/train
 SOURCES=${SOURCES:-"dexycb|$T/b0_dexycb_s0_v1/encoded_box_hand_p15|$T/b0_dexycb_s0_v1/encoded_box_obj"}
 python3 -c 'import torch' 2>/dev/null || pip install -q torch==2.7.1 --index-url https://download.pytorch.org/whl/cu126
-python3 -c 'import pandas, pyarrow, scipy, PIL' 2>/dev/null || pip install -q pandas pyarrow scipy numpy pillow
+python3 -c 'import pandas, pyarrow, scipy, PIL, safetensors' 2>/dev/null || pip install -q pandas pyarrow scipy numpy pillow safetensors
 HR=; OR=; HG=; OG=; NM=
 for src in $SOURCES; do
   IFS='|' read -r name eh eo <<< "$src"
@@ -50,5 +50,11 @@ for ck in ${EVAL_CKPTS:-}; do
 done
 [ -n "${INIT_CKPT:-}" ] && aws s3 cp --quiet $INIT_CKPT $W/init.pt  # warm start: pass --init-from /workspace/init.pt
 [ -n "${EVAL_ONLY:-}" ] && exit 0  # EVAL_ONLY=1: only the EVAL_CKPTS scoring
+if [ -n "${POINTS_S3:-}" ]; then  # v5: decoded surface points, cached on S3 across jobs
+  aws s3 sync --quiet $POINTS_S3 $W/pts_cache || true
+  python3 scripts/rho/train_rho.py --hand-root "$HR" --obj-root "$OR" --hand-geo "$HG" --obj-geo "$OG" --names "$NM" \
+    $SA --out $OUT/rho ${TRAIN_ARGS:-} --points-cache $W/pts_cache --decode-only
+  aws s3 sync --quiet $W/pts_cache $POINTS_S3
+fi
 python3 scripts/rho/train_rho.py --hand-root "$HR" --obj-root "$OR" --hand-geo "$HG" --obj-geo "$OG" --names "$NM" \
-  $SA --out $OUT/rho ${TRAIN_ARGS:-}
+  $SA --out $OUT/rho ${TRAIN_ARGS:-} ${POINTS_S3:+--points-cache $W/pts_cache}

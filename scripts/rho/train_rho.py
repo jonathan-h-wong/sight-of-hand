@@ -53,7 +53,37 @@ def lat_keys(root, split):
 
 
 IMG = {"size": 0}  # set from --img-size when the head reads images (v3)
-TENSORS = ("zh", "zo", "Rh", "Ro", "Lh", "Lo", "y", "ih", "io", "mh", "mo", "fh", "fo")
+TENSORS = ("zh", "zo", "Rh", "Ro", "Lh", "Lo", "y", "ih", "io", "mh", "mo", "fh", "fo",
+           "pih", "pnh", "pvh", "pio", "pno", "pvo")
+PTS = ("pih", "pnh", "pvh", "pio", "pno", "pvo")  # v5: decoded surface points (idx, normal, valid) per part
+
+
+def decode_points(D, dec, dev, n_pts, tag, cache, bs=32):
+    """v5: decode every pair's two latents (frozen ss decoder) to n_pts surface points with normals; cached per split
+    in <cache>/<tag>.pt (keys checked)."""
+    f = Path(cache) / f"{tag}.pt"
+    if f.exists():
+        c = torch.load(f, weights_only=False)
+        if c["keys"] == D["keys"]:
+            D.update({k: c[k] for k in PTS})
+            print(f"[{tag}] points from cache", flush=True)
+            return
+    from sight_of_hand.pair.ss_decoder import surface_points
+    t0, acc = time.time(), {k: [] for k in PTS}
+    gen = torch.Generator(device=dev).manual_seed(0)
+    for s in range(0, len(D["keys"]), bs):
+        for part, zk in (("h", "zh"), ("o", "zo")):
+            with torch.no_grad(), torch.autocast("cuda", torch.bfloat16):
+                lg = dec(D[zk][s:s + bs].to(dev).float())
+            i, n, v = surface_points(lg.float(), n_pts, gen)
+            acc["pi" + part].append(i.cpu()); acc["pn" + part].append(n.cpu()); acc["pv" + part].append(v.cpu())
+    D.update({k: torch.cat(v) for k, v in acc.items()})
+    nv = D["pvh"].sum(1).float(), D["pvo"].sum(1).float()
+    print(f"[{tag}] decoded {len(D['keys'])} pairs in {time.time() - t0:.0f}s; points kept hand med {nv[0].median():.0f}"
+          f" obj med {nv[1].median():.0f}; empty hand {(nv[0] == 0).sum().item()} obj {(nv[1] == 0).sum().item()}",
+          flush=True)
+    Path(cache).mkdir(parents=True, exist_ok=True)
+    torch.save({"keys": D["keys"], **{k: D[k] for k in PTS}}, f)
 
 
 def load_crop(root, split, key, size, g):
@@ -138,6 +168,9 @@ def batch_of(D, idx, dev):
 
 
 def v3_call(model, b, zh, zo, init=None, loops=6):
+    if hasattr(model, "pts_in"):
+        return model(zh, zo, b["Rh"], b["Lh"], b["Ro"], b["Lo"], pts=tuple(b[k] for k in PTS), init=init,
+                     loops=loops, return_all=True)
     return model(zh, zo, b["Rh"], b["Lh"], b["Ro"], b["Lo"], *(b.get(k) for k in ("ih", "io", "mh", "mo", "fh", "fo")),
                  init=init, loops=loops, return_all=True)
 
@@ -248,11 +281,15 @@ def main():
     ap.add_argument("--noise-max", type=float, default=0.3)
     ap.add_argument("--dim", type=int, default=256)
     ap.add_argument("--depth", type=int, default=4)
-    ap.add_argument("--arch", default="v1", choices=["v1", "v2", "v3", "v3b", "v4"],
+    ap.add_argument("--arch", default="v1", choices=["v1", "v2", "v3", "v3b", "v4", "v5"],
                     help="v2: plane-sweep cross-attention head; v3: looped refinement that also reads the crop images")
     ap.add_argument("--fine-k", type=int, default=33, help="v4: fine-sweep candidates")
     ap.add_argument("--fine-half", type=float, default=0.04, help="v4: first fine window half-width, halved each loop")
-    ap.add_argument("--fine-sel", type=int, default=384, help="v4: contact-zone fine tokens kept per part")
+    ap.add_argument("--fine-sel", type=int, default=384, help="v4 / v5: contact-zone fine tokens kept per part")
+    ap.add_argument("--n-pts", type=int, default=4096, help="v5: decoded surface points kept per part")
+    ap.add_argument("--points-cache", default="/workspace/pts_cache", help="v5: decoded-point cache directory")
+    ap.add_argument("--decoder", default="/workspace/ss_dec.safetensors", help="v5: ss decoder weights (downloaded)")
+    ap.add_argument("--decode-only", action="store_true", help="v5: decode + cache the points, then exit")
     ap.add_argument("--sweep-k-loc", type=int, default=15, help="v3b: candidates per later loop")
     ap.add_argument("--sweep-half-loc", type=float, default=0.04, help="v3b: loop-1 window half-width, halved each loop")
     ap.add_argument("--init-from", help="warm start: load this checkpoint's weights where names and shapes match")
@@ -292,6 +329,7 @@ def main():
         geo_h, geo_o = geo_table(hg), geo_table(og)
         trs.append(load_split(hr, orr, "train", geo_h, geo_o, a.limit, f"[{nm}] "))
         vas[nm] = load_split(hr, orr, "val", geo_h, geo_o, a.limit // 5 if a.limit else 0, f"[{nm}] ")
+        trs[-1]["tag"], vas[nm]["tag"] = f"{nm}_train", f"{nm}_val"
     wmul = [1.0] * len(trs)
     sdirs = a.sampled.split(",") if a.sampled else []
     for nm, sd in zip(list(names), sdirs):
@@ -300,10 +338,22 @@ def main():
         i = names.index(nm)
         st, sv = sampled_split(trs[i], sd, "train", f"[{nm}_s] "), sampled_split(vas[nm], sd, "val", f"[{nm}_s] ")
         if st is not None:
+            st["tag"] = f"{nm}_s_train"
             trs.append(st)
             wmul.append(a.sampled_weight)
         if sv is not None:
+            sv["tag"] = f"{nm}_s_val"
             vas[f"{nm}_s"] = sv
+    arch_ev = a.arch if not a.eval_only else torch.load(a.eval_only, map_location="cpu", weights_only=False)["args"].get("arch")
+    if arch_ev == "v5":
+        from sight_of_hand.pair.ss_decoder import SSDecoder
+        dec = SSDecoder.load(a.decoder).to(dev)
+        for D in trs + list(vas.values()):
+            decode_points(D, dec, dev, a.n_pts, D["tag"], a.points_cache)
+        del dec
+        torch.cuda.empty_cache()
+        if a.decode_only:
+            return
     sizes = torch.tensor([float(len(t["y"])) for t in trs]) * torch.tensor(wmul)
     w = torch.tensor([float(x) for x in a.weights.split(",")]) if a.weights else sizes
     p_row = torch.cat([torch.full((len(t["y"]),), float(wi) / len(t["y"])) for t, wi in zip(trs, w)])
@@ -321,7 +371,8 @@ def main():
             m.update({f"{nm}/{k}": v for k, v in mv.items()})
             df = pd.DataFrame({"source": nm, "key": va["keys"], "y": va["y"].numpy(), "mu": mu_v.numpy(),
                                "log_sigma": ls_v.numpy()})
-            if a.eval_variants and hasattr(model, "cross") and not hasattr(model, "img_blk") and not hasattr(model, "fine_cross"):
+            if a.eval_variants and hasattr(model, "cross") and not hasattr(model, "img_blk") and not hasattr(model, "fine_cross") \
+                    and not hasattr(model, "pts_in"):
                 for k, v in eval_variants(model, va, dev).items():
                     df[f"mu_{k}"] = v.numpy()
                     e = ((v - va["y"]).exp() - 1).abs() * 100
@@ -359,7 +410,7 @@ def main():
                     c = b["y"] + (torch.rand_like(b["y"]) * 2 - 1) * 0.8 * a.sweep_half
                 o = model(zh, zo, b["Rh"], b["Lh"], b["Ro"], b["Lo"], center=c, return_all=True)
                 mu, ls = o["mu"], o["ls"]
-            elif a.arch in ("v3b", "v4"):
+            elif a.arch in ("v3b", "v4", "v5"):
                 init = None
                 if torch.rand(()) < a.center_gt_p:
                     init = b["y"] + (torch.rand_like(b["y"]) * 2 - 1) * 0.8 * a.sweep_half
@@ -379,7 +430,7 @@ def main():
             ce = sweep_ce(o["logits"], o["lr"], b["y"])
             loss = (nll(o["mu0"], o["ls0"], b["y"]) + ce + nll(mu, ls, b["y"]) if step > a.warmup
                     else ((o["mu0"] - b["y"]) ** 2).mean() * 100 + ce)
-        elif a.arch in ("v3b", "v4"):
+        elif a.arch in ("v3b", "v4", "v5"):
             L = o["loops"]
             T = len(L)
             terms = [sweep_ce(l_["logits"], l_["lr"], b["y"]) + (nll(l_["mu"], l_["ls"], b["y"]) if step > a.warmup
