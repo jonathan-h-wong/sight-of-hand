@@ -413,6 +413,10 @@ def main():
     ap.add_argument("--alpha", type=float, default=32)
     ap.add_argument("--every", type=int, default=4)
     ap.add_argument("--xrank", type=int, default=128)
+    ap.add_argument("--bridge-window", type=int, default=0, help="cross-attention bridge over w^3 partner cells at "
+                    "every exchange block (0: point read only)")
+    ap.add_argument("--bridge-dim", type=int, default=128)
+    ap.add_argument("--bridge-heads", type=int, default=4)
     ap.add_argument("--p-xoff", type=float, default=0.1)
     ap.add_argument("--box-dilate", type=float, default=1.1)
     ap.add_argument("--no-box-gate", action="store_true")
@@ -492,7 +496,8 @@ def main():
     nh = GL.load_slot(model, torch.load(a.init_hand_lora, map_location="cuda"), "hand") if a.init_hand_lora else 0
     no = GL.load_slot(model, torch.load(a.init_obj_lora, map_location="cuda"), "obj") if a.init_obj_lora else 0
     GL.add_part_embedding(model)
-    xb = X.install(model, every=a.every, rank=a.xrank)
+    xb = X.install(model, every=a.every, rank=a.xrank, window=a.bridge_window, attn_dim=a.bridge_dim,
+                   attn_heads=a.bridge_heads)
     print(f"slots: hand {nh} tensors from {a.init_hand_lora or 'scratch'}, obj {no} from {a.init_obj_lora or 'scratch'}; "
           f"exchange blocks {xb}",
           flush=True)
@@ -500,10 +505,13 @@ def main():
         sd = torch.load(a.init_pair, map_location="cuda")
         own = {k for k, p in model.named_parameters() if trainable(k)}
         miss = own - set(sd)
-        if miss:
-            raise KeyError(f"--init-pair lacks {len(miss)} trainable tensors, e.g. {sorted(miss)[:5]}")
+        new_bridge = {k for k in miss if ".attn." in k}  # a bridge added to a point-read checkpoint starts at zero
+        if miss - new_bridge:
+            raise KeyError(f"--init-pair lacks {len(miss - new_bridge)} trainable tensors, e.g. "
+                           f"{sorted(miss - new_bridge)[:5]}")
         model.load_state_dict({k: v for k, v in sd.items() if k in own}, strict=False)
-        print(f"init pair: {len(own)} tensors from {a.init_pair}", flush=True)
+        print(f"init pair: {len(own) - len(new_bridge)} tensors from {a.init_pair}, {len(new_bridge)} new (bridge)",
+              flush=True)
     a._ss_enc = a._ss_dec = None
     if jitter_on:
         # The train shards keep only the 512 shape latents, so the object's 64^3 occupancy is decoded from its stored

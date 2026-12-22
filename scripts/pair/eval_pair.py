@@ -246,6 +246,9 @@ def main():
     ap.add_argument("--box-dilate", type=float, default=1.1)
     ap.add_argument("--every", type=int, default=4)
     ap.add_argument("--xrank", type=int, default=128)
+    ap.add_argument("--bridge-window", type=int, default=0, help="the pair checkpoint's cross-attention bridge window")
+    ap.add_argument("--bridge-dim", type=int, default=128)
+    ap.add_argument("--bridge-heads", type=int, default=4)
     ap.add_argument("--rank", type=int, default=32)
     ap.add_argument("--alpha", type=float, default=32)
     ap.add_argument("--data", default="/workspace/data")
@@ -306,7 +309,7 @@ def main():
     sp = pipe.sparse_structure_sampler_params
     GL.inject(fm, a.rank, a.alpha)
     GL.add_part_embedding(fm)
-    X.install(fm, every=a.every, rank=a.xrank)
+    X.install(fm, every=a.every, rank=a.xrank, window=a.bridge_window, attn_dim=a.bridge_dim, attn_heads=a.bridge_heads)
     if a.pair:
         sd = torch.load(a.pair, map_location="cuda")
         own = {k for k in fm.state_dict() if "lora_A" in k or "lora_B" in k or "pair_" in k}

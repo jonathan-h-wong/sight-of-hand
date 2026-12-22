@@ -71,12 +71,76 @@ class _Direction(nn.Module):
         return 2.0 * torch.sigmoid((a * self.amodal_w).sum(-1) + self.amodal_b)
 
 
-class ExchangeBlock(nn.Module):
-    """One exchange point: two directions (index HAND = hand reads object, OBJ = object reads hand)."""
+def _fourier(x, n=6):
+    f = 2.0 ** torch.arange(n, device=x.device, dtype=x.dtype) * (torch.pi / 4)
+    a = x[..., None] * f
+    return torch.cat([a.sin(), a.cos()], -1).flatten(-2)
 
-    def __init__(self, ch, rank=128):
+
+class AttnBridge(nn.Module):
+    """Windowed cross-attention from a token to its partner's tokens (the 'bridge'), for one direction.
+
+    The point read gives a token what its partner holds at the token's own position; it cannot say where the partner's
+    surface is relative to it, which is what correcting a depth error needs. Here each token attends to the w^3 partner
+    cells around its mapped position (in the partner's cube), keys and values carrying the cell's offset from that
+    position (partner grid cells, continuous) through Fourier features, so the attention weights act as an offset
+    detector. Partner tokens are first projected to `dim` (shared over the window) to keep the gather small. Out
+    projection zero-initialised: a fresh bridge is the point-read model exactly."""
+
+    def __init__(self, ch, dim=128, heads=4, window=5, n_freq=6):
+        super().__init__()
+        self.dim, self.heads, self.window = dim, heads, window
+        self.nq, self.nk = nn.LayerNorm(ch), nn.LayerNorm(ch)
+        self.q = nn.Linear(ch, dim)
+        self.kv = nn.Linear(ch, 2 * dim)
+        self.pos = nn.Sequential(nn.Linear(6 * n_freq, dim), nn.GELU(), nn.Linear(dim, 2 * dim))
+        self.out = nn.Linear(dim, ch)
+        nn.init.zeros_(self.out.weight)
+        nn.init.zeros_(self.out.bias)
+        self.n_freq = n_freq
+        w = torch.arange(window) - window // 2
+        self.register_buffer("offs", torch.stack(torch.meshgrid(w, w, w, indexing="ij"), -1).reshape(-1, 3),
+                             persistent=False)
+
+    def forward(self, x, other, grid, res=RES):
+        """x (b, N, C) this direction's tokens, other (b, M=res^3, C) their partners' tokens, grid (b, N, 3) the
+        grid_sample coordinates (2 * (g_z, g_y, g_x)) of x's positions in the partner cube -> (b, N, C).
+        Under grad the window tensors (b N w^3 dim) are recomputed in backward rather than stored."""
+        if torch.is_grad_enabled():
+            from torch.utils.checkpoint import checkpoint
+            return checkpoint(self._forward, x, other, grid, res, use_reentrant=False)
+        return self._forward(x, other, grid, res)
+
+    def _forward(self, x, other, grid, res):
+        b, N, _ = x.shape
+        H, dh, W = self.heads, self.dim // self.heads, self.offs.shape[0]
+        u = (grid.float()[..., [2, 1, 0]] / 2 + 0.5) * res - 0.5  # continuous partner cell coords (x, y, z)
+        c = u.round().long()
+        n = c[:, :, None] + self.offs.to(c.device)  # (b, N, W, 3)
+        valid = ((n >= 0) & (n < res)).all(-1)
+        nc = n.clamp(0, res - 1)
+        flat = (nc[..., 0] * res + nc[..., 1]) * res + nc[..., 2]  # x slowest, as the DiT's token order
+        kv = self.kv(self.nk(other))  # (b, M, 2 dim)
+        kv = torch.gather(kv, 1, flat.view(b, N * W, 1).expand(-1, -1, 2 * self.dim)).view(b, N, W, 2 * self.dim)
+        kv = kv + self.pos(_fourier((n.float() - u[:, :, None]), self.n_freq)).to(kv.dtype)
+        k, v = kv.split(self.dim, -1)
+        q = self.q(self.nq(x)).view(b, N, H, dh)
+        k, v = k.view(b, N, W, H, dh), v.view(b, N, W, H, dh)
+        att = torch.einsum("bnhd,bnwhd->bnhw", q, k.to(q.dtype)).float() / dh ** 0.5
+        att = att.masked_fill(~valid[:, :, None], -1e4).softmax(-1) * valid.any(-1)[:, :, None, None].float()
+        o = torch.einsum("bnhw,bnwhd->bnhd", att.to(v.dtype), v).reshape(b, N, self.dim)
+        return self.out(o.to(x.dtype))
+
+
+class ExchangeBlock(nn.Module):
+    """One exchange point: two directions (index HAND = hand reads object, OBJ = object reads hand); with window > 0
+    also a cross-attention bridge per direction (AttnBridge), added to the point read under the same gate."""
+
+    def __init__(self, ch, rank=128, window=0, attn_dim=128, attn_heads=4):
         super().__init__()
         self.dirs = nn.ModuleList([_Direction(ch, rank), _Direction(ch, rank)])
+        if window:
+            self.attn = nn.ModuleList([AttnBridge(ch, attn_dim, attn_heads, window) for _ in range(2)])
 
     def forward(self, h, labels, grid, gate, amodal=None, res=RES):
         B, N, C = h.shape
@@ -92,6 +156,8 @@ class ExchangeBlock(nn.Module):
             if not bool(m.any()):
                 continue
             dd = mod(s[m]).float()
+            if hasattr(self, "attn"):
+                dd = dd + self.attn[d](h[m], h[j][m], grid[m]).float()
             gd = g[m]
             ag = mod.amodal_gate(amodal[m].float()) if amodal is not None else None
             if ag is not None:
@@ -114,16 +180,18 @@ def _rep(x, B):
     return x.repeat(B // x.shape[0], *[1] * (x.ndim - 1))
 
 
-def install(model, every=4, rank=128, first=None):
+def install(model, every=4, rank=128, first=None, window=0, attn_dim=128, attn_heads=4):
     """Add model.pair_exchange (a ModuleDict keyed by block index) and forward hooks on those blocks.
-    Blocks every-1, 2*every-1, ... (3, 7, ..., 27 for 30 blocks and every=4). Returns the block indices."""
+    Blocks every-1, 2*every-1, ... (3, 7, ..., 27 for 30 blocks and every=4). window > 0 adds the cross-attention
+    bridge (AttnBridge, w^3 partner cells) to every exchange block. Returns the block indices."""
     if hasattr(model, "pair_exchange"):
         return [int(k) for k in model.pair_exchange]
     ch = model.model_channels
     first = every - 1 if first is None else first
     idx = list(range(first, len(model.blocks), every))
     dev = next(model.parameters()).device
-    model.pair_exchange = nn.ModuleDict({str(k): ExchangeBlock(ch, rank).to(dev) for k in idx})
+    model.pair_exchange = nn.ModuleDict({str(k): ExchangeBlock(ch, rank, window, attn_dim, attn_heads).to(dev)
+                                         for k in idx})
     model._pair_ctx = _Ctx()
 
     def hook_for(k):
