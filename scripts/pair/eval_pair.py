@@ -246,6 +246,8 @@ def main():
     ap.add_argument("--box-dilate", type=float, default=1.1)
     ap.add_argument("--every", type=int, default=4)
     ap.add_argument("--xrank", type=int, default=128)
+    ap.add_argument("--refine-t0", type=float, default=0.0, help="--obj-depth learned: start the exchange pass from "
+                    "the first pass's latents noised to t0 (the first sampler time <= t0) instead of pure noise; 0 = off")
     ap.add_argument("--bridge-window", type=int, default=0, help="the pair checkpoint's cross-attention bridge window")
     ap.add_argument("--bridge-dim", type=int, default=128)
     ap.add_argument("--bridge-heads", type=int, default=4)
@@ -373,6 +375,7 @@ def main():
             geos["hand"] = gh
             jpg = (Path(a.image_dir) / f"{key}.jpg").read_bytes() if a.image_dir else raw[key]["jpg"]
             rgba = full_rgba(jpg, raw[key]["png"])
+            xl = None  # the first pass's latents (--obj-depth learned), for --refine-t0
             if a.obj_depth != "gt":
                 r_h, r_o = gh["r"], BC.part_distance(ov)
                 rr_ = {**base, "part": "rho", "mode": a.obj_depth, "rho_gt": r_o / r_h, "r_hand": r_h}
@@ -487,9 +490,16 @@ def main():
             x = torch.cat([torch.randn(2, fm.in_channels, *[fm.resolution] * 3, device="cuda",
                                        generator=torch.Generator(device="cuda").manual_seed(s)) for s in seeds])
             gi = sp["guidance_interval"]
+            steps = t_grid(sp["steps"], sp["rescale_t"])
+            if a.refine_t0 and xl is not None:  # partial-noise start from the first pass's latents (SDEdit-style)
+                steps = [(t, tp) for t, tp in steps if t <= a.refine_t0 + 1e-9]
+                t0 = float(steps[0][0])
+                sm = getattr(smp, "sigma_min", 0.0)
+                x = (1 - t0) * torch.cat([xl] * nS).to(x) + (sm + (1 - sm) * t0) * x
+                rr_["refine_t0"] = t0
             torch.cuda.synchronize()
             tsec = time.time()
-            for t, tp in t_grid(sp["steps"], sp["rescale_t"]):
+            for t, tp in steps:
                 guided = gi[0] <= t <= gi[1]
                 if guided:
                     GL.set_parts(fm, labels4)
