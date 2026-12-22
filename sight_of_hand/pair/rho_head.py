@@ -261,7 +261,7 @@ def build_head(args):
         return RhoHeadV5(dim=args["dim"], depth_self=args["depth_self"], depth_joint=args["depth_joint"],
                          depth_cross=args["depth_cross"], K=args["sweep_k"], half=args["sweep_half"],
                          K_fine=args.get("fine_k", 33), half_fine=args.get("fine_half", 0.04),
-                         n_sel=args.get("fine_sel", 256))
+                         n_sel=args.get("fine_sel", 256), img_dim=1024 if args.get("img_feats") else 0)
     if args.get("arch") == "v4":
         return RhoHeadV4(dim=args["dim"], depth_self=args["depth_self"], depth_joint=args["depth_joint"],
                          depth_cross=args["depth_cross"], K=args["sweep_k"], half=args["sweep_half"],
@@ -685,10 +685,15 @@ def point_positions(idx, R, L, R_ref, res=64):
 
 class RhoHeadV5(RhoHeadV2):
     def __init__(self, dim=256, heads=8, depth_self=2, depth_joint=2, depth_cross=2, K=31, half=0.15, n_freq=6,
-                 K_fine=33, half_fine=0.04, n_sel=256, depth_fine=2, n_sub=1024):
+                 K_fine=33, half_fine=0.04, n_sel=256, depth_fine=2, n_sub=1024, img_dim=0):
         super().__init__(dim=dim, heads=heads, depth_self=depth_self, depth_joint=depth_joint, depth_cross=depth_cross,
                          K=K, half=half, n_freq=n_freq)
         self.K_fine, self.half_fine, self.n_sel, self.n_sub = K_fine, half_fine, n_sel, n_sub
+        if img_dim:  # pixel-aligned stage 1 image features (its DINOv3 patch map at 512 px), zero-initialised
+            self.img_in = nn.Sequential(nn.LayerNorm(img_dim), nn.Linear(img_dim, dim), nn.GELU(),
+                                        nn.Linear(dim, dim))
+            nn.init.zeros_(self.img_in[-1].weight)
+            nn.init.zeros_(self.img_in[-1].bias)
         self.pts_in = nn.Sequential(nn.Linear(LAT_CH + 3 + GEO_CH * (2 * n_freq + 1), dim), nn.GELU(),
                                     nn.Linear(dim, dim))
         self.fine_ctx = nn.Sequential(nn.LayerNorm(dim), nn.Linear(dim, dim))
@@ -717,8 +722,10 @@ class RhoHeadV5(RhoHeadV2):
                 xh = blk(xh, xo, ang_h, ang_o)
         return score(xh.mean(-2)).squeeze(-1).float(), xh
 
-    def point_feats(self, z, idx, nrm, R, L, R_h, xc, i):
-        """Per surface point: latent (trilinear), normal and cell geometry in the hand frame, + its coarse token."""
+    def point_feats(self, z, idx, nrm, R, L, R_h, xc, i, img=None):
+        """Per surface point: latent (trilinear), normal and cell geometry in the hand frame, + its coarse token, + (with
+        img = (feature map,) of the part's crop) the image features at the pixel the point projects to (the
+        crop camera looks down the cube's axis: x_n = 2 g_x / (1 - g_z L), y_n = -2 g_y / (1 - g_z L); rho-free)."""
         pos, g = point_positions(idx, R.float(), L.float(), R_h.float())
         grid = (g.flip(-1) * 2)[:, :, None, None]  # (B, n, 1, 1, 3): grid_sample's (x, y, z) = (k, j, i)
         lat = F.grid_sample(z.float(), grid, align_corners=False).squeeze(-1).squeeze(-1).transpose(1, 2)
@@ -731,6 +738,12 @@ class RhoHeadV5(RhoHeadV2):
         c = (idx.long() // 8)
         ci = c[..., 0] * 64 + c[..., 1] * 8 + c[..., 2]
         f = f + self.fine_ctx(torch.gather(xc, 1, ci[..., None].expand(-1, -1, xc.shape[-1]))) + self.fine_part[i]
+        if img is not None and hasattr(self, "img_in"):
+            den = 1 - g[..., 2] * L.float().view(-1, 1)
+            uv = torch.stack([2 * g[..., 0] / den, -2 * g[..., 1] / den], -1)[:, :, None]  # (B, n, 1, 2)
+            fi = torch.cat([F.grid_sample(m.float(), uv, mode="bilinear", align_corners=False)[..., 0]
+                            for m in img], 1).transpose(1, 2)  # (B, n, C)
+            f = f + self.img_in(fi.to(f.dtype))
         return f, pos
 
     @torch.no_grad()
@@ -749,7 +762,7 @@ class RhoHeadV5(RhoHeadV2):
         k = min(self.n_sel, ph.shape[1])
         return (-dh).topk(k, -1).indices, (-do).topk(k, -1).indices
 
-    def forward(self, z_h, z_o, R_h, L_h, R_o, L_o, pts=None, init=None, loops=2, return_all=False, **_):
+    def forward(self, z_h, z_o, R_h, L_h, R_o, L_o, pts=None, init=None, loops=2, return_all=False, img=None, **_):
         B = z_h.shape[0]
         toks, pos = [], []
         for i, (z, R, L) in enumerate(((z_h, R_h, L_h), (z_o, R_o, L_o))):
@@ -773,8 +786,8 @@ class RhoHeadV5(RhoHeadV2):
         outs = [{"logits": logits, "lr": lr, "mu": mu, "ls": ls}]
         if loops > 1:
             ih_, nh_, vh, io_, no_, vo = pts
-            fh, ph = self.point_feats(z_h, ih_, nh_, R_h, L_h, R_h, xh, 0)
-            fo, po = self.point_feats(z_o, io_, no_, R_o, L_o, R_h, xo, 1)
+            fh, ph = self.point_feats(z_h, ih_, nh_, R_h, L_h, R_h, xh, 0, None if img is None else img[:1])
+            fo, po = self.point_feats(z_o, io_, no_, R_o, L_o, R_h, xo, 1, None if img is None else img[1:])
             for t in range(1, loops):
                 c = mu.detach()
                 sh, so = self.select(ph, vh, po, vo, c)

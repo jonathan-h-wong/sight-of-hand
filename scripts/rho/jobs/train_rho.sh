@@ -10,6 +10,7 @@ W=/workspace; T=s3://xray-hands/train
 SOURCES=${SOURCES:-"dexycb|$T/b0_dexycb_s0_v1/encoded_box_hand_p15|$T/b0_dexycb_s0_v1/encoded_box_obj"}
 python3 -c 'import torch' 2>/dev/null || pip install -q torch==2.7.1 --index-url https://download.pytorch.org/whl/cu126
 python3 -c 'import pandas, pyarrow, scipy, PIL, safetensors' 2>/dev/null || pip install -q pandas pyarrow scipy numpy pillow safetensors
+[ -z "${IMAGES:-}" ] || python3 -c 'import transformers as t; assert t.__version__ == "4.57.3"' 2>/dev/null || pip install -q transformers==4.57.3
 HR=; OR=; HG=; OG=; NM=
 for src in $SOURCES; do
   IFS='|' read -r name eh eo <<< "$src"

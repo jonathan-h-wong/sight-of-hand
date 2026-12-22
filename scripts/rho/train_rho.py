@@ -52,7 +52,29 @@ def lat_keys(root, split):
     return {p.parent.name: p for p in d.glob("*/view00.npz")}
 
 
-IMG = {"size": 0}  # set from --img-size when the head reads images (v3)
+IMG = {"size": 0, "lazy": False}  # size: --img-size when the head reads images (v3); lazy: v5 --img-feats (512 crops)
+FEATS = {}  # v5 --img-feats: the frozen stage 1 image feature extractor
+
+
+def load_rgbm(path):
+    """A conditioning crop as stage 1 sees it: RGB x matte (alpha), (3, 512, 512) uint8."""
+    a = np.asarray(Image.open(path).convert("RGBA")).astype(np.float32)
+    return torch.from_numpy((a[..., :3] * (a[..., 3:] / 255.0)).round().astype(np.uint8)).permute(2, 0, 1)
+
+
+def crop_feats(b, dev):
+    """(hand, object) stage 1 DINOv3 patch maps (B, 1024, 32, 32) of the batch's two crops."""
+    if "ext" not in FEATS:
+        from sight_of_hand.pair.img_feats import StageOneFeats
+        FEATS["ext"] = StageOneFeats(device=dev)
+    with ThreadPoolExecutor(16) as ex:
+        ims = [torch.stack(list(ex.map(load_rgbm, b[k]))) for k in ("imh", "imo")]
+    out = []
+    for im in ims:
+        with torch.autocast("cuda", torch.bfloat16):
+            lr, hr = FEATS["ext"](im.to(dev).float() / 255)
+        out.append(lr.float())
+    return tuple(out)
 TENSORS = ("zh", "zo", "Rh", "Ro", "Lh", "Lo", "y", "ih", "io", "mh", "mo", "fh", "fo",
            "pih", "pnh", "pvh", "pio", "pno", "pvo")
 PTS = ("pih", "pnh", "pvh", "pio", "pno", "pvo")  # v5: decoded surface points (idx, normal, valid) per part
@@ -64,9 +86,11 @@ def decode_points(D, dec, dev, n_pts, tag, cache, bs=32):
     f = Path(cache) / f"{tag}.pt"
     if f.exists():
         c = torch.load(f, weights_only=False)
-        if c["keys"] == D["keys"]:
-            D.update({k: c[k] for k in PTS})
-            print(f"[{tag}] points from cache", flush=True)
+        pos = {k: i for i, k in enumerate(c["keys"])}
+        if all(k in pos for k in D["keys"]):
+            ii = torch.tensor([pos[k] for k in D["keys"]], dtype=torch.long)
+            D.update({k: c[k][ii] for k in PTS})
+            print(f"[{tag}] points from cache ({len(ii)} of {len(pos)})", flush=True)
             return
     from sight_of_hand.pair.ss_decoder import surface_points
     t0, acc = time.time(), {k: [] for k in PTS}
@@ -102,7 +126,7 @@ def load_crop(root, split, key, size, g):
 def load_split(hand_root, obj_root, split, geo_h, geo_o, limit=0, tag=""):
     kh, ko = lat_keys(hand_root, split), lat_keys(obj_root, split)
     keys = sorted(k for k in kh if k in ko and k in geo_h and k in geo_o)
-    if IMG["size"]:
+    if IMG["size"] or IMG["lazy"]:
         keys = [k for k in keys if (Path(hand_root) / split / "renders_cond" / k / "view00.png").exists()
                 and (Path(obj_root) / split / "renders_cond" / k / "view00.png").exists()]
     if limit:
@@ -122,6 +146,9 @@ def load_split(hand_root, obj_root, split, geo_h, geo_o, limit=0, tag=""):
     Lo = torch.tensor([geo_o[k][2] for k in keys])
     y = torch.tensor([math.log(geo_o[k][1] / geo_h[k][1]) for k in keys])
     out = {"keys": keys, "zh": zh, "zo": zo, "Rh": Rh, "Ro": Ro, "Lh": Lh, "Lo": Lo, "y": y}
+    if IMG["lazy"]:
+        out["imh"] = [str(Path(hand_root) / split / "renders_cond" / k / "view00.png") for k in keys]
+        out["imo"] = [str(Path(obj_root) / split / "renders_cond" / k / "view00.png") for k in keys]
     if IMG["size"]:
         S, g = IMG["size"], IMG["size"] // 14
         for tag2, root in (("h", hand_root), ("o", obj_root)):
@@ -146,6 +173,10 @@ def sampled_split(D, sdir, split, tag=""):
     ii = torch.tensor(idx)
     out = {k: D[k][ii] for k in TENSORS if k in D and k not in ("zh", "zo")}
     out["keys"] = [D["keys"][i] for i in idx]
+    for k in ("imh", "imo"):
+        if k in D:
+            out[k] = [D[k][i] for i in idx]
+
     def one(k):  # read and close (an open NpzFile per pair runs out of file handles)
         with np.load(d / f"{k}.npz") as z:
             return z["z_h"].astype(np.float16), z["z_o"].astype(np.float16)
@@ -160,17 +191,25 @@ def sampled_split(D, sdir, split, tag=""):
 def cat_splits(Ds):
     out = {k: torch.cat([D[k] for D in Ds]) for k in TENSORS if k in Ds[0]}
     out["keys"] = [k for D in Ds for k in D["keys"]]
+    for k in ("imh", "imo"):
+        if k in Ds[0]:
+            out[k] = [p for D in Ds for p in D[k]]
     return out
 
 
 def batch_of(D, idx, dev):
-    return {k: D[k][idx].to(dev, non_blocking=True) for k in TENSORS if k in D}
+    b = {k: D[k][idx].to(dev, non_blocking=True) for k in TENSORS if k in D}
+    for k in ("imh", "imo"):
+        if k in D:
+            b[k] = [D[k][int(i)] for i in idx]
+    return b
 
 
 def v3_call(model, b, zh, zo, init=None, loops=6):
     if hasattr(model, "pts_in"):
+        img = crop_feats(b, zh.device) if hasattr(model, "img_in") else None
         return model(zh, zo, b["Rh"], b["Lh"], b["Ro"], b["Lo"], pts=tuple(b[k] for k in PTS), init=init,
-                     loops=loops, return_all=True)
+                     loops=loops, return_all=True, img=img)
     return model(zh, zo, b["Rh"], b["Lh"], b["Ro"], b["Lo"], *(b.get(k) for k in ("ih", "io", "mh", "mo", "fh", "fo")),
                  init=init, loops=loops, return_all=True)
 
@@ -290,6 +329,8 @@ def main():
     ap.add_argument("--points-cache", default="/workspace/pts_cache", help="v5: decoded-point cache directory")
     ap.add_argument("--decoder", default="/workspace/ss_dec.safetensors", help="v5: ss decoder weights (downloaded)")
     ap.add_argument("--decode-only", action="store_true", help="v5: decode + cache the points, then exit")
+    ap.add_argument("--img-feats", action="store_true", help="v5: pixel-aligned stage 1 image features (its DINOv3 "
+                    "patch map at 512 on the conditioning crops) per surface point; needs the crops (job IMAGES=1)")
     ap.add_argument("--sweep-k-loc", type=int, default=15, help="v3b: candidates per later loop")
     ap.add_argument("--sweep-half-loc", type=float, default=0.04, help="v3b: loop-1 window half-width, halved each loop")
     ap.add_argument("--init-from", help="warm start: load this checkpoint's weights where names and shapes match")
@@ -319,6 +360,9 @@ def main():
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     dev = "cuda" if torch.cuda.is_available() else "cpu"
+    ck_args = torch.load(a.eval_only, map_location="cpu", weights_only=False)["args"] if a.eval_only else {}
+    if (a.arch == "v5" and a.img_feats) or ck_args.get("img_feats"):
+        IMG["lazy"] = True
     if a.arch in ("v3", "v3b") or (a.eval_only and torch.load(a.eval_only, map_location="cpu", weights_only=False)
                                    ["args"].get("arch") in ("v3", "v3b")):
         IMG["size"] = a.img_size
