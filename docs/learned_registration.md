@@ -442,3 +442,41 @@ a distance term spanning tens of cells). v5 uses the real surfaces instead.
   post-cross features (gate, 0 at init).
 - 9.7M parameters. Runs `rho_m3_v5s` (one fine loop) and `rho_m3_v5ls` (1–3 fine loops in training, 4 at eval),
   30k steps each, same data mix as v2s.
+
+### v5 result: the surface stage helps on clean shapes, barely on generated ones
+
+Both runs finished (30k steps). Median |ρ̂/ρ − 1| (%), "coarse" = v2's sweep inside the model, "fine" = the
+surface-point stage. v5 at its best (= last) step; v5L at its last step (its best by the generated-val select metric
+was step 10k):
+
+| val set | v5 coarse → fine | v5L coarse → fine, loops 1 / 2 / 3 / 4 |
+|---|---|---|
+| DexYCB encoded | 0.93 → **0.77** | 0.94 → 0.76 / 0.74 / 0.76 / 0.77 |
+| ARCTIC encoded | 0.65 → **0.57** | 0.64 → 0.54 / 0.53 / **0.51** / 0.51 |
+| HO3D encoded | 1.73 → 1.56 | 1.64 → 1.59 / 1.54 / 1.55 / 1.55 |
+| HOI4D encoded | 1.55 → 1.25 | 1.52 → 1.34 / 1.37 / 1.41 / 1.41 |
+| DexYCB generated | 1.28 → 1.24 | 1.30 → 1.27 / 1.27 / 1.27 / 1.28 |
+| ARCTIC generated | 0.89 → 0.83 | 0.90 → 0.82 / 0.81 / 0.83 / 0.82 |
+| HO3D generated | 3.19 → 3.13 | 3.07 → 3.07 / 3.09 / 3.10 / 3.07 |
+| HOI4D generated | 1.80 → 1.72 | 1.89 → 1.83 / 1.85 / 1.89 / 1.88 |
+
+Contact frames (median / p90 / share under 0.5%), saved best checkpoint:
+
+| head | generated contact | encoded contact |
+|---|---|---|
+| v2b | 1.08 / 4.19 / 26% | 0.69 / 2.51 / 39% |
+| v2s | 1.08 / 3.94 / 26% | 0.76 / 2.66 / 36% |
+| v4 | 1.17 / 3.96 / 24% | 0.84 / 2.79 / 32% |
+| **v5** | **1.04** / 4.10 / 27% | **0.58** / 2.62 / **45%** |
+| v5L (step 10k) | 1.10 / 4.07 / 25% | 0.66 / 2.65 / 41% |
+
+- Unlike v4, the fine stage improves on its own coarse sweep on every set, so the surface points carry depth
+  information the coarse tokens miss. On clean (encoded) shapes it is the best head so far: contact median 0.69% ->
+  0.58%, 45% of contact frames under 0.5%.
+- On generated shapes the gain is small: contact 1.08% -> 1.04%. The decoded first-pass surfaces are 2–5 mm from the
+  truth, about the size of the precision being asked for, so at the contact they limit the fine stage.
+- Looping helps a little on encoded ARCTIC (0.54 -> 0.51 at the third loop) and not elsewhere; after the first fine
+  loop the answer is mostly settled.
+- Next: sharpen the shapes at the contact before the fine stage. A two-round pipeline: v5 on first-pass shapes ->
+  joint stage 1 pass with the exchange at that rho -> decode -> v5 again on the refined surfaces. The test is whether
+  round 2 on generated shapes moves toward the encoded-shape number (0.58%).
