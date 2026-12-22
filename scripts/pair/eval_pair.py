@@ -329,11 +329,11 @@ def main():
             h = build_head(ck["args"]).cuda().eval()
             h.load_state_dict(ck["model"])
             h.eval_args = ck["args"]
+            print(f"rho head {path}: arch {ck['args'].get('arch', 'v1')}, val {ck.get('val')}", flush=True)
             return h
 
         rho_head = load_head(a.rho_head)
         rho_extra = load_head(a.rho_head_extra) if a.rho_head_extra else None
-        print(f"rho head: val {ck.get('val')}", flush=True)
     fdt = next(fm.parameters()).dtype
     ddt = next(dec.parameters()).dtype
     meshes = Meshes(a.data)
