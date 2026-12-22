@@ -381,3 +381,35 @@ meshes at full resolution reached 0.23%. v4 adds resolution where the parts meet
   tokens, and move the kept hand tokens toward the probability-weighted post-cross tokens (gate, 0 at init).
 - 10.6M parameters. Runs: `rho_m3_v4s` (one fine loop) and `rho_m3_v4ls` (1-3 fine loops in training, 4 at eval), 30k
   steps each on the same encoded + generated mix as v2s.
+
+### v4 result: the fine stage makes it worse
+
+Both runs finished (30k steps). Median |ρ̂/ρ − 1| (%) at the final step; "coarse sweep" is loop 0 (v2's sweep inside
+the same model), "fine" the fine-token stage(s):
+
+| val set | v2s | v4 coarse sweep | v4 fine | v4L coarse sweep | v4L fine (1 / 2 / 3 / 4 loops) |
+|---|---|---|---|---|---|
+| DexYCB encoded | — | 0.92 | 0.94 | 0.95 | 0.98 / 1.00 / 1.00 / 1.00 |
+| ARCTIC encoded | — | 0.65 | 0.78 | 0.66 | 0.76 / 0.78 / 0.78 / 0.78 |
+| DexYCB generated | 1.26 | 1.30 | 1.32 | 1.31 | 1.34 / 1.35 / 1.34 / 1.34 |
+| ARCTIC generated | 0.89 | 0.89 | 0.94 | 0.89 | 0.93 / 0.95 / 0.95 / 0.96 |
+| HO3D generated | 3.04 | 3.11 | 3.09 | 3.19 | 3.23 / 3.33 / 3.30 / 3.33 |
+| HOI4D generated | 1.77 | 1.94 | 1.97 | 2.03 | 2.00 / 2.02 / 2.01 / 2.02 |
+
+Contact frames (median / p90), best checkpoint:
+
+| head | generated contact | encoded contact |
+|---|---|---|
+| v2s | 1.08 / 3.94 | 0.76 / 2.66 |
+| v3b | 1.09 / 4.13 | 0.73 / 2.51 |
+| v4 | 1.17 / 3.96 | 0.84 / 2.79 |
+| v4L | 1.24 / 4.37 | 0.96 / 3.05 |
+
+The fine stage is worse than the coarse sweep it starts from, on every set, and looping it makes no difference after
+the first fine loop. Training error is also higher than v3b's (median |Δlog ρ| 0.0036 against 0.0024), so the fine
+stage is not just overfitting: it fails to learn a sharper answer from the native-resolution latent. Either the 16^3
+latent near the contact does not pin the geometry more tightly than the 8^3 tokens do, or this contact-token design is
+the problem (selection by distance plus an untrained saliency may keep mostly empty space). A decisive, cheap check
+separates the two: run the geometric contact search on the decoded generated meshes (not GT, whose ceiling is 0.23%)
+in a window around v2's answer. If that gets well below 1%, the information is there and the learned fine stage is at
+fault; if not, the generated shapes do not carry it.
