@@ -525,3 +525,18 @@ the 1.5x crop without cutting the shape.
 
 Note: the DexYCB generated (sampled) latents exist only for val (`rho_sampled/dexycb/val`), so every head trained on
 generated latents (v2s, v3*, v4, v5, v5i) saw generated shapes only from ARCTIC / HO3D / HOI4D (6.4k pairs).
+
+## v5 + stage 1 image features (v5i)
+
+v5 with each selected contact point also reading stage 1's own DINOv3 patch map (ViT-L/16 at 512 px on the part's
+conditioning crop, 32 x 32, bilinear at the pixel the point projects to; zero-initialised projection added to the
+point features before the fine self-attention). Warm start from v5 (exact at step 0), 10k steps. Contact frames
+(median / p90 / share under 0.5%):
+
+| head | generated contact | encoded contact |
+|---|---|---|
+| v5 | 1.04 / 4.10 / 27% | 0.58 / 2.62 / 45% |
+| v5i | 1.05 / 4.00 / 28% | 0.58 / 2.43 / 45% |
+
+No change in the median; a slightly lighter tail. Pixel-aligned image features at stage 1's resolution (patches of
+about 7 mm on these crops) add little to the decoded surfaces; v5 stays the head for the pipeline.
