@@ -480,3 +480,48 @@ Contact frames (median / p90 / share under 0.5%), saved best checkpoint:
 - Next: sharpen the shapes at the contact before the fine stage. A two-round pipeline: v5 on first-pass shapes ->
   joint stage 1 pass with the exchange at that rho -> decode -> v5 again on the refined surfaces. The test is whether
   round 2 on generated shapes moves toward the encoded-shape number (0.58%).
+
+## Full pipeline on lcd_v1: v2 vs v5, with and without refinement
+
+DexYCB lcd_v1 contact frames (495), M3 pair + M3 stage 2, MANO fits per run (`bench_m3v5_mano`), scored with
+sight-of-hand-eval `scripts/bench/score.py` (wrist-aligned, mm). "Refinement" = the stage 1 pass with the exchange
+on at the head's rho (the pipeline as run so far); "no refinement" = exchange off. Runs: `bench_m3v5x_*` (exchange
+off, v5 rho; the v2 and true-depth no-refinement rows rescale its object meshes about the camera centre, exact since
+exchange-off outputs do not depend on r), `bench_m3v5_*` (exchange on, v5 rho), `bench_m3v2_learned_*` (exchange on,
+v2 rho). Object meshes are scored from 30k area-weighted surface samples; the check against the mesh scoring of the
+same v2 row gives 6.92 vs 6.90 median object CD. The v2 head in the new runs reproduces the old run's rho exactly.
+
+Depth error on these frames: v5 median 1.15% (p90 3.6%, 45% under 1%), v2 1.33% (p90 3.5%, 41%).
+
+| median (mean obj CD last) | hand MPJPE | hand CD | obj CD | obj F@5 | obj F@10 | contact obj F@5 | mean obj CD |
+|---|---|---|---|---|---|---|---|
+| true depth, refinement | 8.30 | 3.01 | 3.58 | 0.76 | 1.00 | 0.85 | 5.62 |
+| true depth, no refinement | 9.40 | 3.27 | 3.71 | 0.74 | 1.00 | 0.79 | 6.02 |
+| v2, no refinement | 9.40 | 3.27 | 7.05 | 0.41 | 0.74 | 0.40 | 10.93 |
+| v2, refinement | 8.75 | 3.17 | 6.92 | 0.41 | 0.76 | 0.42 | 10.65 |
+| **v5, no refinement** | 9.40 | 3.27 | **6.56** | **0.42** | **0.79** | 0.38 | 10.51 |
+| v5, refinement | 8.60 | 3.09 | 6.84 | 0.41 | 0.77 | 0.40 | 10.42 |
+| HORT | 7.92 | 3.25 | 7.54 | 0.36 | 0.69 | 0.36 | 8.59 |
+
+Per frame (object CD): refinement - no refinement, median -0.00 (v2) and -0.01 (v5), better on 50% / 51% of frames;
+at true depth -0.13, better on 61%.
+
+- Refinement does nothing for the object at learned depth, and little even at true depth (3.71 -> 3.58). The
+  exchange's value is the hand: MPJPE 9.40 -> 8.3-8.75, hand CD 3.27 -> 3.0-3.2, at any depth.
+- The object error is the placement: true depth without any exchange is 3.71, every learned-depth row is 6.6-7.1.
+- v5 is the best learned row on object CD (6.56, vs v2 6.92 as run so far) and every row beats HORT on median object
+  CD, F@5, F@10 and contact F@5; HORT keeps the better mean object CD (8.59; ours has the heavier tail from the
+  frames with large depth error) and hand MPJPE.
+- The current exchange is near inert: the M3 pair model's validation loss is the same with it on and off (object
+  t=0.5: 0.0544 vs 0.0546). It reads one partner point per token and cannot sense an offset, which is what correcting
+  depth needs. Next: the windowed cross-attention bridge (`sight_of_hand/pair/exchange.py` AttnBridge, 5^3 partner
+  cells with relative-offset encoding, zero-init), fine-tuned with rho drawn from v5's own errors
+  (`s3://xray-hands/work/b0/rho_pool_v5s.parquet`) and the target at the true position inside the cube.
+
+Depth error in stage 1 terms (DexYCB object crops: median side 240 mm at 0.9 m; 64^3 voxel 3.75 mm, 16^3 latent cell
+15 mm): 1% rho = 9 mm along the ray = 2.4 voxels = 0.6 latent cell; 4% = 9.4 voxels = 2.4 cells. The decoded objects
+leave 9-26 voxels to the cube faces along the ray on most frames (one of 8 at 2), so a shift of a few percent fits in
+the 1.5x crop without cutting the shape.
+
+Note: the DexYCB generated (sampled) latents exist only for val (`rho_sampled/dexycb/val`), so every head trained on
+generated latents (v2s, v3*, v4, v5, v5i) saw generated shapes only from ARCTIC / HO3D / HOI4D (6.4k pairs).
