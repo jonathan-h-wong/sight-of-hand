@@ -270,6 +270,8 @@ def main():
     ap.add_argument("--rho-head", help="--obj-depth learned: scripts/rho/train_rho.py checkpoint (rho_head.pt). Both "
                     "slots run stage 1 with the exchange off (r-free latents), the head reads them and the crops' "
                     "records, r_obj = exp(mu) * r_hand")
+    ap.add_argument("--rho-head-extra", help="--obj-depth learned: a second head scored on the same first-pass latents "
+                    "(rows: rho_extra); not used for placement")
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
     faulthandler.dump_traceback_later(900, repeat=True)  # setup stuck for 15 min (seen on some hosts) dumps stacks
@@ -318,12 +320,19 @@ def main():
         GL.load_slot(fm, torch.load(a.lora_ss_obj, map_location="cuda"), "obj")
         print("pair at init: C1 hand + C1-box object slots, exchange zero", flush=True)
     fm.to("cuda")
-    rho_head = None
+    rho_head, rho_extra = None, None
     if a.obj_depth == "learned":
         from sight_of_hand.pair.rho_head import build_head
-        ck = torch.load(a.rho_head, map_location="cuda")
-        rho_head = build_head(ck["args"]).cuda().eval()
-        rho_head.load_state_dict(ck["model"])
+
+        def load_head(path):
+            ck = torch.load(path, map_location="cuda", weights_only=False)
+            h = build_head(ck["args"]).cuda().eval()
+            h.load_state_dict(ck["model"])
+            h.eval_args = ck["args"]
+            return h
+
+        rho_head = load_head(a.rho_head)
+        rho_extra = load_head(a.rho_head_extra) if a.rho_head_extra else None
         print(f"rho head: val {ck.get('val')}", flush=True)
     fdt = next(fm.parameters()).dtype
     ddt = next(dec.parameters()).dtype
@@ -411,12 +420,31 @@ def main():
                                                         mesh_scale=g["mesh_scale"]))
                     xl = sample_free(fm, smp, sp, cs, [HAND, OBJ], a.seed).float()
                     tt_ = lambda v: torch.as_tensor(np.asarray(v), device="cuda").float()[None]  # noqa: E731
-                    with torch.autocast("cuda", torch.bfloat16):
-                        mu, ls = rho_head(xl[0:1], xl[1:2], tt_(gh["R"]), tt_(gh["L_n"]).view(1),
-                                          tt_(go0["R"]), tt_(go0["L_n"]).view(1))
+                    geo_args = (tt_(gh["R"]), tt_(gh["L_n"]).view(1), tt_(go0["R"]), tt_(go0["L_n"]).view(1))
+                    pts = None
+
+                    def run_head(h):
+                        nonlocal pts
+                        with torch.no_grad(), torch.autocast("cuda", torch.bfloat16):
+                            if hasattr(h, "pts_in"):  # v5: the first-pass latents decoded to surface points
+                                if pts is None:
+                                    from sight_of_hand.pair.ss_decoder import surface_points
+                                    lg = dec(xl.to(ddt)).float()[:, 0]
+                                    ph, pn, pv = surface_points(lg, h.eval_args.get("n_pts", 4096),
+                                                                torch.Generator(device="cuda").manual_seed(0))
+                                    pts = (ph[0:1], pn[0:1], pv[0:1], ph[1:2], pn[1:2], pv[1:2])
+                                o = h(xl[0:1], xl[1:2], geo_args[0], geo_args[1], geo_args[2], geo_args[3], pts=pts,
+                                      loops=h.eval_args.get("loops_eval", 2), return_all=True)
+                                return o["mu"], o["ls"]
+                            return h(xl[0:1], xl[1:2], *geo_args)
+
+                    mu, ls = run_head(rho_head)
                     rho = float(torch.exp(mu)[0])
                     rr_.update(rho_learned=rho, log_sigma=float(ls[0]), seconds_learned=time.time() - tsec,
                                lat_mean=float(xl.mean()), lat_std=float(xl.std()))
+                    if rho_extra is not None:
+                        mu2, ls2 = run_head(rho_extra)
+                        rr_.update(rho_extra=float(torch.exp(mu2)[0]), log_sigma_extra=float(ls2[0]))
                 rr_["rho_used"] = rho
                 rows.append(rr_)
                 print(f"[rho] gt {r_o / r_h:.3f} used {rho:.3f}", flush=True)
