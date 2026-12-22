@@ -232,3 +232,39 @@ def pair_gate(inside, pair_on):
 # labels of the standard pair layout
 def pair_labels(n_pairs, device=None):
     return torch.tensor([HAND, OBJ], device=device).repeat(n_pairs)
+
+
+class EstimateIn(nn.Module):
+    """Stage 1.2 (grounding) input: each part's first-pass stage 1 latent (B, 8, 16^3, the shape estimate) added to
+    its input tokens, cell by cell, through a zero-initialised MLP: a fresh module leaves the model unchanged."""
+
+    def __init__(self, in_ch, ch):
+        super().__init__()
+        self.net = nn.Sequential(nn.Linear(in_ch, ch), nn.GELU(), nn.Linear(ch, ch))
+        nn.init.zeros_(self.net[-1].weight)
+        nn.init.zeros_(self.net[-1].bias)
+
+    def forward(self, est):
+        return self.net(est.flatten(2).transpose(1, 2).float())
+
+
+def install_estimate(model):
+    """Add model.pair_estimate (EstimateIn) and a forward hook on the input layer that adds the estimate set by
+    set_estimate (None: nothing added). Idempotent."""
+    if hasattr(model, "pair_estimate"):
+        return
+    dev = next(model.parameters()).device
+    model.pair_estimate = EstimateIn(model.in_channels, model.model_channels).to(dev)
+    model._est = None
+
+    def hook(module, args, out):
+        e = model._est
+        if e is None:
+            return out
+        return out + model.pair_estimate(_rep(e, out.shape[0]).to(out.device)).to(out.dtype)
+
+    model.input_layer.register_forward_hook(hook)
+
+
+def set_estimate(model, est):
+    model._est = est

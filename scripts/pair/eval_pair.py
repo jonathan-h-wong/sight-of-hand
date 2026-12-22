@@ -246,8 +246,8 @@ def main():
     ap.add_argument("--box-dilate", type=float, default=1.1)
     ap.add_argument("--every", type=int, default=4)
     ap.add_argument("--xrank", type=int, default=128)
-    ap.add_argument("--refine-t0", type=float, default=0.0, help="--obj-depth learned: start the exchange pass from "
-                    "the first pass's latents noised to t0 (the first sampler time <= t0) instead of pure noise; 0 = off")
+    ap.add_argument("--pair-refine", help="stage 1.2 (grounding) checkpoint (train_pair --estimate): the exchange pass "
+                    "uses these LoRAs, conditioned on the first pass's latents; --pair is the first pass")
     ap.add_argument("--bridge-window", type=int, default=0, help="the pair checkpoint's cross-attention bridge window")
     ap.add_argument("--bridge-dim", type=int, default=128)
     ap.add_argument("--bridge-heads", type=int, default=4)
@@ -320,6 +320,15 @@ def main():
             raise KeyError(f"pair checkpoint lacks {sorted(miss)[:5]}")
         fm.load_state_dict(sd, strict=False)
         print(f"pair checkpoint: {len(sd)} tensors", flush=True)
+    sd_first = sd_refine = None
+    if a.pair_refine:
+        X.install_estimate(fm)
+        own = {k for k in fm.state_dict() if "lora_A" in k or "lora_B" in k or "pair_" in k}
+        sd_refine = {k: v.cuda() for k, v in torch.load(a.pair_refine, map_location="cuda").items() if k in own}
+        if own - set(sd_refine):
+            raise KeyError(f"refine checkpoint lacks {sorted(own - set(sd_refine))[:5]}")
+        sd_first = {k: v.detach().clone() for k, v in fm.state_dict().items() if k in own}  # first pass: --pair
+        print(f"stage 1.2 checkpoint: {len(sd_refine)} tensors", flush=True)
     else:
         GL.load_slot(fm, torch.load(a.lora_ss_hand, map_location="cuda"), "hand")
         GL.load_slot(fm, torch.load(a.lora_ss_obj, map_location="cuda"), "obj")
@@ -424,6 +433,9 @@ def main():
                         im_ = Image.fromarray((im_[..., :3] * (im_[..., 3:] / 255.0)).astype(np.uint8))
                         cs.append(pipe.get_proj_cond_ss([im_], camera_angle_x=g["camera_angle_x"], distance=G.D_N,
                                                         mesh_scale=g["mesh_scale"]))
+                    if sd_first is not None:
+                        fm.load_state_dict(sd_first, strict=False)
+                        X.set_estimate(fm, None)
                     xl = sample_free(fm, smp, sp, cs, [HAND, OBJ], a.seed).float()
                     tt_ = lambda v: torch.as_tensor(np.asarray(v), device="cuda").float()[None]  # noqa: E731
                     geo_args = (tt_(gh["R"]), tt_(gh["L_n"]).view(1), tt_(go0["R"]), tt_(go0["L_n"]).view(1))
@@ -491,12 +503,11 @@ def main():
                                        generator=torch.Generator(device="cuda").manual_seed(s)) for s in seeds])
             gi = sp["guidance_interval"]
             steps = t_grid(sp["steps"], sp["rescale_t"])
-            if a.refine_t0 and xl is not None:  # partial-noise start from the first pass's latents (SDEdit-style)
-                steps = [(t, tp) for t, tp in steps if t <= a.refine_t0 + 1e-9]
-                t0 = float(steps[0][0])
-                sm = getattr(smp, "sigma_min", 0.0)
-                x = (1 - t0) * torch.cat([xl] * nS).to(x) + (sm + (1 - sm) * t0) * x
-                rr_["refine_t0"] = t0
+            if sd_refine is not None:  # stage 1.2: the grounding LoRAs, conditioned on the first pass's latents
+                if xl is None:
+                    raise SystemExit("--pair-refine needs the first pass (--obj-depth learned)")
+                fm.load_state_dict(sd_refine, strict=False)
+                X.set_estimate(fm, xl.to(next(fm.parameters()).dtype))
             torch.cuda.synchronize()
             tsec = time.time()
             for t, tp in steps:
@@ -519,6 +530,7 @@ def main():
                     X.set_exchange(fm, labels2, gridK, gateK, amK)
                     v = fm(x.to(fdt), torch.full((2 * nS,), 1000 * t, device="cuda"), posK).float()
                 x = x - (t - tp) * v
+            X.set_estimate(fm, None)
             torch.cuda.synchronize()
             t_s1 = time.time() - tsec
             occ = (dec(x.to(ddt)) > 0)

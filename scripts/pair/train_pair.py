@@ -49,20 +49,41 @@ SS_DEC = "microsoft/TRELLIS-image-large/ckpts/ss_dec_conv3d_16l8_fp16"
 SS_DIR, C64_DIR = "ss_latents/ss_enc_conv3d_16l8_fp16_64_view", "shape_latents/shape_enc_next_dc_f16c32_fp16_1024_view"
 
 
-def jitter_eps(n, a):
+def jitter_eps(n, a, generator=None):
     """Per-pair log rho error for --rho-jitter training: N(0, sd) with a heavier N(0, tail_sd) share, or draws from an
     empirical residual pool (--rho-jitter-pool), times --rho-jitter-scale; a --rho-jitter-p0 share stays exact."""
     if a._pool is not None:
-        eps = a._pool[torch.randint(len(a._pool), (n,))] * a.rho_jitter_scale
+        eps = a._pool[torch.randint(len(a._pool), (n,), generator=generator)] * a.rho_jitter_scale
     else:
-        eps = torch.randn(n) * a.rho_jitter
-        tail = torch.rand(n) < a.rho_jitter_tail_p
-        eps[tail] = torch.randn(int(tail.sum())) * a.rho_jitter_tail_sd
-    eps[torch.rand(n) < a.rho_jitter_p0] = 0.0
+        eps = torch.randn(n, generator=generator) * a.rho_jitter
+        tail = torch.rand(n, generator=generator) < a.rho_jitter_tail_p
+        eps[tail] = torch.randn(int(tail.sum()), generator=generator) * a.rho_jitter_tail_sd
+    eps[torch.rand(n, generator=generator) < a.rho_jitter_p0] = 0.0
     return eps
 
 
 @torch.no_grad()
+def jitter_batch(a, x_0, pr, eps):
+    """Object depth error eps (per pair): its crop moves to r e^eps; the target becomes the GT occupancy seen from that
+    crop (decoded from the stored stage 1 latent, rescaled about the camera centre, re-encoded)."""
+    j = eps != 0
+    if not j.any():
+        return x_0, pr
+    dev = x_0.device
+    s_ = torch.exp(-eps[j])
+    with torch.no_grad():  # the object's 64^3 occupancy, decoded from its stored stage 1 target
+        occ = (a._ss_dec(x_0[1::2][j].float()) > 0)[:, 0].to(torch.uint8)
+        o = rescale_occ(occ, s_, pr["L"][1::2][j].float().to(dev))
+        z = a._ss_enc(o[:, None], sample_posterior=False).to(x_0.dtype)
+    x_0 = x_0.clone()
+    x_0[1::2][j] = z
+    pr = dict(pr)
+    r = pr["r"].clone().float()
+    r[1::2] = r[1::2] * torch.exp(eps).to(r.device)
+    pr["r"] = r
+    return x_0, pr
+
+
 def rescale_occ(occ, s, L):
     """occ (P,D,D,D) occupancy in a crop's grid (index i,j,k <-> grid axes 0,1,2); the same points seen from the crop
     placed at depth r / s (s = r_true / r_used): normalized crop coordinates q -> s q, a scaling about the camera centre.
@@ -274,21 +295,16 @@ def install_losses(trainer_cls, a, model_raw):
         B, dev = x_0.shape[0], x_0.device
         P = B // 2
         pr.pop("occ", None)
+        x_est = x_0  # stage 1.2: each part's latent from its own (true-depth) crop = an ideal first pass (r-free)
         if a._ss_dec is not None:  # noisy object depth: crop at r e^eps, target = the GT occupancy seen from that crop
             eps = jitter_eps(P, a).to(dev)
-            j = eps != 0
-            if j.any():
-                s_ = torch.exp(-eps[j])
-                with torch.no_grad():  # the object's 64^3 occupancy, decoded from its stored stage 1 target
-                    occ = (a._ss_dec(x_0[1::2][j].float()) > 0)[:, 0].to(torch.uint8)
-                o = rescale_occ(occ, s_, pr["L"][1::2][j].float().to(dev))
-                z = a._ss_enc(o[:, None], sample_posterior=False).to(x_0.dtype)
-                x_0 = x_0.clone()
-                x_0[1::2][j] = z
-                r = pr["r"].clone().float()
-                r[1::2] = r[1::2] * torch.exp(eps).to(r.device)
-                pr["r"] = r
+            x_0, pr = jitter_batch(a, x_0, pr, eps)
             a._eps_abs = float(eps.abs().mean())
+        if a.estimate:
+            tau = torch.rand(B, device=dev) * a.est_noise  # imitate first-pass errors: flow-noise the estimate to tau
+            x_est = (1 - tau.view(-1, 1, 1, 1, 1)) * x_est.float() + tau.view(-1, 1, 1, 1, 1) * torch.randn_like(
+                x_est.float())
+            X.set_estimate(model_raw, x_est)
         t = self.sample_t(P).to(dev).float().repeat_interleave(2)
         noise = torch.randn_like(x_0)
         x_t = self.diffuse(x_0, t, noise=noise)
@@ -345,6 +361,11 @@ def held_out(trainer, a, model_raw, val_ds, ts=(0.2, 0.5, 0.8), n=64):
         x0, cond = batch.pop("x_0"), batch.pop("cond")
         pr = {k[3:]: batch.pop(k) for k in list(batch) if k.startswith("pr_")}
         c = trainer._pair_encode(cond, batch)
+        if a.estimate:
+            X.set_estimate(model_raw, x0.float())
+        if a._ss_dec is not None:  # val pairs at a fixed depth error (seeded), as training sees them
+            eps = jitter_eps(x0.shape[0] // 2, a, generator=g).cuda()
+            x0, pr = jitter_batch(a, x0, pr, eps)
         for t0 in ts:
             noise = torch.randn(x0.shape, generator=g).cuda()
             t = torch.full((x0.shape[0],), t0, device="cuda")
@@ -362,6 +383,7 @@ def held_out(trainer, a, model_raw, val_ds, ts=(0.2, 0.5, 0.8), n=64):
                     out.setdefault(f"val/mse_{nm}_t{t0}_{mode}", []).append(e[labels == p].cpu())
     model_raw.train()
     X.set_exchange(model_raw, None, None, None, enabled=not a.no_exchange)
+    X.set_estimate(model_raw, None)
     return {k: float(torch.cat(v).mean()) for k, v in out.items()}
 
 
@@ -413,6 +435,9 @@ def main():
     ap.add_argument("--alpha", type=float, default=32)
     ap.add_argument("--every", type=int, default=4)
     ap.add_argument("--xrank", type=int, default=128)
+    ap.add_argument("--estimate", action="store_true", help="stage 1.2 (grounding): condition each part on its "
+                    "first-pass latent (training: the stored latent from its own crop, flow-noised to U(0, --est-noise))")
+    ap.add_argument("--est-noise", type=float, default=0.3)
     ap.add_argument("--bridge-window", type=int, default=0, help="cross-attention bridge over w^3 partner cells at "
                     "every exchange block (0: point read only)")
     ap.add_argument("--bridge-dim", type=int, default=128)
@@ -498,6 +523,8 @@ def main():
     GL.add_part_embedding(model)
     xb = X.install(model, every=a.every, rank=a.xrank, window=a.bridge_window, attn_dim=a.bridge_dim,
                    attn_heads=a.bridge_heads)
+    if a.estimate:
+        X.install_estimate(model)
     print(f"slots: hand {nh} tensors from {a.init_hand_lora or 'scratch'}, obj {no} from {a.init_obj_lora or 'scratch'}; "
           f"exchange blocks {xb}",
           flush=True)
@@ -505,7 +532,7 @@ def main():
         sd = torch.load(a.init_pair, map_location="cuda")
         own = {k for k, p in model.named_parameters() if trainable(k)}
         miss = own - set(sd)
-        new_bridge = {k for k in miss if ".attn." in k}  # a bridge added to a point-read checkpoint starts at zero
+        new_bridge = {k for k in miss if ".attn." in k or "pair_estimate" in k}  # new zero-init modules (bridge, estimate)
         if miss - new_bridge:
             raise KeyError(f"--init-pair lacks {len(miss - new_bridge)} trainable tensors, e.g. "
                            f"{sorted(miss - new_bridge)[:5]}")
