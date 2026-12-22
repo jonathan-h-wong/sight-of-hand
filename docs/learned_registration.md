@@ -413,3 +413,32 @@ the problem (selection by distance plus an untrained saliency may keep mostly em
 separates the two: run the geometric contact search on the decoded generated meshes (not GT, whose ceiling is 0.23%)
 in a window around v2's answer. If that gets well below 1%, the information is there and the learned fine stage is at
 fault; if not, the generated shapes do not carry it.
+
+## v5: fine sweep on decoded surface points (`--arch v5`, `RhoHeadV5`)
+
+v4's failure was its token selection: ranking by distance to the other part's 16^3 tokens, which fill the whole crop
+cube, empty space included, kept mostly empty cells, and its learned saliency never trained (weights about ±0.2 against
+a distance term spanning tens of cells). v5 uses the real surfaces instead.
+
+- Decoded shapes: the generated first-pass latents (per-part LoRAs, exchange off) decode to complete, sound shapes.
+  On 8 DexYCB val frames placed at true depth, the decoded surfaces lie 2–5 mm (median) from the GT surface, about
+  one 64^3 voxel (3.5 mm); the hand shell reads 4–5 mm because the decoded grid is one voxel thick
+  (`scratchpad viz/decoded_generated.png`).
+- `sight_of_hand/pair/ss_decoder.py`: a standalone port of Pixal3D's ss decoder (ss_dec_conv3d_16l8, weights from
+  TencentARC/Pixal3D) and `surface_points`: occupied 64^3 cells, 4,096 per part, with normals from the logit
+  gradient. Each part is decoded once (its shape does not depend on rho); at inference this grid already exists (the
+  pipeline decodes it before stage 2). Decoding all 78k train + val pairs (encoded and generated) takes about 25 min
+  on one GPU; cached at `s3://xray-hands/work/b0/rho_points_v1`.
+- Loop 0 is exactly v2 (warm start from `rho_m3_v2s`; checked equal on CPU).
+- Contact selection, at the current rho: the 256 hand surface points nearest the object's surface and the 256 object
+  points nearest the hand's. On the 8 frames at true rho, the selected hand points lie 2–5 mm (median) from the object
+  surface on 6 frames and 9–12 mm on 2 (lighter grasps), against 27–52 mm for all hand points.
+- Point features: the latent sampled at the point (trilinear), its normal and ray geometry in the hand frame, and its
+  coarse v2 token. One self-attention layer per part, then a fine sweep: 33 candidates over ±4% around v2's answer,
+  2 hand -> object cross-attention blocks with a finer 3D RoPE (wavelengths 0.2%–50% of hand depth), the same CE + NLL
+  loss.
+- v5L (looped): later loops re-centre on the previous answer, halve the window, re-select the contact points at the
+  new rho (an ICP-like correspondence step) and move the selected hand point features toward the probability-weighted
+  post-cross features (gate, 0 at init).
+- 9.7M parameters. Runs `rho_m3_v5s` (one fine loop) and `rho_m3_v5ls` (1–3 fine loops in training, 4 at eval),
+  30k steps each, same data mix as v2s.
