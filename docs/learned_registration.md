@@ -540,3 +540,21 @@ point features before the fine self-attention). Warm start from v5 (exact at ste
 
 No change in the median; a slightly lighter tail. Pixel-aligned image features at stage 1's resolution (patches of
 about 7 mm on these crops) add little to the decoded surfaces; v5 stays the head for the pipeline.
+
+## Attention bridge in the stage 1 exchange (bridge5), lcd_v1
+
+Stage 1 exchange with a windowed cross-attention bridge (5^3 partner cells, relative 3D offset encoding, zero-init)
+added to the point read, fine-tuned from pair_s0 with depth jitter (sigma 0.021) on DexYCB; the run hit its time limit
+near step 3,700, so the step-3,000 EMA checkpoint is evaluated. Same v2 head, same s0 stage 2 LoRAs and the same
+depth estimates as the point-read jitter run (rho error median 1.35% vs 1.32%). Median over 495 contact frames
+(mean object CD in brackets):
+
+| row | hand MPJPE | hand CD | obj CD | F@5 | F@10 | contact obj F@5 |
+|---|---|---|---|---|---|---|
+| point read + jitter (rhojit4) | 7.58 | 2.85 | 6.99 (10.03) | 0.40 | 0.76 | 0.44 |
+| attention bridge + jitter (bridge5) | 7.47 | 2.78 | 7.26 (9.71) | 0.40 | 0.74 | 0.37 |
+| no exchange (v2, no refinement) | 9.40 | 3.27 | 7.05 (10.93) | 0.41 | 0.74 | 0.40 |
+
+Per frame the bridge's object CD minus the point read's: median +0.06 mm, better on 49% of frames. A wash: the
+bridge does not correct the object's depth either, consistent with its validation loss (exchange on vs off level
+throughout training).
