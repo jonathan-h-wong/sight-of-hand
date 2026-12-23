@@ -601,3 +601,25 @@ about 3 mm in every row.
 exactly): volumetric first-touch search (2 mm voxels) within +-4% of v5's ratio. v5 median 1.15% (p90 3.61, 25% under
 0.5%); contact pick 1.65% (p90 4.88, 19% under 0.5%). Stage 2's finer surface does not pin the touch point better
 than the learned head; geometric first touch on generated shapes moves the ratio away from the truth.
+
+## Stage 1.2 grounding LoRAs (ground5), lcd_v1
+
+Two-pass stage 1: first pass with the pair_s0 LoRAs (exchange off), the v2 head gives rho, then a separate LoRA set
+(warm-started from pair_s0, with the attention bridge and the first-pass latent as input through a zero-init MLP,
+trained on depth-jittered pairs, 6k steps) regenerates both parts from noise at that rho. Same v2 head, s0 stage 2
+LoRAs. Median over the 491 frames all three rows completed (mean object CD in brackets):
+
+| row | hand MPJPE | hand CD | obj CD | F@5 | F@10 | contact obj F@5 |
+|---|---|---|---|---|---|---|
+| point read + jitter (rhojit4) | 7.56 | 2.85 | 6.99 (9.74) | 0.40 | 0.76 | 0.44 |
+| attention bridge + jitter (bridge5) | 7.46 | 2.78 | 7.36 (10.08) | 0.40 | 0.73 | 0.37 |
+| **stage 1.2 grounding (ground5)** | 7.80 | 2.89 | **6.11 (9.18)** | **0.46** | **0.82** | **0.49** |
+
+Per frame against rhojit4: object CD median -0.21 mm, mean -0.56; better on 53%, with 42% of frames gaining more
+than 1 mm and 34% losing more than 1 mm. The hand is slightly worse (MPJPE +0.25 mm).
+
+The gain is not depth correction: the object's along-ray placement slope is 0.24 (rhojit4 0.29), and validation loss
+with the exchange on and off was identical throughout training. It comes from the shape: the second pass, given the
+first pass as an estimate, regenerates a better object (stage 1 IoU 0.165 vs 0.147; placement error to the GT
+centroid 10.0 vs 11.5 mm). A refinement pass conditioned on a first estimate improves the shape, the same direction
+as the consensus (voxel vote) result below.
