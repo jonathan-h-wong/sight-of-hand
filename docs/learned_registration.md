@@ -623,3 +623,38 @@ with the exchange on and off was identical throughout training. It comes from th
 first pass as an estimate, regenerates a better object (stage 1 IoU 0.165 vs 0.147; placement error to the GT
 centroid 10.0 vs 11.5 mm). A refinement pass conditioned on a first estimate improves the shape, the same direction
 as the consensus (voxel vote) result below.
+
+## Consensus-based registration (population of K = 4 stage 1 samples), contact frames
+
+1,092 contact pairs (DexYCB 300, ARCTIC 300, HO3D 282, HOI4D 210), 4 joint samples each from the M3 paired model
+(exchange off), v5 head (`rho_m3_v5s`). `build_population.py` + `population.sh`, scored by `analyse_population.py`.
+Approach frames are a separate split (below, when scored). Depth-ratio error, pooled median / p90 / share under 0.5%:
+
+| depth estimate | median | p90 | < 0.5% |
+|---|---|---|---|
+| single sample (4 seeds) | 1.26–1.30 | 5.05–5.33 | 24% |
+| head on re-encoded single sample (control) | 1.27 | 5.18 | 24% |
+| head on medoid | 1.31 | 5.08 | 25% |
+| head on 50% voxel vote | 1.27 | 5.00 | 22% |
+| mean over K = 2 / 3 / 4 | 1.24 / 1.24 / 1.23 | 4.94 / 4.92 / 4.93 | 25% |
+| precision-weighted product, K = 4 | 1.23 | 4.91 | 25% |
+| mixture peak, K = 4 | 1.24 | 5.04 | 24% |
+| product over 16 hand x object pairings | 1.24 | 4.85 | 25% |
+
+Shape IoU with GT at 64^3 (median): single sample hand 0.38 / object 0.46; medoid 0.39 / 0.47; 50% vote 0.43 / 0.50.
+
+The vote makes better shapes (+0.05 IoU on both parts) but the head reads no better depth from them, and averaging
+the depth over samples gains about 4% (1.28 -> 1.23), saturating by K = 3. The depth error is mostly shared across
+samples (a bias of the generator or the head on these frames), not sampling noise. The 16 pairings add nothing over 4
+joint samples, consistent with the near-inert exchange.
+
+Uncertainty: the head's sigma is badly overconfident (the true ratio lies within +-1 sigma on 15% of frames, against
+68% if calibrated); the mixture over samples gives 26%, still overconfident. The spread of the 4 samples' estimates
+ranks error best (Spearman 0.39; head sigma 0.28). Selective accuracy, keeping the frames whose samples agree most:
+
+| kept | 25% | 50% | 75% | 100% |
+|---|---|---|---|---|
+| median error, by sample spread | 0.73% | 0.83% | 1.04% | 1.23% |
+| by head sigma | 0.73% | 0.95% | 1.11% | 1.23% |
+
+The half of contact frames whose samples agree is under 1%.
