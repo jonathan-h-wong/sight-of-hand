@@ -78,7 +78,7 @@ class SSDecoder(nn.Module):
 
 
 
-ENC_URL = "https://huggingface.co/TencentARC/Pixal3D/resolve/main/ckpts/ss_enc_conv3d_16l8_fp16.safetensors"
+ENC_URL = "https://huggingface.co/microsoft/TRELLIS-image-large/resolve/main/ckpts/ss_enc_conv3d_16l8_fp16.safetensors"
 
 
 class SSEncoder(nn.Module):
