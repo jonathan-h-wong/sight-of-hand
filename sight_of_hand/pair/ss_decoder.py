@@ -37,6 +37,15 @@ class _Up(nn.Module):
         return x.reshape(B, C // 8, H * 2, W * 2, D * 2)
 
 
+class _Down(nn.Module):
+    def __init__(self, ci, co):
+        super().__init__()
+        self.conv = nn.Conv3d(ci, co, 2, stride=2)
+
+    def forward(self, x):
+        return self.conv(x)
+
+
 class SSDecoder(nn.Module):
     def __init__(self, ch=(512, 128, 32)):
         super().__init__()
@@ -64,6 +73,44 @@ class SSDecoder(nn.Module):
             import urllib.request
             Path(path).parent.mkdir(parents=True, exist_ok=True)
             urllib.request.urlretrieve(HF_URL, path)
+        m.load_state_dict({k: v.float() for k, v in load_file(str(path)).items()})
+        return m.eval().requires_grad_(False)
+
+
+
+ENC_URL = "https://huggingface.co/TencentARC/Pixal3D/resolve/main/ckpts/ss_enc_conv3d_16l8_fp16.safetensors"
+
+
+class SSEncoder(nn.Module):
+    """The matching encoder (ss_enc_conv3d_16l8: 64^3 occupancy -> 8 x 16^3 latent, posterior mean), so an edited
+    occupancy (e.g. a voxel majority vote over samples) can be turned back into a stage 1 latent."""
+
+    def __init__(self, ch=(32, 128, 512)):
+        super().__init__()
+        self.input_layer = nn.Conv3d(1, ch[0], 3, padding=1)
+        bl = []
+        for i, c in enumerate(ch):
+            bl += [_Res(c), _Res(c)]
+            if i < len(ch) - 1:
+                bl.append(_Down(c, ch[i + 1]))
+        self.blocks = nn.ModuleList(bl)
+        self.middle_block = nn.Sequential(_Res(ch[-1]), _Res(ch[-1]))
+        self.out_layer = nn.Sequential(_LN(ch[-1]), nn.SiLU(), nn.Conv3d(ch[-1], 16, 3, padding=1))
+
+    def forward(self, occ):
+        h = self.input_layer(occ[:, None].float() if occ.dim() == 4 else occ.float())
+        for b in self.blocks:
+            h = b(h)
+        return self.out_layer(self.middle_block(h))[:, :8]  # mean half of (mean, logvar)
+
+    @classmethod
+    def load(cls, path):
+        from safetensors.torch import load_file
+        m = cls()
+        if not Path(path).exists():
+            import urllib.request
+            Path(path).parent.mkdir(parents=True, exist_ok=True)
+            urllib.request.urlretrieve(ENC_URL, path)
         m.load_state_dict({k: v.float() for k, v in load_file(str(path)).items()})
         return m.eval().requires_grad_(False)
 
