@@ -661,3 +661,20 @@ ranks error best (Spearman 0.39; head sigma 0.28). Selective accuracy, keeping t
 | by head sigma | 0.73% | 0.95% | 1.11% | 1.23% |
 
 The half of contact frames whose samples agree is under 1%.
+
+## Does a 1:1 default leave the true placement inside the 64³ cube?
+
+Crop records (val + train, all pairs; cube = 1.5 x the part's extent, so the object has a 10.7-voxel margin per side).
+Placing the object's cube at hand depth (ratio 1:1) shifts it along the ray by 64 |1 - rho| / L_n voxels:
+
+| set | pairs | median abs(rho - 1) | p90 | median shift (voxels) | p90 | object still inside cube at 1:1 |
+|---|---|---|---|---|---|---|
+| DexYCB | 27,092 | 5.3% | 13.5% | 12.4 | 35.0 | 44% |
+| ARCTIC | 18,624 | 2.3% | 9.7% | 10.4 | 28.7 | 51% |
+| HO3D | 6,392 | 8.6% | 18.2% | 10.2 | 27.9 | 54% |
+| HOI4D | 13,737 | 12.2% | 23.1% | 25.4 | 41.7 | 11% |
+
+Contact frames are similar (median shift 8–26 voxels). One percent of ratio is 1.1–5.2 voxels depending on the set's
+cube size. A 1:1 start leaves roughly half the objects partly outside the cube and the blur band wider than the
+margin, so a depth-deconvolution network still needs a coarse ratio to build its volumes around: the head's estimate
+(median residual 1.2%, about 2–6 voxels) puts the ±2 sigma band inside the margin.
