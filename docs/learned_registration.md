@@ -594,3 +594,10 @@ the right direction (slope 0.29 against 0.12), but by about a quarter of what is
 the error to the GT position is unchanged (11.5 mm against 11.1; the depth error alone accounts for 11.7 mm). At true
 depth, where the offset comes from the image, it follows GT within 1.6 mm. The hand follows its GT offset within
 about 3 mm in every row.
+
+## Contact search on stage 2 meshes around v5 (lcd_v1, 495 frames)
+
+`scripts/rho/contact_refine.py` on the v5 run's exchange-off stage 2 meshes (r-free, so the object can be rescaled
+exactly): volumetric first-touch search (2 mm voxels) within +-4% of v5's ratio. v5 median 1.15% (p90 3.61, 25% under
+0.5%); contact pick 1.65% (p90 4.88, 19% under 0.5%). Stage 2's finer surface does not pin the touch point better
+than the learned head; geometric first touch on generated shapes moves the ratio away from the truth.
