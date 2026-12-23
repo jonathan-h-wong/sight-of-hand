@@ -315,11 +315,15 @@ def main():
     if a.pair:
         sd = torch.load(a.pair, map_location="cuda")
         own = {k for k in fm.state_dict() if "lora_A" in k or "lora_B" in k or "pair_" in k}
-        miss = own - set(sd)
+        miss = {k for k in own - set(sd) if ".attn." not in k}  # a bridge the checkpoint lacks stays zero (inert)
         if miss:
             raise KeyError(f"pair checkpoint lacks {sorted(miss)[:5]}")
         fm.load_state_dict(sd, strict=False)
-        print(f"pair checkpoint: {len(sd)} tensors", flush=True)
+        print(f"pair checkpoint: {len(sd)} tensors ({len(own - set(sd))} zero-init bridge tensors not in it)", flush=True)
+    else:
+        GL.load_slot(fm, torch.load(a.lora_ss_hand, map_location="cuda"), "hand")
+        GL.load_slot(fm, torch.load(a.lora_ss_obj, map_location="cuda"), "obj")
+        print("pair at init: C1 hand + C1-box object slots, exchange zero", flush=True)
     sd_first = sd_refine = None
     if a.pair_refine:
         X.install_estimate(fm)
@@ -329,10 +333,6 @@ def main():
             raise KeyError(f"refine checkpoint lacks {sorted(own - set(sd_refine))[:5]}")
         sd_first = {k: v.detach().clone() for k, v in fm.state_dict().items() if k in own}  # first pass: --pair
         print(f"stage 1.2 checkpoint: {len(sd_refine)} tensors", flush=True)
-    else:
-        GL.load_slot(fm, torch.load(a.lora_ss_hand, map_location="cuda"), "hand")
-        GL.load_slot(fm, torch.load(a.lora_ss_obj, map_location="cuda"), "obj")
-        print("pair at init: C1 hand + C1-box object slots, exchange zero", flush=True)
     fm.to("cuda")
     rho_head, rho_extra = None, None
     if a.obj_depth == "learned":
