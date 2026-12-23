@@ -26,6 +26,7 @@ Rows (rows.parquet), camera-frame mm, GT surfaces 20K points per part:
 import argparse
 import faulthandler
 import io
+import math
 import os
 import sys
 import time
@@ -246,6 +247,8 @@ def main():
     ap.add_argument("--box-dilate", type=float, default=1.1)
     ap.add_argument("--every", type=int, default=4)
     ap.add_argument("--xrank", type=int, default=128)
+    ap.add_argument("--first-k", type=int, default=1, help="consensus first pass (--obj-depth learned): K stage 1 "
+                    "samples per part, 50%% voxel vote, re-encoded (stage 1 encoder) as the head's and stage 1.2's input")
     ap.add_argument("--pair-refine", help="stage 1.2 (grounding) checkpoint (train_pair --estimate): the exchange pass "
                     "uses these LoRAs, conditioned on the first pass's latents; --pair is the first pass")
     ap.add_argument("--bridge-window", type=int, default=0, help="the pair checkpoint's cross-attention bridge window")
@@ -350,6 +353,10 @@ def main():
         rho_extra = load_head(a.rho_head_extra) if a.rho_head_extra else None
     fdt = next(fm.parameters()).dtype
     ddt = next(dec.parameters()).dtype
+    ss_enc, dec_res = None, (64, 64, 64)
+    if a.first_k > 1:
+        from sight_of_hand.pair.ss_decoder import SSEncoder
+        ss_enc = SSEncoder.load("/workspace/ss_enc.safetensors").to("cuda").eval()
     meshes = Meshes(a.data)
     seeds = [int(v) for v in a.seeds.split(",")] if a.seeds else [a.seed]
     nS = len(seeds)
@@ -436,7 +443,17 @@ def main():
                     if sd_first is not None:
                         fm.load_state_dict(sd_first, strict=False)
                         X.set_estimate(fm, None)
-                    xl = sample_free(fm, smp, sp, cs, [HAND, OBJ], a.seed).float()
+                    if a.first_k > 1:  # consensus first pass: K samples per part, 50% voxel vote, re-encoded
+                        nz = torch.cat([torch.randn(2, fm.in_channels, *[fm.resolution] * 3, device="cuda",
+                                                    generator=torch.Generator(device="cuda").manual_seed(a.seed + q))
+                                        for q in range(a.first_k)])
+                        xk = sample_free(fm, smp, sp, cs * a.first_k, [HAND, OBJ] * a.first_k, a.seed, noise=nz)
+                        occ = (dec(xk.to(ddt)) > 0)[:, 0].float().view(a.first_k, 2, *dec_res).sum(0)
+                        vote = occ >= math.ceil(a.first_k / 2)  # (2, 64, 64, 64): hand, object
+                        with torch.no_grad():
+                            xl = ss_enc(vote.float()).float()
+                    else:
+                        xl = sample_free(fm, smp, sp, cs, [HAND, OBJ], a.seed).float()
                     tt_ = lambda v: torch.as_tensor(np.asarray(v), device="cuda").float()[None]  # noqa: E731
                     geo_args = (tt_(gh["R"]), tt_(gh["L_n"]).view(1), tt_(go0["R"]), tt_(go0["L_n"]).view(1))
                     pts = None

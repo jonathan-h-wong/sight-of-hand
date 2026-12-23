@@ -40,6 +40,8 @@ def main():
     ap.add_argument("--gt-obj", required=True)
     ap.add_argument("--seeds", required=True, help="comma list of sample_latents.py out dirs (<dir>/val/<key>.npz)")
     ap.add_argument("--thresholds", default="0.25,0.5,0.75")
+    ap.add_argument("--no-pairs", action="store_true", help="skip the hand x object pairings (large K)")
+    ap.add_argument("--vote-ks", default="", help="also 50%% votes over the first k seeds, e.g. 4,8,16 (vote_t50_k<k>)")
     ap.add_argument("--decoder", default="/workspace/ss_dec.safetensors")
     ap.add_argument("--encoder", default="/workspace/ss_enc.safetensors")
     ap.add_argument("--ss-name", default=SS_NAME)
@@ -54,8 +56,10 @@ def main():
     keys = [k for k in keys if all((gt_root[p] / k / "view00.npz").exists() for p in "ho")]
     ths = [float(t) for t in a.thresholds.split(",")]
     out = Path(a.out)
-    names = ["reenc", "medoid"] + [f"vote_t{int(t * 100)}" for t in ths] + \
-            [f"pair_{i}_{j}" for i, j in itertools.product(range(K), range(K)) if i != j]
+    vks = [int(x) for x in a.vote_ks.split(",") if x]
+    pairs = [] if a.no_pairs else [(i, j) for i, j in itertools.product(range(K), range(K)) if i != j]
+    names = ["reenc", "medoid"] + [f"vote_t{int(t * 100)}" for t in ths] + [f"vote_t50_k{k_}" for k_ in vks] + \
+            [f"pair_{i}_{j}" for i, j in pairs]
     for v in names:
         (out / f"{a.name}_{v}" / "val").mkdir(parents=True, exist_ok=True)
     (out / f"{a.name}_votes").mkdir(parents=True, exist_ok=True)
@@ -74,6 +78,8 @@ def main():
                 pair_iou = np.array([[iou(occ[i], occ[j]).item() for j in range(K)] for i in range(K)])
                 med = int(np.argmax((pair_iou.sum(1) - 1) / max(K - 1, 1)))
                 v_occ = {f"vote_t{int(t * 100)}": cnt >= max(1, int(np.ceil(t * K - 1e-9))) for t in ths}
+                for k_ in vks:
+                    v_occ[f"vote_t50_k{k_}"] = occ[:k_].sum(0) >= int(np.ceil(0.5 * k_))
                 for vn, vo in v_occ.items():
                     if vo.sum() == 0:  # empty vote: fall back to the medoid's occupancy
                         v_occ[vn] = occ[med]
@@ -90,11 +96,11 @@ def main():
                              "cells": int(occ[med].sum()), "medoid": med, "agree": float(np.median(pair_iou[np.triu_indices(K, 1)]))})
                 for vn, vo in v_occ.items():
                     rows.append({"key": k, "part": p, "variant": vn, "iou": iou(vo, g).item(), "cells": int(vo.sum())})
-            for vn in ["reenc", "medoid"] + [f"vote_t{int(t * 100)}" for t in ths]:
+            for vn in ["reenc", "medoid"] + [f"vote_t{int(t * 100)}" for t in ths] + [f"vote_t50_k{k_}" for k_ in vks]:
                 np.savez(out / f"{a.name}_{vn}" / "val" / f"{k}.npz", z_h=res["h"]["re"][vn].cpu().numpy().astype(np.float16),
                          z_o=res["o"]["re"][vn].cpu().numpy().astype(np.float16))
-            for i, j in itertools.product(range(K), range(K)):
-                if i != j:
+            for i, j in pairs:
+                if True:
                     np.savez(out / f"{a.name}_pair_{i}_{j}" / "val" / f"{k}.npz", z_h=zs[i]["z_h"], z_o=zs[j]["z_o"])
             np.savez_compressed(out / f"{a.name}_votes" / f"{k}.npz", h=votes["h"], o=votes["o"], K=K)
             if n % 50 == 0:

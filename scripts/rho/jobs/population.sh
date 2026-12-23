@@ -1,7 +1,8 @@
 # Posterior registration test: K sampled stage 1 latents per pair -> population variants (build_population.py:
 # re-encode control, medoid, voxel votes, hand x object pairings) -> the registration head on each variant.
 # Env: SOURCES (as train_rho.sh), SEED_DIRS (space-separated "name|s3_prefix_seed0,s3_prefix_seed1,..."; each
-# prefix holds val/<key>.npz), CKPT (S3 rho_head.pt), EVAL_ARGS.
+# prefix holds val/<key>.npz), CKPT (S3 rho_head.pt), EVAL_ARGS, BUILD_ARGS (e.g. --no-pairs --vote-ks 4,8,16),
+# NO_PAIRS=1 (score no pairings), EXTRA_VARIANTS (more variant names to score, e.g. vote_t50_k8).
 # Out: $OUT/pop/<name>_<variant>/ (latents), $OUT/pop/<name>_shapes.parquet, $OUT/pop/<name>_votes/,
 #      $OUT/eval_<variant>/val_pred.parquet for variants seed0..K-1, reenc, medoid, vote_t*, pair_i_j.
 set -ex -o pipefail
@@ -24,13 +25,15 @@ for sd in $SEED_DIRS; do
   done
   K=$i
   python3 scripts/rho/build_population.py --name $name --gt-hand $W/$name/h --gt-obj $W/$name/o --seeds $L \
-    --decoder $W/ss_dec.safetensors --encoder $W/ss_enc.safetensors --out $OUT/pop
+    --decoder $W/ss_dec.safetensors --encoder $W/ss_enc.safetensors --out $OUT/pop ${BUILD_ARGS:-}
 done
 V="reenc medoid vote_t25 vote_t50 vote_t75"
 for i in $(seq 0 $((K - 1))); do
   V="$V seed$i"
-  for j in $(seq 0 $((K - 1))); do [ $i != $j ] && V="$V pair_${i}_${j}"; done
+  [ -n "${NO_PAIRS:-}" ] || for j in $(seq 0 $((K - 1))); do [ $i != $j ] && V="$V pair_${i}_${j}"; done
 done
+V="$V ${EXTRA_VARIANTS:-}"
+[ -z "${VARIANTS:-}" ] || V=$VARIANTS  # VARIANTS: score exactly these
 for v in $V; do
   SM=""
   for src in $SOURCES; do
