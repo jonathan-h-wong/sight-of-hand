@@ -576,3 +576,21 @@ Even with the exchange off the slope is 0.88, not 1 (shape and centroid noise). 
 the remaining gap, and the bridge no more than the point read. The generated object follows the crop cube's depth;
 stage 1 does not infer the shift from the hand. Rendering the shift is not the bottleneck either: given a ratio, the
 object can be placed exactly by rescaling about the camera centre, which is what the no-refinement rows do.
+
+### Centroid offset inside the crop cube
+
+Along-ray offset of the centroid from its crop cube's centre (cube at rho_used * r_hand), generated vs GT seen in the
+same cube; 64^3 voxels of that crop. Only the object's depth is jittered in training; the hand's target never moves.
+
+| row | object offset std, generated / GT | slope gen vs GT | median abs(gen - GT) | hand: corr, median abs(gen - GT) |
+|---|---|---|---|---|
+| exchange off, v2 rho | 8.5 / 26.7 mm | 0.12 | 11.1 mm (3.2 vox) | 0.90, 3.2 mm |
+| point read + jitter | 14.1 / 24.3 mm | 0.29 | 11.5 mm (3.3 vox) | 0.93, 2.6 mm |
+| attention bridge + jitter | 14.5 / 25.5 mm | 0.28 | 12.0 mm (3.5 vox) | 0.92, 2.6 mm |
+| true depth | 8.7 / 9.1 mm | 0.84 | 1.6 mm (0.5 vox) | 0.92, 2.8 mm |
+
+The generated object is not pinned to the centre: with the exchange on it moves more (std 14 mm against 8.5) and in
+the right direction (slope 0.29 against 0.12), but by about a quarter of what is needed and with enough scatter that
+the error to the GT position is unchanged (11.5 mm against 11.1; the depth error alone accounts for 11.7 mm). At true
+depth, where the offset comes from the image, it follows GT within 1.6 mm. The hand follows its GT offset within
+about 3 mm in every row.
