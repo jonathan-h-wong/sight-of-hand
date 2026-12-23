@@ -678,3 +678,29 @@ Contact frames are similar (median shift 8–26 voxels). One percent of ratio is
 cube size. A 1:1 start leaves roughly half the objects partly outside the cube and the blur band wider than the
 margin, so a depth-deconvolution network still needs a coarse ratio to build its volumes around: the head's estimate
 (median residual 1.2%, about 2–6 voxels) puts the ±2 sigma band inside the margin.
+
+## Approach (hover) frames as a separate split, and touch-vs-hover discrimination
+
+708 approach pairs (DexYCB 300, ARCTIC 229, HO3D 95, HOI4D 84), same K = 4 population and v5s head. Contact-only
+numbers above are unchanged (they exclude these frames).
+
+| depth estimate | contact median / p90 | approach median / p90 |
+|---|---|---|
+| single sample | 1.27 / 5.33 | 2.65 / 9.67 |
+| precision-weighted product, K = 4 | 1.23 / 4.91 | 2.57 / 9.28 |
+| head on 50% vote | 1.27 / 5.00 | 3.13 / 10.63 |
+
+Per set, single sample, approach vs contact: DexYCB 2.98 vs 1.08, ARCTIC 1.38 vs 0.69, HO3D 5.15 vs 2.83, HOI4D 3.58
+vs 1.37. The head is about twice as wrong when the hand is not touching (it was trained on contact geometry).
+
+Touch-vs-hover AUROC (higher value predicts hover), pooled | DexYCB / ARCTIC / HO3D / HOI4D:
+
+| predictor | pooled | per set |
+|---|---|---|
+| head sigma (one sample) | 0.78 | 0.90 / 0.69 / 0.75 / 0.87 |
+| product sigma over K = 4 | 0.80 | 0.92 / 0.69 / 0.80 / 0.91 |
+| seed spread of the estimates | 0.61 | 0.72 / 0.56 / 0.50 / 0.74 |
+
+The head's sigma is a usable contact detector even though its scale is badly calibrated: its range is narrow (0.27–0.34%
+of ratio; approach frames sit at the top, near 0.34%), but the ranking separates touching from hovering. The seed spread,
+the better predictor of depth error, is a weak contact detector.
