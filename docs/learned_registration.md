@@ -704,3 +704,8 @@ Touch-vs-hover AUROC (higher value predicts hover), pooled | DexYCB / ARCTIC / H
 The head's sigma is a usable contact detector even though its scale is badly calibrated: its range is narrow (0.27–0.34%
 of ratio; approach frames sit at the top, near 0.34%), but the ranking separates touching from hovering. The seed spread,
 the better predictor of depth error, is a weak contact detector.
+
+Confound check: is sigma only tracking difficulty? Within quartiles of depth error (matched difficulty), head sigma
+still separates hover from touch: AUROC 0.68 / 0.72 / 0.79 / 0.81 (lowest to highest error), per set 0.87 / 0.68 /
+0.73 / 0.84. The depth error itself predicts hover at only 0.65. The head's sigma carries contact information beyond
+how hard the frame is.
