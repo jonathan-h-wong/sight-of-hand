@@ -618,11 +618,14 @@ LoRAs. Median over the 491 frames all three rows completed (mean object CD in br
 Per frame against rhojit4: object CD median -0.21 mm, mean -0.56; better on 53%, with 42% of frames gaining more
 than 1 mm and 34% losing more than 1 mm. The hand is slightly worse (MPJPE +0.25 mm).
 
-The gain is not depth correction: the object's along-ray placement slope is 0.24 (rhojit4 0.29), and validation loss
-with the exchange on and off was identical throughout training. It comes from the shape: the second pass, given the
-first pass as an estimate, regenerates a better object (stage 1 IoU 0.165 vs 0.147; placement error to the GT
-centroid 10.0 vs 11.5 mm). A refinement pass conditioned on a first estimate improves the shape, the same direction
-as the consensus (voxel vote) result below.
+The gain is placement, not shape. Object Chamfer (median mm, 490 frames, quick scorer) as placed / centroid-aligned /
+best translation: true depth 1.98 / 1.55 / 1.37, rhojit4 5.98 / 1.66 / 1.48, ground5 5.34 / 1.65 / 1.48. Once
+translated onto the GT, the generated shapes are identical between the two rows and within 0.1 mm of the true-depth
+row: stage 1 shape has little headroom, and the remaining object error is almost all placement. (Stage 1 IoU, 0.165 vs
+0.147 against 0.60 at true depth, is placement-dominated: a 1% depth error shifts the object 2-3 voxels.) The
+along-ray placement slope is 0.24 (rhojit4 0.29) and the exchange on/off validation loss was identical, so the better
+placement is not learned depth correction; the second pass places the object closer to the GT centroid (10.0 vs
+11.5 mm). An earlier version of this section attributed the gain to shape; the aligned Chamfer rules that out.
 
 ## Consensus-based registration (population of K = 4 stage 1 samples), contact frames
 
