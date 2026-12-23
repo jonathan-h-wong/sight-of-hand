@@ -558,3 +558,21 @@ depth estimates as the point-read jitter run (rho error median 1.35% vs 1.32%). 
 Per frame the bridge's object CD minus the point read's: median +0.06 mm, better on 49% of frames. A wash: the
 bridge does not correct the object's depth either, consistent with its validation loss (exchange on vs off level
 throughout training).
+
+## Does the exchange move the object at all? (placement vs depth error, lcd_v1)
+
+Per frame: the object's placement error along the ray, relative to the hand (ratio of centroid distances, predicted
+over GT), regressed on the depth-ratio error the pipeline used. Slope 1 = the object sits where the wrong depth puts
+it; 0 = fully corrected.
+
+| row | slope | corr | median placement error |
+|---|---|---|---|
+| exchange off, v2 rho (M3 model, rescaled) | 0.88 | 0.95 | 1.15% |
+| point read + jitter (rhojit4) | 0.76 | 0.83 | 1.33% |
+| attention bridge + jitter (bridge5) | 0.79 | 0.85 | 1.29% |
+| true depth (noise floor) | | | 0.36% |
+
+Even with the exchange off the slope is 0.88, not 1 (shape and centroid noise). The exchange closes roughly a tenth of
+the remaining gap, and the bridge no more than the point read. The generated object follows the crop cube's depth;
+stage 1 does not infer the shift from the hand. Rendering the shift is not the bottleneck either: given a ratio, the
+object can be placed exactly by rescaling about the camera centre, which is what the no-refinement rows do.
