@@ -112,6 +112,10 @@ class AttnBridge(nn.Module):
         return self._forward(x, other, grid, res)
 
     def _forward(self, x, other, grid, res):
+        out_dtype, wd = x.dtype, self.q.weight.dtype
+        if torch.is_autocast_enabled():
+            wd = torch.get_autocast_gpu_dtype() if x.is_cuda else wd
+        x, other = x.to(wd), other.to(wd)
         b, N, _ = x.shape
         H, dh, W = self.heads, self.dim // self.heads, self.offs.shape[0]
         u = (grid.float()[..., [2, 1, 0]] / 2 + 0.5) * res - 0.5  # continuous partner cell coords (x, y, z)
@@ -129,7 +133,7 @@ class AttnBridge(nn.Module):
         att = torch.einsum("bnhd,bnwhd->bnhw", q, k.to(q.dtype)).float() / dh ** 0.5
         att = att.masked_fill(~valid[:, :, None], -1e4).softmax(-1) * valid.any(-1)[:, :, None, None].float()
         o = torch.einsum("bnhw,bnwhd->bnhd", att.to(v.dtype), v).reshape(b, N, self.dim)
-        return self.out(o.to(x.dtype))
+        return self.out(o.to(x.dtype)).to(out_dtype)
 
 
 class ExchangeBlock(nn.Module):
@@ -245,7 +249,7 @@ class EstimateIn(nn.Module):
         nn.init.zeros_(self.net[-1].bias)
 
     def forward(self, est):
-        return self.net(est.flatten(2).transpose(1, 2).float())
+        return self.net(est.flatten(2).transpose(1, 2).to(self.net[0].weight.dtype))
 
 
 def install_estimate(model):
