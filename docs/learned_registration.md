@@ -755,3 +755,21 @@ The gap did not close (target was <= 0.7, the GT-shape level for DexYCB contact)
 moves the median by at most 0.03 points and trims p90 a little. Vote shapes are a worse head input than one sample
 (1.12 vs 0.98 before fine-tuning, 1.02 vs 0.95 after): the vote smooths away surface detail the sweep keys on. The
 coarse head stays v2 on one sample; consensus stays in the grounding pass (cons4), where it helped.
+
+## s0ghost: ghost-conditioned stage 1.2 (partial, object only)
+
+pair_s0_ghost: ground5 + GhostNet (3.3M; self + hand-object cross-attention, zero-init injection at the DiT input and
+every 4th block), 3,000 steps from ground5. Eval as cons4 plus `--ghost-sigma 2.9` (v2b sigma x 2.9, the calibrated
+temperature). The RunPod balance ran out mid-eval (13:30 UTC), so this covers the 310 lcd_v1 frames that shards 1-3
+had saved (shard 0 had failed on a transient model-download rate limit). MANO fits were not run: object metrics only,
+same 310 frames.
+
+| row | obj CD median | obj CD mean | obj F@5 | obj F@10 |
+|---|---|---|---|---|
+| ground5 | 6.13 | 9.21 | 0.457 | 0.830 |
+| cons4 | 5.94 | 9.39 | **0.487** | 0.861 |
+| ghost | **5.80** | **8.98** | 0.484 | **0.890** |
+
+ghost vs cons4: median per-frame CD difference -0.01 mm, mean -0.41 mm, better on 52% of frames. The gain is in the
+tail (mean CD, F@10 +3 points) rather than the median frame: the ghost cuts some of cons4's large misses. Modest, and
+not yet confirmed on the full set or with hand / contact metrics.
