@@ -709,3 +709,10 @@ Confound check: is sigma only tracking difficulty? Within quartiles of depth err
 still separates hover from touch: AUROC 0.68 / 0.72 / 0.79 / 0.81 (lowest to highest error), per set 0.87 / 0.68 /
 0.73 / 0.84. The depth error itself predicts hover at only 0.65. The head's sigma carries contact information beyond
 how hard the frame is.
+
+## Consensus at K = 4 / 8 / 16 (300 contact frames, 75 per set)
+
+Shape IoU vs GT (median), 50% vote over the first K samples: hand 0.429 / 0.433 / 0.435, object 0.506 / 0.510 /
+0.504 (medoid of 16: 0.406 / 0.497). A 25% vote over 16 is best (hand 0.456, object 0.530). v5s head on the vote,
+depth-ratio error median / p90: single sample 1.31 / 5.27, K = 4 1.26 / 4.60, K = 8 1.33 / 5.86, K = 16 1.31 / 5.52.
+The vote's shape gain saturates by K = 4 and does not reach the head's depth estimate at any K.
