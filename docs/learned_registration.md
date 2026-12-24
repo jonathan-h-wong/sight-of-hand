@@ -968,3 +968,24 @@ so the 20 most-confident hand contact points touch the object surface without pe
 Predicted contacts are confident about WHETHER the hand touches but too diffuse about WHERE: snapping to them doubles
 the error. With the true contact points the same snap helps (0.64), as the oracle showed. Script:
 `scripts/rho/analysis/v6_snap.py`.
+
+## Honest benchmark summary: means and medians, by grasp firmness (lcd_v1, 492 common frames)
+
+Grasp firmness = GT hand vertices within 5 mm of the object (light 3–30: 126 frames, medium 30–80: 210, firm 80+: 156).
+Ours = cons4 (learned depth); +size = gate5. Earlier headline tables quoted the hand MPJPE as a median; the mean
+reverses the comparison.
+
+| | ours | +size | HORT | HOISDF |
+|---|---|---|---|---|
+| hand MPJPE mean / median (mm) | 11.2 / 7.1 | same | **9.1** / 7.9 | 9.8 / 8.1 |
+| hand PA-MPJPE mean (mm) | 7.2 | same | **4.6** | 5.2 |
+| object CD mean / median (mm) | 9.4 / 5.8 | 8.8 / **4.8** | **8.6** / 7.5 | 11.9 / 9.5 |
+| object F@5 / F@10 (mean) | 0.52 / 0.74 | **0.59 / 0.78** | 0.40 / 0.68 | 0.34 / 0.59 |
+| contact F@5, hand / object (mean) | **0.66** / 0.51 | 0.66 / **0.59** | 0.60 / 0.42 | 0.59 / 0.31 |
+| hand MPJPE mean: light / medium / firm | 8.5 / 9.6 / 15.5 | same | 8.5 / 8.9 / **9.8** | 9.1 / 9.0 / 11.6 |
+| object CD mean: light / medium / firm | 9.2 / 10.5 / 8.1 | 8.9 / 10.8 / **6.1** | 9.9 / **7.3** / 9.3 | 14.2 / 10.4 / 11.9 |
+
+- We win the typical case on the object (median CD, F-scores, 62% of frames) and on contact.
+- HORT wins mean object CD narrowly (fewer catastrophic object failures) and clearly wins hand articulation
+  (PA-MPJPE 4.6 vs 7.2), most of all on firm grasps where the object hides the fingers (hand MPJPE 15.5 vs 9.8 mm).
+- Our hand is generated (stage 2 + MANO fit); the hand error is not depth (true depth is worse on firm grasps, 19.5).
