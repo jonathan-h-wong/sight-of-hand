@@ -952,3 +952,19 @@ Contact accuracy is set by depth accuracy (1% of hand depth is the contact thres
 the same as placing the shapes at the sweep depth and measuring. The gap head's own prediction is informative without
 any placement (AUROC 0.91) but diffuse (it finds the contact region, not the points), which is why it does not sharpen
 the depth. Scripts: `scripts/rho/analysis/v6_contact_eval.py`, `v6_contact_figs.py`; figures in `docs/v6_contact_figs/`.
+
+### Snapping to predicted contacts on confident grasps (CPU, same 2,336 pairs)
+
+Fair touch/hover baseline on the same frames: v2-style depth + measured minimum gap 0.949 AUROC; the gap head's own
+prediction (no placement) 0.977. Snapping: on frames the gap head calls touching, re-solve the ratio (±5% around v6)
+so the 20 most-confident hand contact points touch the object surface without penetration. Median depth error (%):
+
+| gate (touch score) | frames | truly touching | v6 | snapped, predicted contacts | snapped, true contacts |
+|---|---|---|---|---|---|
+| > 0.3 | 53% | 84% | 1.02 | 2.00 | 0.83 |
+| > 0.5 | 15% | 93% | 0.95 | 1.86 | 0.64 |
+| > 0.7 | 2% | 97% | 0.84 | 1.98 | 0.53 |
+
+Predicted contacts are confident about WHETHER the hand touches but too diffuse about WHERE: snapping to them doubles
+the error. With the true contact points the same snap helps (0.64), as the oracle showed. Script:
+`scripts/rho/analysis/v6_snap.py`.
