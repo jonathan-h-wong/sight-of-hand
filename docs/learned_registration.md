@@ -871,3 +871,17 @@ worst: light touches with few contact vertices (2.27 -> 1.09). The floor is set 
 generated shape, which the oracle cannot fix. A learned map will land between the two columns; predicting gaps rather
 than binary contact should also cover hover frames, which this oracle leaves out. Script:
 `scripts/rho/analysis/contact_oracle.py`.
+
+### Same oracle, scored on relative placement (what the wrist-aligned benchmark sees)
+
+Reference = the scale that puts the object at its GT offset from the predicted wrist. Depth error, %:
+
+| | median | p90 |
+|---|---|---|
+| learned depth (cons4) | 1.24 | 3.79 |
+| oracle contact, predicted hand | 0.77 | 3.39 |
+| oracle contact, GT hand (moved to the predicted wrist) | **0.37** | **1.70** |
+
+With the true hand pose and contacts the object lands within 0.37% (2–3 mm along the ray); what is left is the
+generated object's shape and the 5 mm contact threshold. Our predicted hand roughly doubles it: its contacting
+fingertips sit a few mm off. Flat across occlusion in every column. Script: `scripts/rho/analysis/contact_oracle_rel.py`.
