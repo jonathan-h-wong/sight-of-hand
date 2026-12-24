@@ -6,7 +6,7 @@
 #   key list), INIT_CKPT, ARCH (v5 default, or v2: the head INIT_CKPT is), STEPS (default 6000).
 set -ex -o pipefail
 W=/workspace; T=s3://xray-hands/train
-export SOURCES="dexycb|$T/b0_dexycb_s0_v1/encoded_box_hand_p15|$T/b0_dexycb_s0_v1/encoded_box_obj"
+export SOURCES="${SOURCES:-dexycb|$T/b0_dexycb_s0_v1/encoded_box_hand_p15|$T/b0_dexycb_s0_v1/encoded_box_obj}"
 EVAL_ONLY=1 EVAL_CKPTS= bash scripts/rho/jobs/train_rho.sh  # deps + encodings to $W/dexycb/{h,o}
 aws s3 cp --quiet $INIT_CKPT $W/init.pt
 aws s3 cp --quiet $VAL_KEYS $W/val_keys.txt
