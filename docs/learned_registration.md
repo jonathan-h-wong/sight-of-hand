@@ -790,3 +790,33 @@ not yet confirmed on the full set or with hand / contact metrics.
 cons4 beats HORT's object CD on 62% of frames. On the 309 frames the partial ghost eval covers: ghost obj CD 5.80 /
 mean 8.90 / F@10 0.89 vs cons4 5.92 / 9.32 / 0.87 vs HORT 7.80 / 8.91 / 0.67; ghost beats HORT on 65% of frames and
 ties it on mean CD.
+
+## Known object dimensions as a depth prior (lcd_v1, CPU, on the cons4 outputs)
+
+Idea (user): if the object's real dimensions are known (looked up, as an agent would for a named product), depth
+along the ray follows from size: rescaling the generated object about the camera centre keeps its projection and
+changes only its depth, so pick the scale at which its size matches the real one. No template shape, no pose.
+
+- Size measure: sorted PCA extents (0.5–99.5 percentile) of the object's surface points; the reference uses the same
+  measure on the YCB model (an axis-aligned box against a trimmed PCA box is biased by a constant 4.9%, so the
+  measure must match; with a product lookup this is a one-time calibration). Scale = ratio of the extent-vector norms.
+- Gate: use the size estimate only where it agrees with the learned depth within 5% (77% of frames), else keep the
+  learned depth. The generated shape's size is usually right (median 0.9% off) but sometimes far off (p90 10%:
+  occluded or wrong completions), so it cannot be used alone.
+
+Depth-ratio-equivalent error on the object centroid, cons4 frames: learned 1.08 median / 3.50 p90; size alone
+0.87 / 12.4; gated (5%) **0.75 / 3.29**.
+
+| row (493 frames) | obj CD median | obj CD mean | obj F@5 | obj F@10 | contact obj F@5 |
+|---|---|---|---|---|---|
+| cons4 (learned depth) | 5.86 | 9.45 | 0.474 | 0.855 | 0.494 |
+| size prior alone | 5.01 | 48.8 | 0.538 | 0.953 | 0.551 |
+| size prior, 3% gate | 4.94 | 8.99 | 0.557 | 0.939 | 0.675 |
+| **size prior, 5% gate** | **4.80** | 8.83 | **0.568** | **0.962** | **0.685** |
+| HORT | 7.54 | **8.57** | 0.360 | 0.688 | 0.365 |
+| ours at true depth (489 frames) | 3.59 | 5.63 | 0.76 | 1.00 | 0.85 |
+
+The gated row closes about half the remaining gap to true depth on the median frame and most of it on F@10, and
+contact F@5 jumps 0.49 -> 0.69. Caveats: the gate width was picked on these frames (3 values tried); the reference
+dims come from the YCB models rather than a real lookup; hand metrics are unchanged (the hand is not rescaled).
+Script: `scripts/rho/analysis/sizefit_v1.py` (first version; the like-for-like measure and gate are in this section).
