@@ -7,7 +7,7 @@
 #   out eval_<ds>_<mode>; unset = the oracle depth as before. RHO_HEAD (S3 rho_head.pt) for --obj-depth learned.
 #   bash scripts/runpod/b0_submit.sh JOB scripts/m3/jobs/eval_m3val.sh GPU 14400 150 ROW=... PAIR=... LORA_512_*=...
 set -ex
-W=/workspace; E=s3://xray-hands/work/m3/eval_m3val_v1
+W=/workspace; E=${EVAL_KEYS:-s3://xray-hands/work/m3/eval_m3val_v1}  # EVAL_KEYS: another keys_<ds>.txt prefix
 mkdir -p $W/lora
 for v in PAIR LORA_512_HAND LORA_512_OBJ; do aws s3 cp --quiet ${!v} $W/lora/$v.pt; done
 RH=""
