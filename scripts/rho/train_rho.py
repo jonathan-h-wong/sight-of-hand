@@ -30,7 +30,7 @@ import torch
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 from sight_of_hand.b0 import crop as C  # noqa: E402
-from sight_of_hand.pair.rho_head import build_head, nll, sweep_ce  # noqa: E402
+from sight_of_hand.pair.rho_head import gap_nll, build_head, nll, sweep_ce  # noqa: E402
 
 SS_NAME = "ss_enc_conv3d_16l8_fp16_64_view"
 
@@ -214,14 +214,47 @@ def v3_call(model, b, zh, zo, init=None, loops=6):
                  init=init, loops=loops, return_all=True)
 
 
+def gap_stats(o, thr):
+    """v6 per-batch: gap MAE, point contact counts (geometric posterior contact > 0.5 vs label < thr; hand points),
+    frame touch score (max hand-point contact) and the sweep-only estimate."""
+    v, lab, m = o["val"], o["lab"], o["gm"]
+    n = v.shape[1] // 2
+    vh, ch, th = v[:, :n], o["contact"][:, :n] > 0.5, lab[:, :n] < thr
+    return {"ae": ((m - lab).abs() * v).sum().item(), "nv": v.sum().item(),
+            "tp": (ch & th & vh).sum().item(), "fp": (ch & ~th & vh).sum().item(), "fn": (~ch & th & vh).sum().item(),
+            "touch": o["contact"][:, :n].masked_fill(~vh, 0).amax(1).cpu(),
+            "touch_pred": o["contact_pred"][:, :n].masked_fill(~vh, 0).amax(1).cpu(),
+            "min_lab": lab[:, :n].masked_fill(~vh, 1e3).amin(1).cpu(), "mu_s": o["mu_s"].cpu()}
+
+
+def gap_summary(gx, y):
+    S = lambda k: sum(g[k] for g in gx)  # noqa: E731
+    C = lambda k: torch.cat([g[k] for g in gx])  # noqa: E731
+    tp, fp, fn = S("tp"), S("fp"), S("fn")
+    out = {"gap_mae": S("ae") / max(S("nv"), 1), "contact_f1": 2 * tp / max(2 * tp + fp + fn, 1),
+           "sweep_med": float(((C("mu_s") - y).exp() - 1).abs().median() * 100)}
+    t, ml = C("touch"), C("min_lab")
+    touch, hover = t[ml < 0.5], t[ml > 2.0]  # true touch: some hand point within ~3 mm; hover: none within ~12 mm
+    if len(touch) and len(hover):
+        out["touch_auroc"] = float((touch[:, None] > hover[None]).float().mean()
+                                   + 0.5 * (touch[:, None] == hover[None]).float().mean())
+    return out
+
+
+
+
 @torch.no_grad()
 def evaluate(model, D, dev, y_ref, bs=32, loops=8):
     model.eval()
-    mus, lss, mu0s, per = [], [], [], []
+    mus, lss, mu0s, per, gx = [], [], [], [], []
     for s in range(0, len(D["y"]), bs):
         b = batch_of(D, torch.arange(s, min(s + bs, len(D["y"]))), dev)
         with torch.autocast(dev if isinstance(dev, str) else "cuda", torch.bfloat16):
-            if hasattr(model, "loop_block") or hasattr(model, "img_blk") or hasattr(model, "fine_cross"):
+            if hasattr(model, "gap_out"):
+                o = model(b["zh"].float(), b["zo"].float(), b["Rh"], b["Lh"], b["Ro"], b["Lo"],
+                          pts=tuple(b[k] for k in PTS), y=b["y"], return_all=True)
+                gx.append(gap_stats(o, model.thr))
+            elif hasattr(model, "loop_block") or hasattr(model, "img_blk") or hasattr(model, "fine_cross"):
                 o = v3_call(model, b, b["zh"].float(), b["zo"].float(), loops=loops)
                 per.append(torch.stack(o["mus"], 1).cpu())
             else:
@@ -241,7 +274,7 @@ def evaluate(model, D, dev, y_ref, bs=32, loops=8):
             "trainmed_med": float(em.median()), "calib68": float(((mu - y).abs() < ls.exp()).float().mean()),
             "nll": float(nll(mu, ls, y)), "coarse_med": float(pct(mu0 - y).median()),
             **({f"loop{t + 1}_med": float(pct(m - y).median()) for t, m in enumerate(torch.cat(per).unbind(1))}
-               if per else {})}, mu, ls
+               if per else {}), **(gap_summary(gx, y) if gx else {})}, mu, ls
 
 
 def parabola(logits, lr):
@@ -320,11 +353,15 @@ def main():
     ap.add_argument("--noise-max", type=float, default=0.3)
     ap.add_argument("--dim", type=int, default=256)
     ap.add_argument("--depth", type=int, default=4)
-    ap.add_argument("--arch", default="v1", choices=["v1", "v2", "v3", "v3b", "v4", "v5"],
+    ap.add_argument("--arch", default="v1", choices=["v1", "v2", "v3", "v3b", "v4", "v5", "v6"],
                     help="v2: plane-sweep cross-attention head; v3: looped refinement that also reads the crop images")
     ap.add_argument("--fine-k", type=int, default=33, help="v4: fine-sweep candidates")
     ap.add_argument("--fine-half", type=float, default=0.04, help="v4: first fine window half-width, halved each loop")
     ap.add_argument("--fine-sel", type=int, default=384, help="v4 / v5: contact-zone fine tokens kept per part")
+    ap.add_argument("--gap-pts", type=int, default=384, help="v6: surface points per part in the gap head")
+    ap.add_argument("--gap-cap", type=float, default=4.0, help="v6: gap clip, in 100 x hand-depth units")
+    ap.add_argument("--contact-thr", type=float, default=1.0, help="v6: contact threshold, same units")
+    ap.add_argument("--gap-w", type=float, default=1.0, help="v6: weight of the per-point gap NLL")
     ap.add_argument("--n-pts", type=int, default=4096, help="v5: decoded surface points kept per part")
     ap.add_argument("--points-cache", default="/workspace/pts_cache", help="v5: decoded-point cache directory")
     ap.add_argument("--decoder", default="/workspace/ss_dec.safetensors", help="v5: ss decoder weights (downloaded)")
@@ -389,7 +426,7 @@ def main():
             sv["tag"] = f"{nm}_s_val"
             vas[f"{nm}_s"] = sv
     arch_ev = a.arch if not a.eval_only else torch.load(a.eval_only, map_location="cpu", weights_only=False)["args"].get("arch")
-    if arch_ev == "v5":
+    if arch_ev in ("v5", "v6"):
         from sight_of_hand.pair.ss_decoder import SSDecoder
         dec = SSDecoder.load(a.decoder).to(dev)
         for D in trs + list(vas.values()):
@@ -454,6 +491,13 @@ def main():
                     c = b["y"] + (torch.rand_like(b["y"]) * 2 - 1) * 0.8 * a.sweep_half
                 o = model(zh, zo, b["Rh"], b["Lh"], b["Ro"], b["Lo"], center=c, return_all=True)
                 mu, ls = o["mu"], o["ls"]
+            elif a.arch == "v6":
+                init = None
+                if torch.rand(()) < a.center_gt_p:
+                    init = b["y"] + (torch.rand_like(b["y"]) * 2 - 1) * 0.8 * a.sweep_half
+                o = model(zh, zo, b["Rh"], b["Lh"], b["Ro"], b["Lo"], pts=tuple(b[k] for k in PTS), init=init,
+                          y=b["y"], return_all=True)
+                mu, ls = o["mu"], o["ls"]
             elif a.arch in ("v3b", "v4", "v5"):
                 init = None
                 if torch.rand(()) < a.center_gt_p:
@@ -474,6 +518,10 @@ def main():
             ce = sweep_ce(o["logits"], o["lr"], b["y"])
             loss = (nll(o["mu0"], o["ls0"], b["y"]) + ce + nll(mu, ls, b["y"]) if step > a.warmup
                     else ((o["mu0"] - b["y"]) ** 2).mean() * 100 + ce)
+        elif a.arch == "v6":
+            c0 = nll(o["mu0"], o["ls0"], b["y"]) if step > a.warmup else ((o["mu0"] - b["y"]) ** 2).mean() * 100
+            loss = (c0 + sweep_ce(o["logits"], o["lr"], b["y"]) + nll(o["mu_s"], o["ls_s"], b["y"])
+                    + sweep_ce(o["lg"], o["lr"], b["y"]) + nll(mu, ls, b["y"]) + a.gap_w * gap_nll(o))
         elif a.arch in ("v3b", "v4", "v5"):
             L = o["loops"]
             T = len(L)

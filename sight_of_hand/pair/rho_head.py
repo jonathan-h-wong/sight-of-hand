@@ -257,6 +257,10 @@ def sweep_ce(logits, lr, y):
 
 def build_head(args):
     """Construct the head a checkpoint's args describe (v1 when no arch is recorded)."""
+    if args.get("arch") == "v6":
+        return RhoHeadV6(dim=args["dim"], depth_self=args["depth_self"], depth_joint=args["depth_joint"],
+                         depth_cross=args["depth_cross"], K=args["sweep_k"], half=args["sweep_half"],
+                         n_pt=args.get("gap_pts", 384), cap=args.get("gap_cap", 4.0), thr=args.get("contact_thr", 1.0))
     if args.get("arch") == "v5":
         return RhoHeadV5(dim=args["dim"], depth_self=args["depth_self"], depth_joint=args["depth_joint"],
                          depth_cross=args["depth_cross"], K=args["sweep_k"], half=args["sweep_half"],
@@ -810,3 +814,119 @@ class RhoHeadV5(RhoHeadV2):
             return {"mu": outs[-1]["mu"], "ls": outs[-1]["ls"], "mu0": mu0, "ls0": ls0, "loops": outs,
                     "mus": [o["mu"] for o in outs]}
         return outs[-1]["mu"], outs[-1]["ls"]
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# v6: gap head. v2's backbone and sweep, plus a per-point gap prediction on the decoded surface points: for each hand
+# surface point its distance to the object's surface, and for each object point its distance to the hand's, as a mean
+# and an uncertainty. The points see only content (latent, normal, ray direction, their coarse token) and each other
+# (joint attention over both parts, no relative 3D position), so the gaps are inferred, not read off a placement.
+# Registration as likelihood: at every sweep candidate rho_k the actual gaps of the decoded shapes placed at rho_k are
+# computed (no gradient) and scored under the predicted gaps; the tempered log-likelihood is added to the sweep logits
+# and the posterior over candidates gives (mu, sigma) as before. Contact per point = P(gap < thr) under that posterior
+# (geometric), or from the predicted gap alone. Units: gap x 100 / hand depth (1.0 ~ 6 mm at 0.6 m), clipped at cap.
+# ---------------------------------------------------------------------------------------------------------------
+
+class RhoHeadV6(RhoHeadV2):
+    def __init__(self, dim=256, heads=8, depth_self=2, depth_joint=2, depth_cross=2, K=31, half=0.15, n_freq=6,
+                 n_pt=384, n_ref=2048, depth_gap=2, cap=4.0, scale=100.0, thr=1.0):
+        super().__init__(dim=dim, heads=heads, depth_self=depth_self, depth_joint=depth_joint, depth_cross=depth_cross,
+                         K=K, half=half, n_freq=n_freq)
+        self.n_pt, self.n_ref, self.cap, self.scale, self.thr = n_pt, n_ref, cap, scale, thr
+        # same names and shapes as v5's point machinery, so a v5 checkpoint warm-starts them
+        self.pts_in = nn.Sequential(nn.Linear(LAT_CH + 3 + GEO_CH * (2 * n_freq + 1), dim), nn.GELU(),
+                                    nn.Linear(dim, dim))
+        self.fine_ctx = nn.Sequential(nn.LayerNorm(dim), nn.Linear(dim, dim))
+        self.fine_part = nn.Parameter(torch.zeros(2, dim))
+        nn.init.trunc_normal_(self.fine_part, std=0.02)
+        layer = nn.TransformerEncoderLayer(dim, heads, 4 * dim, dropout=0.0, activation="gelu", batch_first=True,
+                                           norm_first=True)
+        self.gap_tf = nn.TransformerEncoder(layer, depth_gap, enable_nested_tensor=False)
+        self.gap_out = nn.Sequential(nn.LayerNorm(dim), nn.Linear(dim, dim), nn.GELU(), nn.Linear(dim, 2))
+        nn.init.zeros_(self.gap_out[-1].weight)
+        nn.init.zeros_(self.gap_out[-1].bias)
+        self.lik_w = nn.Parameter(torch.tensor(0.0))  # temperature of the gap likelihood
+        self.gap_sig = nn.Parameter(torch.zeros(()))
+
+    point_feats = RhoHeadV5.point_feats
+
+    @torch.no_grad()
+    def gaps(self, ph, vh, po, vo, lr, rh, rvh, ro, rvo, chunk=4):
+        """Actual gaps at candidates lr (B, K): hand points ph (B, n, 3) to the object reference surface ro * rho, and
+        object points po * rho to the hand reference rh; in units of scale / hand depth, clipped at cap. -> (B, K, 2n)."""
+        out = []
+        for s in range(0, lr.shape[1], chunk):
+            r = lr[:, s:s + chunk].exp()[..., None, None]  # (B, k, 1, 1)
+            dh = torch.cdist(ph[:, None].expand(-1, r.shape[1], -1, -1).contiguous(), ro[:, None] * r)
+            dh = dh.masked_fill(~rvo[:, None, None], 1e3).amin(-1)
+            do = torch.cdist(po[:, None] * r, rh[:, None].expand(-1, r.shape[1], -1, -1).contiguous())
+            do = do.masked_fill(~rvh[:, None, None], 1e3).amin(-1)
+            out.append(torch.cat([dh, do], -1))
+        return (torch.cat(out, 1) * self.scale).clamp(max=self.cap)
+
+    def forward(self, z_h, z_o, R_h, L_h, R_o, L_o, pts=None, init=None, y=None, return_all=False, img=None, **_):
+        B = z_h.shape[0]
+        toks, pos = [], []
+        for i, (z, R, L) in enumerate(((z_h, R_h, L_h), (z_o, R_o, L_o))):
+            geo = geometry(R.float(), L.float(), R_h.float()).to(z.dtype)
+            t = self.stems[i](torch.cat([z, geo], 1))
+            gp = F.avg_pool3d(geo.float(), 2).flatten(2).transpose(1, 2)
+            t = t + self.geo_proj(fourier(gp, self.n_freq)).to(t.dtype) + self.part[i].to(t.dtype)
+            toks.append(self.self_tf(t))
+            pos.append(token_positions(R.float(), L.float(), R_h.float()))
+        n = toks[0].shape[1]
+        x = self.joint_tf(torch.cat([self.cls.expand(B, -1, -1).to(toks[0].dtype)] + toks, 1))
+        y0 = self.out(self.norm(x[:, 0])).float()
+        mu0, ls0 = y0[:, 0], y0[:, 1].clamp(-7.0, 1.0)
+        xh, xo = x[:, 1:1 + n], x[:, 1 + n:]
+        c = (mu0.detach() if init is None else init).float()
+        lr = c[:, None] + self.offsets(z_h.device)[None]
+        ang_h = self.rope.angles(pos[0])
+        ang_o = self.rope.angles(pos[1][:, None] * lr.exp()[..., None, None])
+        xc = xh
+        for blk in self.cross:
+            if self.training and torch.is_grad_enabled():
+                xc = torch.utils.checkpoint.checkpoint(blk, xc, xo, ang_h, ang_o, use_reentrant=False)
+            else:
+                xc = blk(xc, xo, ang_h, ang_o)
+        logits = self.score(xc.mean(-2)).squeeze(-1).float()
+        p = logits.softmax(-1)
+        mu_s = (p * lr).sum(-1)
+        ls_s = (0.5 * ((p * (lr - mu_s[:, None]) ** 2).sum(-1) + 1e-6).log() + self.sig_scale).clamp(-7.0, 1.0)
+        # gap head on the decoded surface points (they are stored valid-first in random order: a prefix is a sample)
+        ih, nh, vh, io, no, vo = pts
+        m = self.n_pt
+        fh, ph = self.point_feats(z_h, ih[:, :m], nh[:, :m], R_h, L_h, R_h, xh, 0)
+        fo, po = self.point_feats(z_o, io[:, :m], no[:, :m], R_o, L_o, R_h, xo, 1)
+        with torch.no_grad():
+            rh, _ = point_positions(ih[:, :self.n_ref], R_h.float(), L_h.float(), R_h.float())
+            ro, _ = point_positions(io[:, :self.n_ref], R_o.float(), L_o.float(), R_h.float())
+        val = torch.cat([vh[:, :m], vo[:, :m]], 1)
+        g = self.gap_tf(torch.cat([fh, fo], 1), src_key_padding_mask=~val)
+        go = self.gap_out(g).float()
+        gm = self.cap * torch.sigmoid(go[..., 0] - 1.0)  # predicted gap (init ~ 0.27 cap)
+        gs = (go[..., 1] + 0.7).clamp(-4.0, 2.0).exp()  # its sd (init 2.0: untrained gaps barely move the sweep)
+        d = self.gaps(ph, vh[:, :m], po, vo[:, :m], lr, rh, vh[:, :self.n_ref], ro, vo[:, :self.n_ref])  # (B, K, 2m)
+        w = val.float()[:, None]
+        ll = -(0.5 * ((d - gm[:, None]) / gs[:, None]) ** 2 * w).sum(-1) / w.sum(-1).clamp(min=1)  # (B, K)
+        lg = logits + self.lik_w.exp() * ll
+        q = lg.softmax(-1)
+        mu = (q * lr).sum(-1)
+        ls = (0.5 * ((q * (lr - mu[:, None]) ** 2).sum(-1) + 1e-6).log() + self.gap_sig).clamp(-7.0, 1.0)
+        if not return_all:
+            return mu, ls
+        o = {"mu": mu, "ls": ls, "mu0": mu0, "ls0": ls0, "logits": logits, "lr": lr, "mu_s": mu_s, "ls_s": ls_s,
+             "lg": lg, "gm": gm, "gs": gs, "val": val,
+             "contact": (q[..., None] * (d < self.thr).float()).sum(1),  # P(gap < thr) under the depth posterior
+             "contact_pred": torch.distributions.Normal(gm, gs).cdf(torch.full_like(gm, self.thr))}
+        if y is not None:
+            o["lab"] = self.gaps(ph, vh[:, :m], po, vo[:, :m], y.float()[:, None], rh, vh[:, :self.n_ref], ro,
+                                 vo[:, :self.n_ref])[:, 0]
+        return o
+
+
+def gap_nll(o):
+    """Gaussian NLL of the true-rho gaps under the predicted (gm, gs), over valid points."""
+    w = o["val"].float()
+    t = 0.5 * ((o["lab"] - o["gm"]) / o["gs"]) ** 2 + o["gs"].log()
+    return (t * w).sum() / w.sum().clamp(min=1)
