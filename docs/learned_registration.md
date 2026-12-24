@@ -885,3 +885,28 @@ Reference = the scale that puts the object at its GT offset from the predicted w
 With the true hand pose and contacts the object lands within 0.37% (2–3 mm along the ray); what is left is the
 generated object's shape and the 5 mm contact threshold. Our predicted hand roughly doubles it: its contacting
 fingertips sit a few mm off. Flat across occlusion in every column. Script: `scripts/rho/analysis/contact_oracle_rel.py`.
+
+## v6: gap head (design B) — registration read out of predicted contact
+
+Motivation: the contact oracle above (0.70 median with a perfect binary contact map, 0.37 with the GT hand), and the
+fact that the v2 head already separates touch from hover (AUROC 0.77) without being trained to. v6 makes contact an
+explicit, supervised output and derives the depth ratio from it.
+
+- Backbone and coarse sweep: v2 exactly (warm start from `rho_m3_v5s`; its sweep output is checked equal on CPU).
+- Points: the decoded surface points v5 already uses (`rho_points_v1` cache), 384 per part, embedded as in v5
+  (latent at the point, normal, ray geometry in the hand frame, its coarse token; v5's weights carried over).
+- Gap head: 2 joint self-attention layers over both parts' points with no relative 3D position (content and ray
+  direction only, so a point can see that it overlaps the other part in the image but not how far apart they are),
+  then per point a predicted gap to the other part's surface (mean in [0, cap] and an sd). Units: 100 x gap / hand
+  depth (1.0 ~ 6 mm at 0.6 m), clipped at 4.
+- Readout: at each of the 31 sweep candidates the actual gaps of the decoded shapes placed at that ratio are computed
+  (no gradient; hand points to the nearest of 2,048 object surface points and back) and scored under the predicted
+  gaps (Gaussian log-likelihood, mean over points, learned temperature). Added to the sweep logits, softmax ->
+  posterior over the ratio -> (mu, sigma) as in v2. Untrained gaps start with sd 2.0 so they barely move the sweep.
+- Contact out: per point P(gap < 1.0) under the depth posterior (sum over candidates of posterior x actual contact),
+  and from the predicted gap alone; frame touch score = max over hand points.
+- Loss: v2's (coarse NLL + sweep CE + NLL) + the same CE + NLL on the gap posterior + Gaussian NLL of the true-ratio
+  gaps (labels from the shapes the head sees, placed at the true ratio; noisy on generated shapes, still signal).
+- Eval adds: gap MAE, point contact F1, touch/hover AUROC from the touch score, and the sweep-only error for an
+  in-run comparison with v2.
+- 8.9M parameters. `scripts/rho/jobs/launch_v6.sh`: v5s's data mix, 20k steps, one RTX 6000 Ada (~2.5 h).
