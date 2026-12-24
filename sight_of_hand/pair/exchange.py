@@ -252,22 +252,65 @@ class EstimateIn(nn.Module):
         return self.net(est.flatten(2).transpose(1, 2).to(self.net[0].weight.dtype))
 
 
-def install_estimate(model):
+def install_estimate(model, ghost=False):
     """Add model.pair_estimate (EstimateIn) and a forward hook on the input layer that adds the estimate set by
-    set_estimate (None: nothing added). Idempotent."""
+    set_estimate (None: nothing added). ghost=True also adds model.pair_ghost: a zero-initialised input for a packed
+    64^3 soft occupancy (pack_occ of ghost_volume), set by set_ghost. Idempotent."""
+    dev = next(model.parameters()).device
+    if ghost and not hasattr(model, "pair_ghost"):
+        model.pair_ghost = EstimateIn(64, model.model_channels).to(dev)
+        model._ghost = None
     if hasattr(model, "pair_estimate"):
         return
-    dev = next(model.parameters()).device
     model.pair_estimate = EstimateIn(model.in_channels, model.model_channels).to(dev)
     model._est = None
 
     def hook(module, args, out):
-        e = model._est
-        if e is None:
-            return out
-        return out + model.pair_estimate(_rep(e, out.shape[0]).to(out.device)).to(out.dtype)
+        e, g = model._est, getattr(model, "_ghost", None)
+        if e is not None:
+            out = out + model.pair_estimate(_rep(e, out.shape[0]).to(out.device)).to(out.dtype)
+        if g is not None and hasattr(model, "pair_ghost"):
+            out = out + model.pair_ghost(_rep(g, out.shape[0]).to(out.device)).to(out.dtype)
+        return out
 
     model.input_layer.register_forward_hook(hook)
+
+
+def set_ghost(model, g):
+    model._ghost = g
+
+
+def rescale_occ(occ, s, L):
+    """occ (P,D,D,D) occupancy in a crop's grid; the same points seen from the crop placed at depth r / s (s = r_true /
+    r_used): normalized crop coordinates q -> s q, a scaling about the camera centre (nearest neighbour)."""
+    P, D = occ.shape[0], occ.shape[-1]
+    g = cell_centres(D, device=occ.device).view(1, D, D, D, 3).expand(P, -1, -1, -1, -1)
+    s5, L5 = s.view(P, 1, 1, 1).float(), L.view(P, 1, 1, 1).float()
+    src = torch.stack([g[..., 0] / s5, g[..., 1] / s5, (1.0 - (1.0 - g[..., 2] * L5) / s5) / L5], -1)
+    grid = torch.stack([src[..., 2], src[..., 1], src[..., 0]], -1) * 2.0  # grid_sample (x, y, z) = (k, j, i)
+    return F.grid_sample(occ[:, None].float(), grid, mode="nearest", padding_mode="zeros", align_corners=False)[:, 0]
+
+
+def ghost_volume(occ, L, sigma, n=9):
+    """The depth-blurred ('ghost') occupancy of a part placed at an uncertain depth: the mean over log-depth errors
+    delta ~ N(0, sigma) (n points over +-2 sigma) of occ seen from a crop at r e^delta. occ (P,D,D,D), L (P,) ->
+    (P,D,D,D) in [0, 1]. sigma <= 0: occ unchanged (as float)."""
+    if sigma <= 0:
+        return occ.float()
+    d = torch.linspace(-2.0, 2.0, n, device=occ.device) * sigma
+    w = torch.exp(-0.5 * (d / sigma) ** 2)
+    w = w / w.sum()
+    out = torch.zeros(occ.shape, device=occ.device)
+    for dj, wj in zip(d, w):
+        out = out + wj * rescale_occ(occ, torch.full((occ.shape[0],), float(torch.exp(dj)), device=occ.device), L)
+    return out
+
+
+def pack_occ(p, f=4):
+    """(B, D, D, D) -> (B, f^3, D/f, D/f, D/f): each 16^3 token cell gets its f^3 sub-voxels as channels."""
+    B, D = p.shape[0], p.shape[-1]
+    n = D // f
+    return p.reshape(B, n, f, n, f, n, f).permute(0, 2, 4, 6, 1, 3, 5).reshape(B, f ** 3, n, n, n)
 
 
 def set_estimate(model, est):

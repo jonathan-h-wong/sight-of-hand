@@ -84,6 +84,18 @@ def jitter_batch(a, x_0, pr, eps):
     return x_0, pr
 
 
+@torch.no_grad()
+def ghost_input(a, x_est, pr):
+    """--ghost-sigma: each part's estimate decoded to 64^3 occupancy (the ss decoder); the object's blurred over
+    log-depth errors N(0, ghost_sigma) about its crop (exchange.ghost_volume), the hand's kept sharp; packed to
+    (B, 64, 16^3) for model.pair_ghost. The target sits at the true placement inside the crop (jitter_batch), so the
+    network learns where in the blur the object is."""
+    occ = (a._ss_dec(x_est.float()) > 0)[:, 0]
+    g = occ.float()
+    g[1::2] = X.ghost_volume(occ[1::2], pr["L"][1::2].to(occ.device), a.ghost_sigma)
+    return X.pack_occ(g)
+
+
 def rescale_occ(occ, s, L):
     """occ (P,D,D,D) occupancy in a crop's grid (index i,j,k <-> grid axes 0,1,2); the same points seen from the crop
     placed at depth r / s (s = r_true / r_used): normalized crop coordinates q -> s q, a scaling about the camera centre.
@@ -305,6 +317,8 @@ def install_losses(trainer_cls, a, model_raw):
             x_est = (1 - tau.view(-1, 1, 1, 1, 1)) * x_est.float() + tau.view(-1, 1, 1, 1, 1) * torch.randn_like(
                 x_est.float())
             X.set_estimate(model_raw, x_est)
+            if a.ghost_sigma > 0:
+                X.set_ghost(model_raw, ghost_input(a, x_est, pr))
         t = self.sample_t(P).to(dev).float().repeat_interleave(2)
         noise = torch.randn_like(x_0)
         x_t = self.diffuse(x_0, t, noise=noise)
@@ -363,6 +377,8 @@ def held_out(trainer, a, model_raw, val_ds, ts=(0.2, 0.5, 0.8), n=64):
         c = trainer._pair_encode(cond, batch)
         if a.estimate:
             X.set_estimate(model_raw, x0.float())
+            if a.ghost_sigma > 0:
+                X.set_ghost(model_raw, ghost_input(a, x0.float(), pr))
         if a._ss_dec is not None:  # val pairs at a fixed depth error (seeded), as training sees them
             eps = jitter_eps(x0.shape[0] // 2, a, generator=g).cuda()
             x0, pr = jitter_batch(a, x0, pr, eps)
@@ -384,6 +400,7 @@ def held_out(trainer, a, model_raw, val_ds, ts=(0.2, 0.5, 0.8), n=64):
     model_raw.train()
     X.set_exchange(model_raw, None, None, None, enabled=not a.no_exchange)
     X.set_estimate(model_raw, None)
+    X.set_ghost(model_raw, None)
     return {k: float(torch.cat(v).mean()) for k, v in out.items()}
 
 
@@ -438,6 +455,8 @@ def main():
     ap.add_argument("--estimate", action="store_true", help="stage 1.2 (grounding): condition each part on its "
                     "first-pass latent (training: the stored latent from its own crop, flow-noised to U(0, --est-noise))")
     ap.add_argument("--est-noise", type=float, default=0.3)
+    ap.add_argument("--ghost-sigma", type=float, default=0.0, help="with --estimate: also the depth-blurred ('ghost') "
+                    "occupancy of the object's estimate, sd of log depth (needs the ss decoder: --rho-jitter)")
     ap.add_argument("--bridge-window", type=int, default=0, help="cross-attention bridge over w^3 partner cells at "
                     "every exchange block (0: point read only)")
     ap.add_argument("--bridge-dim", type=int, default=128)
@@ -524,7 +543,7 @@ def main():
     xb = X.install(model, every=a.every, rank=a.xrank, window=a.bridge_window, attn_dim=a.bridge_dim,
                    attn_heads=a.bridge_heads)
     if a.estimate:
-        X.install_estimate(model)
+        X.install_estimate(model, ghost=a.ghost_sigma > 0)
     print(f"slots: hand {nh} tensors from {a.init_hand_lora or 'scratch'}, obj {no} from {a.init_obj_lora or 'scratch'}; "
           f"exchange blocks {xb}",
           flush=True)
@@ -532,7 +551,7 @@ def main():
         sd = torch.load(a.init_pair, map_location="cuda")
         own = {k for k, p in model.named_parameters() if trainable(k)}
         miss = own - set(sd)
-        new_bridge = {k for k in miss if ".attn." in k or "pair_estimate" in k}  # new zero-init modules (bridge, estimate)
+        new_bridge = {k for k in miss if ".attn." in k or "pair_estimate" in k or "pair_ghost" in k}  # new zero-init modules (bridge, estimate)
         if miss - new_bridge:
             raise KeyError(f"--init-pair lacks {len(miss - new_bridge)} trainable tensors, e.g. "
                            f"{sorted(miss - new_bridge)[:5]}")

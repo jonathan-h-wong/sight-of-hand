@@ -249,6 +249,8 @@ def main():
     ap.add_argument("--xrank", type=int, default=128)
     ap.add_argument("--first-k", type=int, default=1, help="consensus first pass (--obj-depth learned): K stage 1 "
                     "samples per part, 50%% voxel vote, re-encoded (stage 1 encoder) as the head's and stage 1.2's input")
+    ap.add_argument("--ghost-sigma", type=float, default=0.0, help="stage 1.2 checkpoint trained with --ghost-sigma: "
+                    "also give it the first pass's object occupancy blurred over this log-depth sd about its crop")
     ap.add_argument("--pair-refine", help="stage 1.2 (grounding) checkpoint (train_pair --estimate): the exchange pass "
                     "uses these LoRAs, conditioned on the first pass's latents; --pair is the first pass")
     ap.add_argument("--bridge-window", type=int, default=0, help="the pair checkpoint's cross-attention bridge window")
@@ -329,7 +331,7 @@ def main():
         print("pair at init: C1 hand + C1-box object slots, exchange zero", flush=True)
     sd_first = sd_refine = None
     if a.pair_refine:
-        X.install_estimate(fm)
+        X.install_estimate(fm, ghost=a.ghost_sigma > 0)
         own = {k for k in fm.state_dict() if "lora_A" in k or "lora_B" in k or "pair_" in k}
         sd_refine = {k: v.cuda() for k, v in torch.load(a.pair_refine, map_location="cuda").items() if k in own}
         if own - set(sd_refine):
@@ -525,6 +527,13 @@ def main():
                     raise SystemExit("--pair-refine needs the first pass (--obj-depth learned)")
                 fm.load_state_dict(sd_refine, strict=False)
                 X.set_estimate(fm, xl.to(next(fm.parameters()).dtype))
+                if a.ghost_sigma > 0:  # the first pass's occupancy; the object's blurred about its (learned) crop depth
+                    with torch.no_grad():
+                        oc_ = (dec(xl.to(ddt)) > 0)[:, 0]
+                        gh_ = oc_.float()
+                        gh_[1:2] = X.ghost_volume(oc_[1:2], torch.tensor([float(geos["obj"]["L_n"])], device="cuda"),
+                                                  a.ghost_sigma)
+                    X.set_ghost(fm, X.pack_occ(gh_).to(next(fm.parameters()).dtype))
             torch.cuda.synchronize()
             tsec = time.time()
             for t, tp in steps:
@@ -548,6 +557,8 @@ def main():
                     v = fm(x.to(fdt), torch.full((2 * nS,), 1000 * t, device="cuda"), posK).float()
                 x = x - (t - tp) * v
             X.set_estimate(fm, None)
+            if a.ghost_sigma > 0:
+                X.set_ghost(fm, None)
             torch.cuda.synchronize()
             t_s1 = time.time() - tsec
             occ = (dec(x.to(ddt)) > 0)
