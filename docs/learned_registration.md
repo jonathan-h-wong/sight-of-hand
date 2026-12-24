@@ -773,3 +773,20 @@ same 310 frames.
 ghost vs cons4: median per-frame CD difference -0.01 mm, mean -0.41 mm, better on 52% of frames. The gain is in the
 tail (mean CD, F@10 +3 points) rather than the median frame: the ghost cuts some of cons4's large misses. Modest, and
 not yet confirmed on the full set or with hand / contact metrics.
+
+## Learned-depth rows vs HORT / HOISDF (lcd_v1, same scorer, common frames)
+
+489 frames (all rows; s0 DexYCB model):
+
+| row | hand MPJPE | obj CD median | obj CD mean | obj F@5 | obj F@10 | contact F@5 |
+|---|---|---|---|---|---|---|
+| ours, true depth | 8.28 | 3.59 | 5.63 | 0.76 | 1.00 | 0.85 |
+| rhojit4 (v2 depth) | 7.51 | 6.96 | 9.64 | 0.40 | 0.77 | 0.44 |
+| ground5 | 7.77 | 6.08 | 9.08 | 0.46 | 0.82 | 0.49 |
+| **cons4** | **7.12** | **5.83** | 9.43 | **0.48** | **0.86** | **0.49** |
+| HORT | 7.93 | 7.54 | **8.58** | 0.36 | 0.69 | 0.37 |
+| HOISDF | 8.10 | 9.52 | 11.90 | 0.29 | 0.57 | 0.24 |
+
+cons4 beats HORT's object CD on 62% of frames. On the 309 frames the partial ghost eval covers: ghost obj CD 5.80 /
+mean 8.90 / F@10 0.89 vs cons4 5.92 / 9.32 / 0.87 vs HORT 7.80 / 8.91 / 0.67; ghost beats HORT on 65% of frames and
+ties it on mean CD.
