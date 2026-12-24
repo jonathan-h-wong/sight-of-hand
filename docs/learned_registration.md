@@ -936,3 +936,19 @@ metric (8k; the last step is within noise), against v5s (its fine stage) and v6'
 - Touch/hover AUROC from the posterior contact is 0.97–0.996, but it is computed against labels from the same decoded
   shapes the readout places, so it mostly says the depth is close; it is not comparable to v2s's 0.77 (GT meshes).
 - Conclusion: contact as an explicit, calibrated output is a usable by-product; it does not close the depth gap.
+
+### v6 contact, measured (generated DexYCB val, 2,336 pairs; artifact "v6 contact: metrics and figures")
+
+Labels = the generated shapes placed at the true depth, points within 1.0 unit (~6 mm). Hand points:
+
+| | v6 posterior contact | predicted gaps alone | no gap head (placed at sweep depth) |
+|---|---|---|---|
+| F1 at 0.5 / best threshold | 0.65 / 0.66 | 0.10 / 0.43 | 0.65 |
+| point AUROC | 0.97 | 0.91 | 0.82 (binary) |
+| touch vs hover AUROC | 0.99 | 0.98 | 0.96 (binary) |
+| F1, depth error < 1% / 1–3% / > 3% | 0.84 / 0.51 / 0.25 | 0.51 / 0.39 / 0.25 | 0.86 / 0.51 / 0.24 |
+
+Contact accuracy is set by depth accuracy (1% of hand depth is the contact threshold), and v6's hard contact calls are
+the same as placing the shapes at the sweep depth and measuring. The gap head's own prediction is informative without
+any placement (AUROC 0.91) but diffuse (it finds the contact region, not the points), which is why it does not sharpen
+the depth. Scripts: `scripts/rho/analysis/v6_contact_eval.py`, `v6_contact_figs.py`; figures in `docs/v6_contact_figs/`.

@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Contact from the v6 gap head</title>
+<meta name="claude:search" content="Figure page evaluating a learned per-point hand-object contact predictor: metrics tables and point-cloud renders comparing ground truth, posterior contact, predicted gaps alone, and contact from depth placement only.">
+<link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@700&family=Inter:wght@400;600&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#fff,#0b0b0b);--ink:light-dark(#0b0b0b,#f2f2f2);--mute:light-dark(#555,#a8a8a8);--field:light-dark(#b8f5d0,#123b28)}
+*{box-sizing:border-box;min-width:0}body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 Inter,system-ui,sans-serif;overflow-x:clip}
+.band{padding-block:clamp(24px,4vw,48px);padding-inline:max(5vw,16px)}.wrap{max-width:1240px;margin:0 auto}
+.field{background:var(--field)}
+h1,h2{font-family:"Space Grotesk",Inter,sans-serif;line-height:1.05;margin:0 0 .4em}h1{font-size:clamp(30px,4.4vw,48px)}h2{font-size:clamp(22px,2.6vw,30px);margin-top:1.2em}
+p,ul{max-width:72ch}li{margin:.3em 0}.note{color:var(--mute);font-size:14px}
+figure{margin:16px 0 28px}figure img{width:100%;height:auto;display:block;background:#fff;border-radius:4px}
+figcaption{color:var(--mute);font-size:14px;margin-top:6px;max-width:80ch}
+table{border-collapse:collapse;margin:12px 0 20px;font-size:15px}th,td{padding:6px 12px;text-align:right;border-bottom:1px solid light-dark(#ddd,#333)}th:first-child,td:first-child{text-align:left}thead th{font-weight:600}
+</style></head><body>
+<section class="band"><div class="wrap">
+<h1>v6 contact: good where depth is good, and the gap head adds little on top</h1>
+<p>Generated DexYCB validation pairs (2,336; 1,206 touching, 862 hovering), the v6 gap head at its last step. Points are the decoded surface points the head sees (384 per part). <b>Ground truth</b> places the generated shapes at the true depth and marks points within about 6 mm of the other part (1% of hand depth). The three estimates:</p>
+<ul>
+<li><b>v6 contact</b>: probability of contact averaged over v6's depth posterior, its intended output.</li>
+<li><b>Predicted gaps alone</b>: the gap head's own prediction, with no placement at all.</li>
+<li><b>No gap head</b>: place the shapes at the sweep's depth (what v2 alone gives) and measure.</li>
+</ul>
+</div></section>
+<section class="band field"><div class="wrap">
+<h2>Metrics</h2>
+<table><thead><tr><th>Hand points</th><th>v6 contact</th><th>Predicted gaps alone</th><th>No gap head</th></tr></thead><tbody>
+<tr><td>Contact F1 (threshold 0.5)</td><td>0.65</td><td>0.10</td><td>0.65</td></tr>
+<tr><td>Contact F1 (best threshold)</td><td>0.66</td><td>0.43</td><td>0.65</td></tr>
+<tr><td>Point AUROC</td><td>0.97</td><td>0.91</td><td>0.82*</td></tr>
+<tr><td>Touch vs hover AUROC (frame)</td><td>0.99</td><td>0.98</td><td>0.96*</td></tr>
+<tr><td>Object points: F1 / AUROC</td><td>0.69 / 0.98</td><td>0.13 / 0.93</td><td>0.69 / 0.86*</td></tr>
+</tbody></table>
+<p class="note">* binary output, so AUROC is understated for this column; F1 is the fair comparison.</p>
+<table><thead><tr><th>Hand contact F1 by depth error</th><th>Frames</th><th>v6 contact</th><th>Predicted gaps alone</th><th>No gap head</th></tr></thead><tbody>
+<tr><td>Depth error under 1%</td><td>985</td><td>0.84</td><td>0.51</td><td>0.86</td></tr>
+<tr><td>1–3%</td><td>841</td><td>0.51</td><td>0.39</td><td>0.51</td></tr>
+<tr><td>Over 3%</td><td>510</td><td>0.25</td><td>0.25</td><td>0.24</td></tr>
+</tbody></table>
+<ul>
+<li><b>Contact quality is set by depth.</b> Under 1% depth error, contact F1 is 0.84; at 1–3% it halves. 1% of hand depth is about the contact threshold itself, so a depth error of that size moves points across it.</li>
+<li><b>The gap head's contacts are no better than placing the shapes and measuring</b> (0.65 vs 0.65 F1). The posterior's soft probabilities rank better (AUROC 0.97), but the hard calls are the same.</li>
+<li><b>Predicted gaps alone do carry information</b> (AUROC 0.91 per point, 0.98 touch vs hover) without any depth, but they are blurry: they find the contact region, not the exact points (best F1 0.43). That is why they barely sharpen the depth readout.</li>
+<li>Caveat: ground truth here is the generated shapes at true depth, not the real meshes, so these numbers measure consistency with the model's own shapes, not real-world contact.</li>
+</ul>
+</div></section>
+<section class="band"><div class="wrap">
+<h2>Typical frames</h2>
+<figure><img src="contact_typical.jpg" alt="Three touching frames at the 50th, 75th and 90th percentile of contact F1, each shown from the camera and from the side in four columns: ground truth, v6 contact, predicted gaps alone, and placement at sweep depth. v6 contact and placement look nearly identical; predicted gaps show a diffuse pink region around the true contact."><figcaption>Touching frames at the 50th / 75th / 90th percentile of v6 contact F1. Columns 2 and 4 are nearly identical; column 3 lights up the right region, diffusely.</figcaption></figure>
+<h2>Weak frames</h2>
+<figure><img src="contact_weak.jpg" alt="Two touching frames at the 10th and 25th percentile of contact F1, with depth errors around 2.5%. Predicted contact is shifted relative to ground truth, and some false contact appears on the far side of the object."><figcaption>10th / 25th percentile. Both have about 2.5% depth error: contact slides to the wrong fingers and appears where the object passes behind the hand.</figcaption></figure>
+<h2>A hover frame</h2>
+<figure><img src="contact_hover.jpg" alt="A hover frame where no hand point is near the object; all four columns show little or no red."><figcaption>No hand point within about 12 mm at true depth; all estimates correctly show little contact.</figcaption></figure>
+</div></section>
+</body></html>
