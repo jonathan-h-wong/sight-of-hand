@@ -740,3 +740,18 @@ First pass = 4 seeds, 50% voxel vote, re-encoded; then the ground5 stage 1.2 pas
 A small further gain on the median frame and on F@10 (+4 points), hand MPJPE -0.66 mm; the mean CD is slightly worse
 (a few frames regress), and cons4 beats ground5 on 52% of frames. Consensus and grounding mostly solve the same
 problem; together they are the best row so far.
+
+## DexYCB vote-retrain pilot (v2 head from the v2 part of v5s; 6k steps on 2,000 generated DexYCB train pairs)
+
+Median |rho_hat/rho - 1| (%) on the 300 DexYCB contact val frames; p90 in brackets.
+
+| head | single-sample input | 4-vote input |
+|---|---|---|
+| init (v2 part of v5s) | 0.98 (3.90) | 1.12 (3.59) |
+| fine-tuned on single samples | 0.98 (3.66) | 1.11 (3.42) |
+| fine-tuned on 4-vote shapes | **0.95** (3.84) | 1.02 (3.54) |
+
+The gap did not close (target was <= 0.7, the GT-shape level for DexYCB contact). Fine-tuning on generated shapes
+moves the median by at most 0.03 points and trims p90 a little. Vote shapes are a worse head input than one sample
+(1.12 vs 0.98 before fine-tuning, 1.02 vs 0.95 after): the vote smooths away surface detail the sweep keys on. The
+coarse head stays v2 on one sample; consensus stays in the grounding pass (cons4), where it helped.
