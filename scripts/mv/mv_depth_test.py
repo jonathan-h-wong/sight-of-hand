@@ -84,6 +84,23 @@ def load_frame_views(tars, keys):
     return out
 
 
+def pick_frames(idx, n):
+    """The test frames (one per sequence first, rng seed 0) and their rows for all 8 cameras."""
+    t = idx[(idx.split == "test") & (idx.kind == "contact")]
+    grp = t.groupby(["seq", "frame"])
+    full = [g for g, d in grp if len(d) == 8 and (d.hand_modal_px > 1500).sum() >= 3 and (d.obj_modal_px > 1500).sum() >= 3]
+    rng = np.random.default_rng(0)
+    seqs = sorted({s for s, _ in full})
+    pick = []
+    for s in rng.permutation(seqs):  # one frame per sequence first, then fill
+        fr = [g for g in full if g[0] == s]
+        pick.append(fr[rng.integers(len(fr))])
+    pick = pick[:n]
+    print(f"{len(full)} eligible frames, {len(pick)} picked over {len({p[0] for p in pick})} sequences", flush=True)
+    sel = t[t.set_index(["seq", "frame"]).index.isin(pick)]
+    return sel, pick
+
+
 def build_views(vs, gt, target_deg):
     """Main camera, cube and posed look-at crops of one frame's synced views (see module doc)."""
     any_v = next(iter(vs.values()))
@@ -201,18 +218,7 @@ def main():
     a = ap.parse_args()
     out = Path(a.out); out.mkdir(parents=True, exist_ok=True)
     idx = pd.read_parquet(a.index)
-    t = idx[(idx.split == "test") & (idx.kind == "contact")]
-    grp = t.groupby(["seq", "frame"])
-    full = [g for g, d in grp if len(d) == 8 and (d.hand_modal_px > 1500).sum() >= 3 and (d.obj_modal_px > 1500).sum() >= 3]
-    rng = np.random.default_rng(0)
-    seqs = sorted({s for s, _ in full})
-    pick = []
-    for s in rng.permutation(seqs):  # one frame per sequence first, then fill
-        fr = [g for g in full if g[0] == s]
-        pick.append(fr[rng.integers(len(fr))])
-    pick = pick[:a.n]
-    print(f"{len(full)} eligible frames, {len(pick)} picked over {len({p[0] for p in pick})} sequences", flush=True)
-    sel = t[t.set_index(["seq", "frame"]).index.isin(pick)]
+    sel, pick = pick_frames(idx, a.n)
     tars = sorted(glob.glob(f"{a.shards}/test_*.tar"))
     data = load_frame_views(tars, list(sel.key))
     print(f"loaded {len(data)} views", flush=True)
