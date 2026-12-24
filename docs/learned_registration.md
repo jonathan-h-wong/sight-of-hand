@@ -1013,3 +1013,22 @@ with the true hand give 0.37% (contact oracle). Two views, zero-shot, already be
 the seeds disagreeing; four views get close to the contact oracle. The second view's angle matters little in 40-90
 degrees (0.73 / 0.71 / 0.51% for 40-55 / 55-70 / 70+). Caveats: oracle cube; single-view row uses the MV weights;
 part offsets include the voxel half-cell, which cancels in the difference.
+
+### Depth sensor on the same frames (Dec 24)
+
+The RealSense D415 aligned depth of the main camera, back-projected and scored with the same metric on the same 80
+frames (`scripts/mv/sensor_depth_test.py`, CPU job sensor_depth_v1). A synthetic perfect sensor scores 0.03%.
+
+| Depth source | median % | mean % | p90 % | < 1% | median mm |
+|---|---|---|---|---|---|
+| 1 view (MV weights) | 3.16 | 4.30 | 9.91 | 16% | 23.5 |
+| learned registration (monocular, generated DexYCB val, reference) | 1.24 | — | — | — | — |
+| RealSense depth | 0.88 | 0.96 | 1.89 | 59% | 6.2 |
+| 2 calibrated views | 0.70 | 1.14 | 2.41 | 63% | 5.0 |
+| 4 calibrated views | 0.44 | 0.67 | 1.32 | 84% | 3.2 |
+
+The sensor is about as good as two views (better median than the learned head, worse than two views on the median,
+better tail), even though DexYCB's GT was fitted partly to this depth (which flatters it). Its absolute offset to GT is
+larger on the hand (median 7.5 mm) than the object (3.1 mm): finger edges and thin structures. Holes are small at the
+median (3% hand, 2% object pixels) but over 10% on 11% / 14% of frames. Sensor and two-view errors are nearly
+uncorrelated (r = 0.19; the sensor wins 41% of frames), so the two would combine.
