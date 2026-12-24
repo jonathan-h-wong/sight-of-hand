@@ -171,8 +171,9 @@ li{margin:.3em 0}
 <thead><tr><th>Head</th><th>Pooled</th><th>DexYCB / ARCTIC / HO3D / HOI4D</th></tr></thead>
 <tbody>
 <tr><td>v5s</td><td class="n">0.78</td><td class="n">0.90 / 0.69 / 0.75 / 0.87</td></tr>
-<tr><td>v2s</td><td class="n">pending</td><td class="n">pending</td></tr>
+<tr><td>v2s</td><td class="n">0.77</td><td class="n">0.91 / 0.66 / 0.73 / 0.90</td></tr>
 </tbody></table></div>
+<p class="note">At matched depth error (within quartiles): v2s 0.72, v5s 0.75. v2's σ spans 0.44–4.9% (5th–95th percentile) against v5's 0.25–0.34%, so it is the more usable blur width. Same frames, depth error on contact: v2s 1.20%, v5s 1.27%.</p>
 </div>
 </div>
 </section>
@@ -184,7 +185,7 @@ li{margin:.3em 0}
 <ul>
 <li><b>Coarse (v2):</b> search the wide window, return μ and a calibrated σ. σ is the touch/hover signal and the blur width.</li>
 <li><b>Fine (ghost stage 1.2):</b> resolve the placement within ±2σ, using TRELLIS's shape prior and hand-object cross-attention.</li>
-<li><b>Dropped:</b> v5's surface-point stage, if v2's σ detects contact as well as v5's. Fine placement moves to the generator.</li>
+<li><b>Dropped:</b> v5's surface-point stage. v2's σ detects contact as well (0.77 vs 0.78) with a far wider range. Fine placement moves to the generator.</li>
 </ul>
 </div>
 <div>

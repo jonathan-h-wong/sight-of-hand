@@ -716,3 +716,13 @@ Shape IoU vs GT (median), 50% vote over the first K samples: hand 0.429 / 0.433 
 0.504 (medoid of 16: 0.406 / 0.497). A 25% vote over 16 is best (hand 0.456, object 0.530). v5s head on the vote,
 depth-ratio error median / p90: single sample 1.31 / 5.27, K = 4 1.26 / 4.60, K = 8 1.33 / 5.86, K = 16 1.31 / 5.52.
 The vote's shape gain saturates by K = 4 and does not reach the head's depth estimate at any K.
+
+## v2s vs v5s as touch / hover detectors (same generated samples, 1,092 contact + 708 approach)
+
+| head | depth error contact / approach (median) | AUROC pooled | DexYCB / ARCTIC / HO3D / HOI4D | within error quartiles | sigma 5th–95th pct |
+|---|---|---|---|---|---|
+| v2s | 1.20 / 2.63 | 0.77 | 0.91 / 0.66 / 0.73 / 0.90 | 0.72 | 0.44–4.9% |
+| v5s | 1.27 / 2.65 | 0.78 | 0.90 / 0.69 / 0.75 / 0.87 | 0.75 | 0.25–0.34% |
+
+v2 detects contact as well as v5 and its sigma has a usable range, so the coarse stage can be v2 alone; v5's surface
+stage adds little on generated shapes (contact 1.04 vs 1.08 earlier, 1.27 vs 1.20 here).
