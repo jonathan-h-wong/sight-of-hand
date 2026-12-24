@@ -726,3 +726,17 @@ The vote's shape gain saturates by K = 4 and does not reach the head's depth est
 
 v2 detects contact as well as v5 and its sigma has a usable range, so the coarse stage can be v2 alone; v5's surface
 stage adds little on generated shapes (contact 1.04 vs 1.08 earlier, 1.27 vs 1.20 here).
+
+## cons4: 4-sample consensus as the grounding input (lcd_v1, 490 common frames, MANO fits)
+
+First pass = 4 seeds, 50% voxel vote, re-encoded; then the ground5 stage 1.2 pass at the v2b depth.
+
+| row | hand MPJPE | obj CD median | obj CD mean | obj F@5 | obj F@10 | contact F@5 |
+|---|---|---|---|---|---|---|
+| rhojit4 | 7.53 | 6.98 | 9.73 | 0.402 | 0.767 | 0.441 |
+| ground5 | 7.79 | 6.10 | 9.17 | 0.462 | 0.817 | 0.487 |
+| cons4 | **7.13** | **5.84** | 9.48 | **0.475** | **0.855** | **0.492** |
+
+A small further gain on the median frame and on F@10 (+4 points), hand MPJPE -0.66 mm; the mean CD is slightly worse
+(a few frames regress), and cons4 beats ground5 on 52% of frames. Consensus and grounding mostly solve the same
+problem; together they are the best row so far.
