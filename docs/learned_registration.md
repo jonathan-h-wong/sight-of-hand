@@ -989,3 +989,27 @@ reverses the comparison.
 - HORT wins mean object CD narrowly (fewer catastrophic object failures) and clearly wins hand articulation
   (PA-MPJPE 4.6 vs 7.2), most of all on firm grasps where the object hides the fingers (hand MPJPE 15.5 vs 9.8 mm).
 - Our hand is generated (stage 2 + MANO fit); the hand error is not depth (true depth is worse on firm grasps, 19.5).
+
+## Multi-view stock Pixal3D: relative depth with calibrated views (Dec 24)
+
+Question: does a second calibrated camera fix the relative hand-object depth that every monocular signal leaves at about
+1%? Stock Pixal3D multi-view stage 1 (`*_mv` checkpoints, no training, no adapters), 80 DexYCB s0 test contact frames
+(one per sequence first), V = 1, 2, 4 synced views, 2 seeds each (`scripts/mv/mv_depth_test.py`, job mv_depth_v1).
+One look-at cube around hand + object (oracle placement and size), view 0 the camera that sees most of both parts,
+view 1 the one closest to 60 degrees from it (median 56), GT modal matte. Metric: on view 0's rays, generated front
+surface minus GT front surface per part (median over 4 px bins), relative error = object offset minus hand offset,
+as % of hand depth (comparable to the registration head's |rho_hat/rho - 1|). Checked before the run: voxelized GT 0.09%,
+a 10 mm object shift reads 8.6 mm, a solid block 9.7%. (A first metric that split voxels by all 8 cameras' masks scored
+a solid block at 1.6%: it carves the visual hull; dropped.)
+
+| Views | median % | mean % | p90 % | < 1% | median mm | seed spread (mm) |
+|---|---|---|---|---|---|---|
+| 1 (MV weights, one image) | 3.16 | 4.30 | 9.91 | 16% | 23.5 | 16.6 |
+| 2 | 0.70 | 1.14 | 2.41 | 63% | 5.0 | 1.6 |
+| 4 | 0.44 | 0.67 | 1.32 | 84% | 3.2 | 0.7 |
+
+For reference, the learned registration head (monocular) is 1.24% median on generated DexYCB val, and true contacts
+with the true hand give 0.37% (contact oracle). Two views, zero-shot, already beat the trained monocular head and stop
+the seeds disagreeing; four views get close to the contact oracle. The second view's angle matters little in 40-90
+degrees (0.73 / 0.71 / 0.51% for 40-55 / 55-70 / 70+). Caveats: oracle cube; single-view row uses the MV weights;
+part offsets include the voxel half-cell, which cancels in the difference.
