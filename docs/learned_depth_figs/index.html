@@ -17,7 +17,7 @@ figcaption{color:var(--mute);font-size:14px;margin-top:6px;max-width:80ch}
 <h1>Learned depth holds up on typical frames and breaks on occluded ones</h1>
 <p>DexYCB lcd_v1, every method wrist-aligned to the ground truth, as the benchmark scores it. <b>True depth</b> is our model given the true hand-object depth ratio; <b>Learned depth</b> is the full pipeline (v2 head, 4-sample consensus, grounding pass: cons4); <b>Learned + size</b> adds the known-dimensions depth fit where it agrees with the head within 5%. The two learned columns share one hand: the size fit only moves the object.</p>
 <ul>
-<li>On typical frames the learned-depth grasp is hard to tell from the true-depth one, and both beat HORT and HOISDF on object shape (HORT's clouds are blobby, HOISDF often flips the object).</li>
+<li>On typical frames the learned-depth grasp is hard to tell from the true-depth one, and both usually beat HORT and HOISDF on the object (HORT's clouds are blobby; HOISDF sometimes flips the object, as on the drill and the bleach bottle). Not always: HORT wins the mug, the marker and the foam brick.</li>
 <li>Contact is where it shows: the learned rows find the right fingertips on most typical frames, and HORT tends to paint large rings.</li>
 <li>The hard frames (80–95th percentile of error, the most occluded) show the size fit's failure mode: with the object mostly hidden, a wrong completion has the wrong size, and the fit pushes it centimetres along the ray (marker, scissors, tuna can). There HORT is often better.</li>
 </ul>
