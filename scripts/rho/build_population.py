@@ -40,6 +40,7 @@ def main():
     ap.add_argument("--gt-obj", required=True)
     ap.add_argument("--seeds", required=True, help="comma list of sample_latents.py out dirs (<dir>/val/<key>.npz)")
     ap.add_argument("--thresholds", default="0.25,0.5,0.75")
+    ap.add_argument("--split", default="val", help="split dir under the seed and GT roots (val / train)")
     ap.add_argument("--no-pairs", action="store_true", help="skip the hand x object pairings (large K)")
     ap.add_argument("--vote-ks", default="", help="also 50%% votes over the first k seeds, e.g. 4,8,16 (vote_t50_k<k>)")
     ap.add_argument("--decoder", default="/workspace/ss_dec.safetensors")
@@ -49,10 +50,10 @@ def main():
     a = ap.parse_args()
     dev = "cuda" if torch.cuda.is_available() else "cpu"
     dec, enc = SSDecoder.load(a.decoder).to(dev), SSEncoder.load(a.encoder).to(dev)
-    sdirs = [Path(d) / "val" for d in a.seeds.split(",")]
+    sdirs = [Path(d) / a.split for d in a.seeds.split(",")]
     K = len(sdirs)
     keys = sorted(set.intersection(*[{p.stem for p in d.glob("*.npz")} for d in sdirs]))
-    gt_root = {"h": Path(a.gt_hand) / "val" / "ss_latents" / a.ss_name, "o": Path(a.gt_obj) / "val" / "ss_latents" / a.ss_name}
+    gt_root = {"h": Path(a.gt_hand) / a.split / "ss_latents" / a.ss_name, "o": Path(a.gt_obj) / a.split / "ss_latents" / a.ss_name}
     keys = [k for k in keys if all((gt_root[p] / k / "view00.npz").exists() for p in "ho")]
     ths = [float(t) for t in a.thresholds.split(",")]
     out = Path(a.out)
@@ -61,7 +62,7 @@ def main():
     names = ["reenc", "medoid"] + [f"vote_t{int(t * 100)}" for t in ths] + [f"vote_t50_k{k_}" for k_ in vks] + \
             [f"pair_{i}_{j}" for i, j in pairs]
     for v in names:
-        (out / f"{a.name}_{v}" / "val").mkdir(parents=True, exist_ok=True)
+        (out / f"{a.name}_{v}" / a.split).mkdir(parents=True, exist_ok=True)
     (out / f"{a.name}_votes").mkdir(parents=True, exist_ok=True)
     print(f"{a.name}: {len(keys)} pairs with all {K} seeds and GT latents", flush=True)
     rows = []
@@ -97,11 +98,11 @@ def main():
                 for vn, vo in v_occ.items():
                     rows.append({"key": k, "part": p, "variant": vn, "iou": iou(vo, g).item(), "cells": int(vo.sum())})
             for vn in ["reenc", "medoid"] + [f"vote_t{int(t * 100)}" for t in ths] + [f"vote_t50_k{k_}" for k_ in vks]:
-                np.savez(out / f"{a.name}_{vn}" / "val" / f"{k}.npz", z_h=res["h"]["re"][vn].cpu().numpy().astype(np.float16),
+                np.savez(out / f"{a.name}_{vn}" / a.split / f"{k}.npz", z_h=res["h"]["re"][vn].cpu().numpy().astype(np.float16),
                          z_o=res["o"]["re"][vn].cpu().numpy().astype(np.float16))
             for i, j in pairs:
                 if True:
-                    np.savez(out / f"{a.name}_pair_{i}_{j}" / "val" / f"{k}.npz", z_h=zs[i]["z_h"], z_o=zs[j]["z_o"])
+                    np.savez(out / f"{a.name}_pair_{i}_{j}" / a.split / f"{k}.npz", z_h=zs[i]["z_h"], z_o=zs[j]["z_o"])
             np.savez_compressed(out / f"{a.name}_votes" / f"{k}.npz", h=votes["h"], o=votes["o"], K=K)
             if n % 50 == 0:
                 print(f"{n + 1}/{len(keys)} {k}", flush=True)
