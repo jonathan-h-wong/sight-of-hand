@@ -846,3 +846,28 @@ the cons4 frames, and median object CD (mm):
   it agrees with the head within 5%): depth error median 0.77 / p90 3.11, CD median 4.69 / mean 8.64 (gate alone 0.75
   / 3.29, 4.80 / 8.83). Occlusion thresholds picked on these frames, and occlusion here is from GT; at test time it
   would be 1 - (modal mask area / projected area of the generated amodal object), which needs no VLM.
+
+## Oracle: depth ratio from a known contact map (lcd_v1, CPU)
+
+Ceiling for a contact-predicting registration head (design B: per-point gap prediction, ratio read out of it). Take
+the cons4 outputs (predicted MANO hand, generated object at learned depth), mark the hand vertices that touch in the
+ground truth (within 5 mm of the GT object), and search the object's scale about the camera (= its depth along the
+ray) for the one where those vertices touch the generated object and the rest do not penetrate (mean contact
+distance + 0.2 x penetration under 2 mm; 61 coarse + 25 fine candidates over ±15%). Error is against the scale that
+puts the generated object's centroid on the GT centroid. 493 frames (all with >= 3 contact vertices).
+
+| | learned depth (cons4) | oracle contact map |
+|---|---|---|
+| median / p90 (%) | 1.08 / 3.50 | **0.70 / 2.88** |
+| 3–10 contact vertices (14 frames) | 2.27 | 1.09 |
+| 10–30 (112) | 1.31 | 0.83 |
+| 30–80 (211) | 0.97 | 0.63 |
+| 80+ (156) | 1.07 | 0.74 |
+| occlusion < 20% / 20–40% / > 40% | 1.07 / 1.11 / 1.08 | 0.67 / 0.86 / 0.60 |
+
+A perfect binary contact map gets about as far as the gated size prior (0.70 vs 0.75 median) without known object
+dimensions, and unlike the size fit it does not break under occlusion (0.60 above 40%). It helps most where the head is
+worst: light touches with few contact vertices (2.27 -> 1.09). The floor is set by the predicted hand pose and the
+generated shape, which the oracle cannot fix. A learned map will land between the two columns; predicting gaps rather
+than binary contact should also cover hover frames, which this oracle leaves out. Script:
+`scripts/rho/analysis/contact_oracle.py`.
