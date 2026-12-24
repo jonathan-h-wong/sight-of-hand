@@ -910,3 +910,29 @@ explicit, supervised output and derives the depth ratio from it.
 - Eval adds: gap MAE, point contact F1, touch/hover AUROC from the touch score, and the sweep-only error for an
   in-run comparison with v2.
 - 8.9M parameters. `scripts/rho/jobs/launch_v6.sh`: v5s's data mix, 20k steps, one RTX 6000 Ada (~2.5 h).
+
+### v6 result: contact is learned well, depth does not move
+
+`rho_m3_v6s`, 20k steps on an L40S (~2.4 h). Median |ρ̂/ρ − 1| (%) at the best step by the generated-val select
+metric (8k; the last step is within noise), against v5s (its fine stage) and v6's own internal v2 sweep:
+
+| val set | v5s | v6 sweep (in-run) | v6 gap readout | p90 v5s / v6 | gap MAE | point contact F1 |
+|---|---|---|---|---|---|---|
+| DexYCB encoded | **0.77** | 0.93 | 0.93 | 4.17 / 4.21 | 0.43 | 0.71 |
+| ARCTIC encoded | **0.57** | 0.65 | 0.64 | 3.73 / 4.10 | 0.45 | 0.86 |
+| HO3D encoded | **1.56** | 1.68 | 1.64 | 6.78 / 6.42 | 0.37 | 0.62 |
+| HOI4D encoded | **1.25** | 1.44 | 1.42 | 5.42 / 5.87 | 0.19 | 0.61 |
+| DexYCB generated | 1.24 | 1.25 | 1.25 | 5.42 / 5.39 | 0.44 | 0.66 |
+| ARCTIC generated | 0.83 | 0.88 | 0.86 | 5.13 / 5.02 | 0.48 | 0.83 |
+| HO3D generated | 3.13 | 3.00 | **2.98** | 8.35 / 8.33 | 0.37 | 0.46 |
+| HOI4D generated | 1.72 | 1.78 | 1.78 | 6.55 / 6.35 | 0.21 | 0.65 |
+
+- The gap head learns: predicted gaps are off by 0.2–0.5 units (about 1–3 mm) and per-point contact F1 is 0.6–0.86.
+- The readout barely uses it: v6's answer sits within 0.04 points of its own sweep, and the learned likelihood weight
+  stayed near its initial value (0.75). On generated shapes, the target that matters, v6 ties v5s; on encoded shapes
+  v5's surface sweep is still better.
+- Likely why: the predicted gaps are inferred from the same features as the sweep (no new information), and a mean
+  per-point likelihood over 768 points is weakly peaked over a ±15% window. The oracle gain needed the TRUE contacts.
+- Touch/hover AUROC from the posterior contact is 0.97–0.996, but it is computed against labels from the same decoded
+  shapes the readout places, so it mostly says the depth is close; it is not comparable to v2s's 0.77 (GT meshes).
+- Conclusion: contact as an explicit, calibrated output is a usable by-product; it does not close the depth gap.
