@@ -820,3 +820,29 @@ The gated row closes about half the remaining gap to true depth on the median fr
 contact F@5 jumps 0.49 -> 0.69. Caveats: the gate width was picked on these frames (3 values tried); the reference
 dims come from the YCB models rather than a real lookup; hand metrics are unchanged (the hand is not rescaled).
 Script: `scripts/rho/analysis/sizefit_v1.py` (first version; the like-for-like measure and gate are in this section).
+
+### Stratified by occlusion
+
+Occlusion = share of the object's silhouette hidden by the hand, from the GT meshes (z-buffered point splats at
+320x240; no frame is truncated by the image edge). Median 13%, quartiles 4% / 30%. Depth-ratio-equivalent error (%) on
+the cons4 frames, and median object CD (mm):
+
+| occlusion | n | learned median / p90 | size median / p90 | size within 2% | CD learned | CD size | CD gated | CD HORT |
+|---|---|---|---|---|---|---|---|---|
+| 0–5% | 140 | 1.40 / 3.7 | 0.88 / 6.5 | 71% | 6.74 | 4.76 | 4.80 | 7.84 |
+| 5–10% | 69 | 0.79 / 3.5 | 0.75 / 11.2 | 70% | 4.66 | 4.36 | 4.24 | 7.70 |
+| 10–20% | 98 | 0.89 / 3.4 | 0.81 / 11.0 | 73% | 5.01 | 4.86 | 4.21 | 7.93 |
+| 20–30% | 59 | 1.15 / 3.2 | 1.01 / 15.2 | 71% | 4.45 | 4.24 | 4.10 | 7.99 |
+| 30–40% | 50 | 1.11 / 3.1 | 0.49 / 6.6 | 80% | 6.59 | 4.56 | 4.74 | 7.67 |
+| 40–60% | 60 | 1.10 / 3.4 | 1.80 / 34 | 57% | 6.74 | 9.33 | 6.85 | 6.12 |
+| 60–100% | 17 | 1.03 / 3.6 | 3.01 / 15 | 41% | 6.69 | 13.09 | 8.72 | 7.47 |
+
+- The learned head is flat in occlusion (Spearman -0.05); if anything it is worst on the least occluded frames
+  (fingertip grasps give it little contact to key on).
+- The size fit holds up to ~40% occlusion and breaks above it: the median jumps (0.5 -> 1.8 -> 3.0%) and the share
+  within 2% falls from 70-80% to 57% and 41%. Above 40% HORT is the best row on median object CD.
+- Below 40% the size fit still has a heavy tail at every occlusion level (p90 6-15%), so occlusion is not the main
+  cause of bad sizes; the agreement gate does most of the work. Both together (size fit only where occlusion < 40% and
+  it agrees with the head within 5%): depth error median 0.77 / p90 3.11, CD median 4.69 / mean 8.64 (gate alone 0.75
+  / 3.29, 4.80 / 8.83). Occlusion thresholds picked on these frames, and occlusion here is from GT; at test time it
+  would be 1 - (modal mask area / projected area of the generated amodal object), which needs no VLM.
