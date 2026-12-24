@@ -250,7 +250,10 @@ def main():
     ap.add_argument("--first-k", type=int, default=1, help="consensus first pass (--obj-depth learned): K stage 1 "
                     "samples per part, 50%% voxel vote, re-encoded (stage 1 encoder) as the head's and stage 1.2's input")
     ap.add_argument("--ghost-sigma", type=float, default=0.0, help="stage 1.2 checkpoint trained with --ghost-sigma: "
-                    "also give it the first pass's object occupancy blurred over this log-depth sd about its crop")
+                    "temperature T on the head's sigma; the first pass's object occupancy is blurred over log-depth sd "
+                    "clamp(T sigma, --ghost-min, --ghost-max) about its learned crop depth")
+    ap.add_argument("--ghost-min", type=float, default=0.005)
+    ap.add_argument("--ghost-max", type=float, default=0.05)
     ap.add_argument("--pair-refine", help="stage 1.2 (grounding) checkpoint (train_pair --estimate): the exchange pass "
                     "uses these LoRAs, conditioned on the first pass's latents; --pair is the first pass")
     ap.add_argument("--bridge-window", type=int, default=0, help="the pair checkpoint's cross-attention bridge window")
@@ -484,6 +487,7 @@ def main():
                         rr_.update(rho_extra=float(torch.exp(mu2)[0]), log_sigma_extra=float(ls2[0]))
                 rr_["rho_used"] = rho
                 rows.append(rr_)
+                rr_last = rr_
                 print(f"[rho] gt {r_o / r_h:.3f} used {rho:.3f}", flush=True)
                 geos["obj"] = with_depth(geos["obj"], rho * r_h)
             imgs, cams, conds = {}, {}, {}
@@ -528,12 +532,16 @@ def main():
                 fm.load_state_dict(sd_refine, strict=False)
                 X.set_estimate(fm, xl.to(next(fm.parameters()).dtype))
                 if a.ghost_sigma > 0:  # the first pass's occupancy; the object's blurred about its (learned) crop depth
+                    # over the head's calibrated uncertainty (temperature --ghost-sigma, clamped to the trained range)
+                    gs_ = min(max(a.ghost_sigma * math.exp(rr_last.get("log_sigma", math.log(0.01))), a.ghost_min),
+                              a.ghost_max)
                     with torch.no_grad():
                         oc_ = (dec(xl.to(ddt)) > 0)[:, 0]
                         gh_ = oc_.float()
                         gh_[1:2] = X.ghost_volume(oc_[1:2], torch.tensor([float(geos["obj"]["L_n"])], device="cuda"),
-                                                  a.ghost_sigma)
-                    X.set_ghost(fm, X.pack_occ(gh_).to(next(fm.parameters()).dtype))
+                                                  gs_)
+                    X.set_ghost(fm, X.pack_occ(gh_), torch.tensor([0.0, gs_], device="cuda"))
+                    rows[-1]["ghost_sigma"] = gs_
             torch.cuda.synchronize()
             tsec = time.time()
             for t, tp in steps:

@@ -84,16 +84,31 @@ def jitter_batch(a, x_0, pr, eps):
     return x_0, pr
 
 
+def ghost_eps(n, a, generator=None):
+    """--ghost-sigma training: per pair, the blur width sigma ~ log-uniform [ghost_sigma_min, ghost_sigma_max] (the
+    range of the coarse head's calibrated uncertainty, touch to hover) and the object's log-depth error drawn from
+    it, eps = sigma z, z ~ N(0, 1) with a --rho-jitter-tail-p share at 3 z (the head's heavy tail)."""
+    lo, hi = math.log(a.ghost_sigma_min), math.log(a.ghost_sigma_max)
+    sig = torch.exp(lo + (hi - lo) * torch.rand(n, generator=generator))
+    z = torch.randn(n, generator=generator)
+    tail = torch.rand(n, generator=generator) < a.rho_jitter_tail_p
+    z[tail] = z[tail] * 3
+    return sig, sig * z
+
+
 @torch.no_grad()
-def ghost_input(a, x_est, pr):
-    """--ghost-sigma: each part's estimate decoded to 64^3 occupancy (the ss decoder); the object's blurred over
-    log-depth errors N(0, ghost_sigma) about its crop (exchange.ghost_volume), the hand's kept sharp; packed to
-    (B, 64, 16^3) for model.pair_ghost. The target sits at the true placement inside the crop (jitter_batch), so the
-    network learns where in the blur the object is."""
+def ghost_input(a, x_est, pr, sig):
+    """Each part's estimate decoded to 64^3 occupancy (ss decoder); the object's blurred over log-depth N(0, sig) about
+    its crop (exchange.ghost_volume), the hand's sharp; packed (exchange.pack_occ). Returns set_ghost's arguments. The
+    target sits at the true placement inside the crop (jitter_batch), so the network learns where in the blur the
+    object is."""
     occ = (a._ss_dec(x_est.float()) > 0)[:, 0]
     g = occ.float()
-    g[1::2] = X.ghost_volume(occ[1::2], pr["L"][1::2].to(occ.device), a.ghost_sigma)
-    return X.pack_occ(g)
+    sg = sig.to(occ.device).float()
+    g[1::2] = X.ghost_volume(occ[1::2], pr["L"][1::2].to(occ.device), sg)
+    sigma = torch.zeros(occ.shape[0], device=occ.device)
+    sigma[1::2] = sg
+    return X.pack_occ(g), sigma
 
 
 def rescale_occ(occ, s, L):
@@ -309,7 +324,11 @@ def install_losses(trainer_cls, a, model_raw):
         pr.pop("occ", None)
         x_est = x_0  # stage 1.2: each part's latent from its own (true-depth) crop = an ideal first pass (r-free)
         if a._ss_dec is not None:  # noisy object depth: crop at r e^eps, target = the GT occupancy seen from that crop
-            eps = jitter_eps(P, a).to(dev)
+            if a.ghost_sigma > 0:
+                gsig, eps = ghost_eps(P, a)
+                eps = eps.to(dev)
+            else:
+                eps = jitter_eps(P, a).to(dev)
             x_0, pr = jitter_batch(a, x_0, pr, eps)
             a._eps_abs = float(eps.abs().mean())
         if a.estimate:
@@ -318,7 +337,7 @@ def install_losses(trainer_cls, a, model_raw):
                 x_est.float())
             X.set_estimate(model_raw, x_est)
             if a.ghost_sigma > 0:
-                X.set_ghost(model_raw, ghost_input(a, x_est, pr))
+                X.set_ghost(model_raw, *ghost_input(a, x_est, pr, gsig))
         t = self.sample_t(P).to(dev).float().repeat_interleave(2)
         noise = torch.randn_like(x_0)
         x_t = self.diffuse(x_0, t, noise=noise)
@@ -377,10 +396,11 @@ def held_out(trainer, a, model_raw, val_ds, ts=(0.2, 0.5, 0.8), n=64):
         c = trainer._pair_encode(cond, batch)
         if a.estimate:
             X.set_estimate(model_raw, x0.float())
-            if a.ghost_sigma > 0:
-                X.set_ghost(model_raw, ghost_input(a, x0.float(), pr))
+        if a.ghost_sigma > 0:
+            gsig, eps = ghost_eps(x0.shape[0] // 2, a, generator=g)
+            X.set_ghost(model_raw, *ghost_input(a, x0.float(), pr, gsig))
         if a._ss_dec is not None:  # val pairs at a fixed depth error (seeded), as training sees them
-            eps = jitter_eps(x0.shape[0] // 2, a, generator=g).cuda()
+            eps = eps.cuda() if a.ghost_sigma > 0 else jitter_eps(x0.shape[0] // 2, a, generator=g).cuda()
             x0, pr = jitter_batch(a, x0, pr, eps)
         for t0 in ts:
             noise = torch.randn(x0.shape, generator=g).cuda()
@@ -455,8 +475,12 @@ def main():
     ap.add_argument("--estimate", action="store_true", help="stage 1.2 (grounding): condition each part on its "
                     "first-pass latent (training: the stored latent from its own crop, flow-noised to U(0, --est-noise))")
     ap.add_argument("--est-noise", type=float, default=0.3)
-    ap.add_argument("--ghost-sigma", type=float, default=0.0, help="with --estimate: also the depth-blurred ('ghost') "
-                    "occupancy of the object's estimate, sd of log depth (needs the ss decoder: --rho-jitter)")
+    ap.add_argument("--ghost-sigma", type=float, default=0.0, help="> 0 with --estimate: the ghost input (GhostNet): "
+                    "the estimate's occupancy, the object's blurred over a per-pair log-depth sd drawn log-uniform in "
+                    "[--ghost-sigma-min, --ghost-sigma-max], with the object's depth error drawn from it (replaces "
+                    "--rho-jitter's draw; still needs --rho-jitter > 0 for the ss decoder)")
+    ap.add_argument("--ghost-sigma-min", type=float, default=0.005)
+    ap.add_argument("--ghost-sigma-max", type=float, default=0.05)
     ap.add_argument("--bridge-window", type=int, default=0, help="cross-attention bridge over w^3 partner cells at "
                     "every exchange block (0: point read only)")
     ap.add_argument("--bridge-dim", type=int, default=128)

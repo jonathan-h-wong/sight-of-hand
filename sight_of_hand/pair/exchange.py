@@ -252,14 +252,71 @@ class EstimateIn(nn.Module):
         return self.net(est.flatten(2).transpose(1, 2).to(self.net[0].weight.dtype))
 
 
-def install_estimate(model, ghost=False):
+def _sincos3d(n, d):
+    """Fixed 3D sin-cos position code for an n^3 token grid (x slowest, as the DiT), (n^3, d)."""
+    c = cell_centres(n)  # (n^3, 3) in [-0.5, 0.5]
+    k = d // 6
+    f = torch.exp(torch.linspace(0, 4, k))  # frequencies 1 .. e^4
+    a = (c[:, :, None] * f[None, None] * 2 * torch.pi).reshape(c.shape[0], -1)
+    e = torch.cat([a.sin(), a.cos()], -1)
+    return torch.cat([e, torch.zeros(e.shape[0], d - e.shape[1])], -1)
+
+
+class GhostNet(nn.Module):
+    """Stage 1.2 depth-deconvolution input. Each part's packed 64^3 occupancy (pack_occ: 64 sub-voxels per 16^3 token
+    cell; the object's blurred over its depth uncertainty by ghost_volume, the hand's sharp) is encoded by a small
+    transformer over the 16^3 cells, conditioned on the blur width sigma (the coarse head's calibrated uncertainty,
+    which also carries its touch / hover signal) and the part. The resulting tokens are added, cell by cell, to the
+    DiT's input tokens and after each injection block through zero-initialised projections: a fresh module leaves
+    the model unchanged."""
+
+    def __init__(self, ch, blocks, d=256, depth=2, heads=8, n=16):
+        super().__init__()
+        self.inp = nn.Linear(64, d)
+        self.register_buffer("pos", _sincos3d(n, d), persistent=False)
+        self.cond = nn.Sequential(nn.Linear(16 + 2, d), nn.GELU(), nn.Linear(d, d))
+        layer = nn.TransformerEncoderLayer(d, heads, 4 * d, dropout=0.0, activation="gelu", batch_first=True,
+                                           norm_first=True)
+        self.enc = nn.TransformerEncoder(layer, depth, enable_nested_tensor=False)
+        self.norm = nn.LayerNorm(d)
+        self.inject = nn.ModuleDict({k: nn.Linear(d, ch) for k in ["in"] + [str(b) for b in blocks]})
+        for m in self.inject.values():
+            nn.init.zeros_(m.weight)
+            nn.init.zeros_(m.bias)
+
+    def forward(self, occ, sigma, part):
+        """occ (B, 64, 16^3) packed occupancy, sigma (B,) log-depth blur sd (0 = sharp), part (B,) 0 hand / 1 object
+        -> tokens (B, 16^3, d)."""
+        wd = self.inp.weight.dtype
+        x = self.inp(occ.flatten(2).transpose(1, 2).to(wd)) + self.pos.to(wd)
+        ls = torch.log(sigma.float().clamp_min(1e-3)).view(-1, 1)  # log sd in [-6.9, ~-2]
+        fr = torch.exp(torch.linspace(0, 3, 8, device=ls.device)).view(1, -1)
+        c = torch.cat([torch.sin(ls * fr), torch.cos(ls * fr), (sigma.float() > 0).view(-1, 1).float(),
+                       part.float().view(-1, 1)], -1)
+        x = x + self.cond(c.to(wd))[:, None]
+        return self.norm(self.enc(x))
+
+
+def install_estimate(model, ghost=False, every=4):
     """Add model.pair_estimate (EstimateIn) and a forward hook on the input layer that adds the estimate set by
-    set_estimate (None: nothing added). ghost=True also adds model.pair_ghost: a zero-initialised input for a packed
-    64^3 soft occupancy (pack_occ of ghost_volume), set by set_ghost. Idempotent."""
+    set_estimate (None: nothing added). ghost=True also adds model.pair_ghost (GhostNet) and hooks that add its
+    tokens at the input and after blocks every-1, 2*every-1, ... (as the exchange); set by set_ghost. Idempotent."""
     dev = next(model.parameters()).device
     if ghost and not hasattr(model, "pair_ghost"):
-        model.pair_ghost = EstimateIn(64, model.model_channels).to(dev)
-        model._ghost = None
+        blocks = list(range(every - 1, len(model.blocks), every))
+        model.pair_ghost = GhostNet(model.model_channels, blocks).to(dev)
+        model._ghost, model._gtok = None, None
+
+        def block_hook(k):
+            def hook(module, args, out):
+                t = model._gtok
+                if t is None:
+                    return out
+                return out + model.pair_ghost.inject[str(k)](_rep(t, out.shape[0])).to(out.dtype)
+            return hook
+
+        for b in blocks:
+            model.blocks[b].register_forward_hook(block_hook(b))
     if hasattr(model, "pair_estimate"):
         return
     model.pair_estimate = EstimateIn(model.in_channels, model.model_channels).to(dev)
@@ -270,14 +327,26 @@ def install_estimate(model, ghost=False):
         if e is not None:
             out = out + model.pair_estimate(_rep(e, out.shape[0]).to(out.device)).to(out.dtype)
         if g is not None and hasattr(model, "pair_ghost"):
-            out = out + model.pair_ghost(_rep(g, out.shape[0]).to(out.device)).to(out.dtype)
+            occ, sig, part = g
+            model._gtok = model.pair_ghost(occ.to(out.device), sig.to(out.device), part.to(out.device))
+            out = out + model.pair_ghost.inject["in"](_rep(model._gtok, out.shape[0])).to(out.dtype)
+        else:
+            model._gtok = None
         return out
 
     model.input_layer.register_forward_hook(hook)
 
 
-def set_ghost(model, g):
-    model._ghost = g
+def set_ghost(model, occ, sigma=None, part=None):
+    """occ (B, 64, 16^3) packed occupancy (pack_occ), sigma (B,) blur sd, part (B,) 0 hand / 1 object; occ None:
+    off. B is the pair batch (hand, object alternating); CFG / seed repeats are tiled."""
+    if occ is None:
+        model._ghost, model._gtok = None, None
+        return
+    B = occ.shape[0]
+    if part is None:
+        part = torch.arange(B, device=occ.device) % 2
+    model._ghost = (occ, sigma, part)
 
 
 def rescale_occ(occ, s, L):
@@ -293,16 +362,17 @@ def rescale_occ(occ, s, L):
 
 def ghost_volume(occ, L, sigma, n=9):
     """The depth-blurred ('ghost') occupancy of a part placed at an uncertain depth: the mean over log-depth errors
-    delta ~ N(0, sigma) (n points over +-2 sigma) of occ seen from a crop at r e^delta. occ (P,D,D,D), L (P,) ->
-    (P,D,D,D) in [0, 1]. sigma <= 0: occ unchanged (as float)."""
-    if sigma <= 0:
-        return occ.float()
-    d = torch.linspace(-2.0, 2.0, n, device=occ.device) * sigma
-    w = torch.exp(-0.5 * (d / sigma) ** 2)
+    delta ~ N(0, sigma) (n points over +-2 sigma) of occ seen from a crop at r e^delta. occ (P,D,D,D), L (P,), sigma
+    a float or (P,) -> (P,D,D,D) in [0, 1]. sigma 0: occ unchanged."""
+    P = occ.shape[0]
+    sig = torch.as_tensor(sigma, device=occ.device, dtype=torch.float32).expand(P) if not torch.is_tensor(sigma) or \
+        sigma.dim() == 0 else sigma.to(occ.device).float()
+    z = torch.linspace(-2.0, 2.0, n, device=occ.device)
+    w = torch.exp(-0.5 * z ** 2)
     w = w / w.sum()
     out = torch.zeros(occ.shape, device=occ.device)
-    for dj, wj in zip(d, w):
-        out = out + wj * rescale_occ(occ, torch.full((occ.shape[0],), float(torch.exp(dj)), device=occ.device), L)
+    for zj, wj in zip(z, w):
+        out = out + wj * rescale_occ(occ, torch.exp(zj * sig), L)
     return out
 
 
