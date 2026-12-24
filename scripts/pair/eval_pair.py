@@ -175,6 +175,37 @@ def register_rho(occ_u, geo_u, occ_h, geo_h, occ_o, geo_o, K, lab):
     return out
 
 
+def sensor_rho(depth, occ_h, geo_h, occ_o, geo_o, K, lab):
+    """register_rho with a depth sensor in place of the stock union pass: per image ray bin (one hand-crop cell), the
+    sensor's distance (median of the bin's valid pixels, back-projected) over the part's predicted front distance is
+    that part's scale; s = median over the part's labelled rays; rho = (r_o s_o) / (r_h s_h). depth: metres, aligned to
+    the RGB frame (0 = no return)."""
+    bin_px = max(2.0, geo_h["L_n"] * K[0, 0] / occ_h.shape[0])
+    H, W = lab.shape
+    v, u = np.nonzero(depth > 0)
+    z = depth[v, u]
+    d = z * np.sqrt(((u - K[0, 2]) / K[0, 0]) ** 2 + ((v - K[1, 2]) / K[1, 1]) ** 2 + 1)
+    nb = int(np.ceil(W / bin_px))
+    fs_ = pd.DataFrame({"bin": (v // bin_px).astype(int) * nb + (u // bin_px).astype(int), "d": d})
+    fs_ = fs_.groupby("bin").d.median().to_frame()
+    out = {"bin_px": bin_px, "rho_sensor": np.nan}
+    for name, k in (("hand", 1), ("obj", 2)):
+        out[f"hole_{name}"] = float((depth[lab == k] <= 0).mean()) if (lab == k).any() else np.nan
+    s = {}
+    for name, o, g, k in (("hand", occ_h, geo_h, 1), ("obj", occ_o, geo_o, 2)):
+        fp = front_by_ray(o, g, K, lab.shape, bin_px)
+        fp = fp[lab[fp.v.astype(int), fp.u.astype(int)] == k] if len(fp) else fp
+        j = fs_.join(fp[["d"]], rsuffix="_p", how="inner")
+        out[f"n_rays_{name}"] = int(len(j))
+        if len(j) >= 5:
+            ratio = j.d / j.d_p
+            s[name] = float(np.median(ratio))
+            out[f"scale_spread_{name}"] = float(ratio.quantile(0.75) / ratio.quantile(0.25))
+    if len(s) == 2:
+        out["rho_sensor"] = (geo_o["r"] * s["obj"]) / (geo_h["r"] * s["hand"])
+    return out
+
+
 def union_rho(occ, geo_u, K, lab, gap=1.5):
     """Stock union-crop occupancy (64^3 bool) -> depth ratio estimates, scale-free (the union crop's own r cancels).
     Cells are grouped by the crop ray they sit on (64 x 64 bins of the crop image); along each ray only the first
@@ -273,13 +304,16 @@ def main():
                     "minutes per frame on large object meshes; the benchmark scorer measures it instead)")
     ap.add_argument("--image-dir", help="replacement RGB frames <dir>/<key>.jpg (same camera and size, e.g. the Cycles "
                     "twins of scripts/m2/twin_dexycb.py); the label matte, geometry and boxes stay DexYCB's")
-    ap.add_argument("--obj-depth", default="gt", choices=["gt", "hand", "union", "register", "learned"],
+    ap.add_argument("--obj-depth", default="gt", choices=["gt", "hand", "union", "register", "learned", "sensor"],
                     help="object crop depth r_obj: gt (oracle part distance), hand (r_obj = r_hand), union (r_obj = rho "
                     "* r_hand, rho from one stock-Pixal3D stage 1 pass on the union crop of both boxes, adapters off; "
                     "test-time depth resolution), register (one batched stage 1 call: stock on the union crop + the hand "
                     "and object slots on their crops, exchange off; each part's front surface is scale-registered to "
                     "the union's along shared rays). The hand keeps its oracle depth.")
     ap.add_argument("--union-pad", type=float, default=1.5)
+    ap.add_argument("--sensor-dir", help="--obj-depth sensor: <dir>/<key>.png, uint16 depth in mm aligned to the RGB "
+                    "frame (0 = no return); the first pass (both slots at the hand depth) is scale-registered to it "
+                    "along shared rays (sensor_rho)")
     ap.add_argument("--rho-head", help="--obj-depth learned: scripts/rho/train_rho.py checkpoint (rho_head.pt). Both "
                     "slots run stage 1 with the exchange off (r-free latents), the head reads them and the crops' "
                     "records, r_obj = exp(mu) * r_hand")
@@ -436,6 +470,26 @@ def main():
                     rr_.update(est, seconds_register=time.time() - tsec)
                     rho = est["rho_reg"] if np.isfinite(est["rho_reg"]) else 1.0
                     rr_["fallback"] = not np.isfinite(est["rho_reg"])
+                if a.obj_depth == "sensor":
+                    tsec = time.time()
+                    go0 = with_depth(geos["obj"], r_h)  # any depth: without the exchange the slot output is r-free
+                    cs = []
+                    for g in (gh, go0):
+                        im_ = C.crop_image(rgba, K, g).astype(np.float32)
+                        im_ = Image.fromarray((im_[..., :3] * (im_[..., 3:] / 255.0)).astype(np.uint8))
+                        cs.append(pipe.get_proj_cond_ss([im_], camera_angle_x=g["camera_angle_x"], distance=G.D_N,
+                                                        mesh_scale=g["mesh_scale"]))
+                    if sd_first is not None:
+                        fm.load_state_dict(sd_first, strict=False)
+                        X.set_estimate(fm, None)
+                    xs = sample_free(fm, smp, sp, cs, [HAND, OBJ], a.seed)
+                    oc = (dec(xs.to(ddt)) > 0)[:, 0].cpu().numpy()
+                    lab = np.asarray(Image.open(io.BytesIO(raw[key]["png"])))
+                    dep = np.asarray(Image.open(Path(a.sensor_dir) / f"{key}.png")).astype(np.float64) / 1000.0
+                    est = sensor_rho(dep, oc[0], gh, oc[1], go0, K, lab)
+                    rr_.update(est, seconds_sensor=time.time() - tsec)
+                    rho = est["rho_sensor"] if np.isfinite(est["rho_sensor"]) else 1.0
+                    rr_["fallback"] = not np.isfinite(est["rho_sensor"])
                 if a.obj_depth == "learned":
                     tsec = time.time()
                     go0 = with_depth(geos["obj"], r_h)
