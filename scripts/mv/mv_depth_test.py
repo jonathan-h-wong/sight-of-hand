@@ -224,6 +224,14 @@ def main():
     os.chdir(os.environ.get("PX", "."))
     sys.path.insert(0, os.getcwd())
     from inference_mv import IMAGE_COND_CONFIGS, build_image_cond_model, to_cond_tensor  # noqa: E402
+    import pixal3d.pipelines.rembg as rembg  # masks are given: skip the (gated) matting model, as eval_b0
+    class _NoRembg:
+        def __init__(self, *a, **k):
+            pass
+        def to(self, *a, **k):
+            return self
+        cuda = cpu = to
+    rembg.BiRefNet = _NoRembg
     from pixal3d.pipelines import Pixal3DMVImageTo3DPipeline  # noqa: E402
     pipe = Pixal3DMVImageTo3DPipeline.from_pretrained("TencentARC/Pixal3D", "pipeline_mv.json")
     pipe.image_cond_model_ss = build_image_cond_model(IMAGE_COND_CONFIGS["ss"])
