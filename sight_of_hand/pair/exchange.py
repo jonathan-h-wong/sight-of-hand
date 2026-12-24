@@ -252,49 +252,78 @@ class EstimateIn(nn.Module):
         return self.net(est.flatten(2).transpose(1, 2).to(self.net[0].weight.dtype))
 
 
-def _sincos3d(n, d):
-    """Fixed 3D sin-cos position code for an n^3 token grid (x slowest, as the DiT), (n^3, d)."""
-    c = cell_centres(n)  # (n^3, 3) in [-0.5, 0.5]
+def _sincos(p, d, fmax=4.0):
+    """Sin-cos code of 3D positions p (..., 3) -> (..., d)."""
     k = d // 6
-    f = torch.exp(torch.linspace(0, 4, k))  # frequencies 1 .. e^4
-    a = (c[:, :, None] * f[None, None] * 2 * torch.pi).reshape(c.shape[0], -1)
+    f = torch.exp(torch.linspace(0, fmax, k, device=p.device, dtype=torch.float32))
+    a = (p.float()[..., :, None] * f * 2 * torch.pi).flatten(-2)
     e = torch.cat([a.sin(), a.cos()], -1)
-    return torch.cat([e, torch.zeros(e.shape[0], d - e.shape[1])], -1)
+    return torch.cat([e, e.new_zeros(*e.shape[:-1], d - e.shape[-1])], -1)
+
+
+class _CrossLayer(nn.Module):
+    """Pre-norm cross-attention (queries: this part's tokens, keys / values: the partner's) + MLP."""
+
+    def __init__(self, d, heads):
+        super().__init__()
+        self.nq, self.nk = nn.LayerNorm(d), nn.LayerNorm(d)
+        self.attn = nn.MultiheadAttention(d, heads, batch_first=True)
+        self.n2 = nn.LayerNorm(d)
+        self.mlp = nn.Sequential(nn.Linear(d, 4 * d), nn.GELU(), nn.Linear(4 * d, d))
+
+    def forward(self, x, other, pq, pk):
+        q, k = self.nq(x) + pq, self.nk(other) + pk
+        x = x + self.attn(q, k, self.nk(other), need_weights=False)[0]
+        return x + self.mlp(self.n2(x))
 
 
 class GhostNet(nn.Module):
     """Stage 1.2 depth-deconvolution input. Each part's packed 64^3 occupancy (pack_occ: 64 sub-voxels per 16^3 token
-    cell; the object's blurred over its depth uncertainty by ghost_volume, the hand's sharp) is encoded by a small
-    transformer over the 16^3 cells, conditioned on the blur width sigma (the coarse head's calibrated uncertainty,
-    which also carries its touch / hover signal) and the part. The resulting tokens are added, cell by cell, to the
-    DiT's input tokens and after each injection block through zero-initialised projections: a fresh module leaves
-    the model unchanged."""
+    cell; the object's blurred over its depth uncertainty by ghost_volume, the hand's sharp) becomes 16^3 tokens,
+    conditioned on the blur width sigma (the coarse head's calibrated uncertainty, which also carries its touch /
+    hover signal) and the part. Layers alternate self-attention within a part and cross-attention to the partner's
+    tokens, with both sides' positions in the partner's cube (pair_grids: this part's token centres mapped there, the
+    partner's own cell centres): a learned correlation of the object's blurred placements against the hand. The
+    tokens are added, cell by cell, to the DiT's input tokens and after each injection block through zero-initialised
+    projections: a fresh module leaves the model unchanged."""
 
     def __init__(self, ch, blocks, d=256, depth=2, heads=8, n=16):
         super().__init__()
         self.inp = nn.Linear(64, d)
-        self.register_buffer("pos", _sincos3d(n, d), persistent=False)
+        self.register_buffer("cells", cell_centres(n), persistent=False)
+        self.pos = nn.Linear(d, d)
         self.cond = nn.Sequential(nn.Linear(16 + 2, d), nn.GELU(), nn.Linear(d, d))
-        layer = nn.TransformerEncoderLayer(d, heads, 4 * d, dropout=0.0, activation="gelu", batch_first=True,
-                                           norm_first=True)
-        self.enc = nn.TransformerEncoder(layer, depth, enable_nested_tensor=False)
+        self.selfs = nn.ModuleList([nn.TransformerEncoderLayer(d, heads, 4 * d, dropout=0.0, activation="gelu",
+                                                               batch_first=True, norm_first=True)
+                                    for _ in range(depth)])
+        self.cross = nn.ModuleList([_CrossLayer(d, heads) for _ in range(depth)])
         self.norm = nn.LayerNorm(d)
         self.inject = nn.ModuleDict({k: nn.Linear(d, ch) for k in ["in"] + [str(b) for b in blocks]})
         for m in self.inject.values():
             nn.init.zeros_(m.weight)
             nn.init.zeros_(m.bias)
 
-    def forward(self, occ, sigma, part):
-        """occ (B, 64, 16^3) packed occupancy, sigma (B,) log-depth blur sd (0 = sharp), part (B,) 0 hand / 1 object
+    def forward(self, occ, sigma, part, grid):
+        """occ (B, 64, 16^3) packed occupancy, sigma (B,) log-depth blur sd (0 = sharp), part (B,) 0 hand / 1 object,
+        grid (B, 16^3, 3) pair_grids' coordinates of each sample's tokens in its partner's cube (pairs adjacent)
         -> tokens (B, 16^3, d)."""
         wd = self.inp.weight.dtype
-        x = self.inp(occ.flatten(2).transpose(1, 2).to(wd)) + self.pos.to(wd)
-        ls = torch.log(sigma.float().clamp_min(1e-3)).view(-1, 1)  # log sd in [-6.9, ~-2]
+        B, d = occ.shape[0], self.inp.out_features
+        own = self.cells.to(occ.device)[None].expand(B, -1, -1)
+        in_partner = grid[..., [2, 1, 0]].float() / 2.0  # back to (x, y, z) cube coordinates in [-0.5, 0.5]
+        p_own = self.pos(_sincos(own, d).to(wd))
+        p_q = self.pos(_sincos(in_partner, d).to(wd))
+        x = self.inp(occ.flatten(2).transpose(1, 2).to(wd)) + p_own
+        ls = torch.log(sigma.float().clamp_min(1e-3)).view(-1, 1)
         fr = torch.exp(torch.linspace(0, 3, 8, device=ls.device)).view(1, -1)
         c = torch.cat([torch.sin(ls * fr), torch.cos(ls * fr), (sigma.float() > 0).view(-1, 1).float(),
                        part.float().view(-1, 1)], -1)
         x = x + self.cond(c.to(wd))[:, None]
-        return self.norm(self.enc(x))
+        j = partner_index(B, occ.device)
+        for sa, ca in zip(self.selfs, self.cross):
+            x = sa(x)
+            x = ca(x, x[j], p_q, p_own[j])  # this part, placed in the partner's cube, attends to the partner
+        return self.norm(x)
 
 
 def install_estimate(model, ghost=False, every=4):
@@ -327,8 +356,9 @@ def install_estimate(model, ghost=False, every=4):
         if e is not None:
             out = out + model.pair_estimate(_rep(e, out.shape[0]).to(out.device)).to(out.dtype)
         if g is not None and hasattr(model, "pair_ghost"):
-            occ, sig, part = g
-            model._gtok = model.pair_ghost(occ.to(out.device), sig.to(out.device), part.to(out.device))
+            occ, sig, part, grid = g
+            model._gtok = model.pair_ghost(occ.to(out.device), sig.to(out.device), part.to(out.device),
+                                           grid.to(out.device))
             out = out + model.pair_ghost.inject["in"](_rep(model._gtok, out.shape[0])).to(out.dtype)
         else:
             model._gtok = None
@@ -337,16 +367,17 @@ def install_estimate(model, ghost=False, every=4):
     model.input_layer.register_forward_hook(hook)
 
 
-def set_ghost(model, occ, sigma=None, part=None):
-    """occ (B, 64, 16^3) packed occupancy (pack_occ), sigma (B,) blur sd, part (B,) 0 hand / 1 object; occ None:
-    off. B is the pair batch (hand, object alternating); CFG / seed repeats are tiled."""
+def set_ghost(model, occ, sigma=None, grid=None, part=None):
+    """occ (B, 64, 16^3) packed occupancy (pack_occ), sigma (B,) blur sd, grid (B, 16^3, 3) pair_grids' partner-cube
+    coordinates, part (B,) 0 hand / 1 object (default alternating); occ None: off. B is the pair batch (hand, object
+    alternating); CFG / seed repeats are tiled."""
     if occ is None:
         model._ghost, model._gtok = None, None
         return
     B = occ.shape[0]
     if part is None:
         part = torch.arange(B, device=occ.device) % 2
-    model._ghost = (occ, sigma, part)
+    model._ghost = (occ, sigma, part, grid)
 
 
 def rescale_occ(occ, s, L):

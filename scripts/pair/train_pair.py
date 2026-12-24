@@ -108,7 +108,9 @@ def ghost_input(a, x_est, pr, sig):
     g[1::2] = X.ghost_volume(occ[1::2], pr["L"][1::2].to(occ.device), sg)
     sigma = torch.zeros(occ.shape[0], device=occ.device)
     sigma[1::2] = sg
-    return X.pack_occ(g), sigma
+    grid, _ = X.pair_grids(pr["R"].float().to(occ.device), pr["r"].float().to(occ.device),
+                           pr["L"].float().to(occ.device))  # after jitter_batch: the object's crop at r e^eps
+    return X.pack_occ(g), sigma, grid
 
 
 def rescale_occ(occ, s, L):
@@ -396,12 +398,14 @@ def held_out(trainer, a, model_raw, val_ds, ts=(0.2, 0.5, 0.8), n=64):
         c = trainer._pair_encode(cond, batch)
         if a.estimate:
             X.set_estimate(model_raw, x0.float())
+        x_e = x0.float()
         if a.ghost_sigma > 0:
             gsig, eps = ghost_eps(x0.shape[0] // 2, a, generator=g)
-            X.set_ghost(model_raw, *ghost_input(a, x0.float(), pr, gsig))
         if a._ss_dec is not None:  # val pairs at a fixed depth error (seeded), as training sees them
             eps = eps.cuda() if a.ghost_sigma > 0 else jitter_eps(x0.shape[0] // 2, a, generator=g).cuda()
             x0, pr = jitter_batch(a, x0, pr, eps)
+        if a.ghost_sigma > 0:
+            X.set_ghost(model_raw, *ghost_input(a, x_e, pr, gsig))
         for t0 in ts:
             noise = torch.randn(x0.shape, generator=g).cuda()
             t = torch.full((x0.shape[0],), t0, device="cuda")

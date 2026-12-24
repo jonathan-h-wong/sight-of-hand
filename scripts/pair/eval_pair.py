@@ -540,7 +540,7 @@ def main():
                         gh_ = oc_.float()
                         gh_[1:2] = X.ghost_volume(oc_[1:2], torch.tensor([float(geos["obj"]["L_n"])], device="cuda"),
                                                   gs_)
-                    X.set_ghost(fm, X.pack_occ(gh_), torch.tensor([0.0, gs_], device="cuda"))
+                    X.set_ghost(fm, X.pack_occ(gh_), torch.tensor([0.0, gs_], device="cuda"), grid)
                     rows[-1]["ghost_sigma"] = gs_
             torch.cuda.synchronize()
             tsec = time.time()
