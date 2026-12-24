@@ -2,6 +2,7 @@
 # Env: PAIR (S3 paired checkpoint), SOURCES (space-separated "name|hand_enc|obj_enc" S3 prefixes, as train_rho.sh),
 #   TRAIN_SHARD (train_<i>.tar to take train pairs from, default 0), TRAIN_LIMIT (train pairs per source, default
 #   2500; 0 = all in the shard), SPLITS (default "val train"), ARGS (extra sample_latents.py flags),
+#   RENDERS (S3 prefix of prebuilt <name>_<h|o>.tar with only the needed renders_cond; skips the big shards),
 #   SEEDS (space-separated; each to $OUT/<name>_seed<s>), KEYS (S3 prefix with <name>.txt key lists).
 # Out: $OUT/<name>/<split>/<key>.npz (synced to S3 as the job runs).
 set -ex
@@ -12,6 +13,9 @@ for src in $SOURCES; do
   for part in h o; do
     enc=$he; [ $part = o ] && enc=$oe
     mkdir -p $W/$name/$part
+    if [ -n "${RENDERS:-}" ]; then  # prebuilt small tar of just the needed renders_cond: $RENDERS/<name>_<part>.tar
+      aws s3 cp --quiet $RENDERS/${name}_$part.tar - | tar -xf - -C $W/$name/$part; continue
+    fi
     TS="val train_${TRAIN_SHARD:-0}"; [ "${SPLITS:-val train}" = val ] && TS=val
     for t in $TS; do
       # a streamed download has hung for hours on some pods: time-limit it and retry
