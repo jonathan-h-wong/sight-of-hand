@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Learned depth in practice: grasps and contact maps</title>
+<meta name="claude:search" content="Figure page comparing 3D hand-object reconstructions on a benchmark: rendered grasps from two viewpoints and contact heatmaps on an unwrapped hand, for ground truth, several variants of the authors' method and two baselines, on typical and hard frames.">
+<link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@700&family=Inter:wght@400;600&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#fff,#0b0b0b);--ink:light-dark(#0b0b0b,#f2f2f2);--mute:light-dark(#555,#a8a8a8);--field:light-dark(#b8f5d0,#123b28)}
+*{box-sizing:border-box;min-width:0}body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 Inter,system-ui,sans-serif;overflow-x:clip}
+.band{padding-block:clamp(24px,4vw,48px);padding-inline:max(5vw,16px)}.wrap{max-width:1240px;margin:0 auto}
+.field{background:var(--field)}
+h1,h2{font-family:"Space Grotesk",Inter,sans-serif;line-height:1.05;margin:0 0 .4em}h1{font-size:clamp(30px,4.4vw,48px)}h2{font-size:clamp(22px,2.6vw,30px);margin-top:1.2em}
+p,ul{max-width:72ch}li{margin:.3em 0}.note{color:var(--mute);font-size:14px}
+figure{margin:16px 0 28px}figure img{width:100%;height:auto;display:block;background:#fff;border-radius:4px}
+figcaption{color:var(--mute);font-size:14px;margin-top:6px;max-width:80ch}
+</style></head><body>
+<section class="band"><div class="wrap">
+<h1>Learned depth holds up on typical frames and breaks on occluded ones</h1>
+<p>DexYCB lcd_v1, every method wrist-aligned to the ground truth, as the benchmark scores it. <b>True depth</b> is our model given the true hand-object depth ratio; <b>Learned depth</b> is the full pipeline (v2 head, 4-sample consensus, grounding pass: cons4); <b>Learned + size</b> adds the known-dimensions depth fit where it agrees with the head within 5%. The two learned columns share one hand: the size fit only moves the object.</p>
+<ul>
+<li>On typical frames the learned-depth grasp is hard to tell from the true-depth one, and both beat HORT and HOISDF on object shape (HORT's clouds are blobby, HOISDF often flips the object).</li>
+<li>Contact is where it shows: the learned rows find the right fingertips on most typical frames, and HORT tends to paint large rings.</li>
+<li>The hard frames (80–95th percentile of error, the most occluded) show the size fit's failure mode: with the object mostly hidden, a wrong completion has the wrong size, and the fit pushes it centimetres along the ray (marker, scissors, tuna can). There HORT is often better.</li>
+</ul>
+<p class="note">Frames: the median frame of the Learned + size row for each of the 15 objects, then 5 hard frames. Labels: object Chamfer distance (mm) and contact F1 at 3 mm against the ground-truth contact map. The bowl's true-depth row is a known bad hand fit (82 mm).</p>
+</div></section>
+<section class="band field"><div class="wrap"><h2>Grasps: camera view, then turned 90°</h2></div></section>
+<section class="band"><div class="wrap">
+<figure><img src="grasps_median_0.jpg" alt="Grasp renders, median frames 1 to 5"><figcaption>Median frames 1–5: cracker box, sugar box, tomato soup can, mustard bottle, tuna fish can.</figcaption></figure>
+<figure><img src="grasps_median_1.jpg" alt="Grasp renders, median frames 6 to 10"><figcaption>Median frames 6–10: pitcher base, bleach cleanser, bowl, mug, power drill.</figcaption></figure>
+<figure><img src="grasps_median_2.jpg" alt="Grasp renders, median frames 11 to 15"><figcaption>Median frames 11–15: wood block, scissors, large marker, extra large clamp, foam brick.</figcaption></figure>
+<figure><img src="grasps_hard_0.jpg" alt="Grasp renders, hard frames"><figcaption>Hard frames: 46–83% of the object hidden by the hand.</figcaption></figure>
+</div></section>
+<section class="band field"><div class="wrap"><h2>Contact maps</h2>
+<p>Top: each method's hand on MANO's UV layout, every vertex coloured by its distance to that method's own object (dark red under 3 mm, black outline = contact, grey at 15 mm). Bottom: the object from the camera, painted with its distance to the method's own hand.</p></div></section>
+<section class="band"><div class="wrap">
+<figure><img src="contact_median_0.jpg" alt="Contact maps, median frames 1 to 5"></figure>
+<figure><img src="contact_median_1.jpg" alt="Contact maps, median frames 6 to 10"></figure>
+<figure><img src="contact_median_2.jpg" alt="Contact maps, median frames 11 to 15"></figure>
+<figure><img src="contact_hard_0.jpg" alt="Contact maps, hard frames"></figure>
+</div></section>
+</body></html>
