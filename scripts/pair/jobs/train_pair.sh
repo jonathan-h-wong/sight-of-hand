@@ -9,9 +9,14 @@ EH=${EH:-$T/encoded_box_hand}; EO=${EO:-$T/encoded_box_obj}; J=s3://xray-hands/w
 mkdir -p $W/ch $W/co $W/geo
 for E_D in "$EH $W/ch" "$EO $W/co"; do
   set -- $E_D
-  for t in $(seq -f "train_%g" 0 $((N - 1))) val; do aws s3 cp --quiet $1/$t.tar - | tar -xf - -C $2; done
+  # download to files in parallel (ranged multipart GETs); a single streamed pipe has crawled at <2 MB/s on some pods
+  mkdir -p $W/dl
+  for t in $(seq -f "train_%g" 0 $((N - 1))) val; do
+    (f=$W/dl/$(basename $2)_$t.tar; aws s3 cp --quiet $1/$t.tar $f && tar -xf $f -C $2 && rm -f $f; echo "got $1/$t") &
+  done
   for f in $(aws s3 ls $1/ | awk '/crop_geo_.*\.parquet/{print $4}'); do aws s3 cp --quiet $1/$f $W/geo/$(basename $2)_$f; done
 done
+wait
 python3 - <<'PY'
 import glob, os, pandas as pd
 for root in ("/workspace/ch", "/workspace/co"):
