@@ -1062,3 +1062,22 @@ Reading it honestly:
 - Open issue: our hand-object penetration on ARCTIC is high (max depth median 2.6 mm, > 5 mm on 37% of frames, vs
   0.1-0.3 mm mean on HO3D / HOI4D). Unverified hypothesis: articulated objects (open boxes, laptops) reconstructed
   closed. HORT's penetration is not scored, so no comparison.
+
+### HO3D with the depth sensor (Dec 25)
+
+Same model and frames, `--obj-depth sensor` (scripts/pair/eval_pair.py, sensor_rho): the first pass's front surfaces
+are scale-registered to HO3D's aligned depth along shared rays (depth from raw HO3D_v3.zip, (R + 256 G) x 0.000125 m,
+checked against the GT hand front surface: within 4 mm median). Synthetic perfect depth recovers rho to 0.4%. HOI4D (depth
+videos not in our copy) and ARCTIC (RGB only) have no sensor depth.
+
+| HO3D (303) | learned (monocular) | sensor | HORT |
+|---|---|---|---|
+| rho error median / mean / p90 % | 2.45 / 3.22 / 6.62 | 1.61 / 2.32 / 4.89 | |
+| object CD mean / median | 12.1 / 8.7 | **7.4 / 5.6** | 8.6 / 6.9 |
+| object F@5 / F@10 | 0.41 / 0.63 | **0.56 / 0.78** | 0.42 / 0.70 |
+| contact F@5 hand / object | 0.53 / 0.43 | 0.58 / 0.52 | **0.90 / 0.55** |
+| hand MPJPE mean / median | 12.7 / 9.0 | 11.2 / 8.1 | **3.8 / 3.4** |
+
+With the sensor, our object reconstruction beats HORT on HO3D (mean and median CD, F@5, F@10; better on 62% of frames)
+even though HO3D favours HORT (its hand model trained on these sequences); sensor beats learned on 72% of frames for
+the object. The hand stays HORT's on HO3D. Sensor holes: 6-7% of part pixels at the median; 1% of frames fell back.
