@@ -1032,3 +1032,33 @@ better tail), even though DexYCB's GT was fitted partly to this depth (which fla
 larger on the hand (median 7.5 mm) than the object (3.1 mm): finger edges and thin structures. Holes are small at the
 median (3% hand, 2% object pixels) but over 10% on 11% / 14% of frames. Sensor and two-view errors are nearly
 uncorrelated (r = 0.19; the sensor wins 41% of frames), so the two would combine.
+
+## Held-out benchmark v2: the single M3 model vs HORT (Dec 25)
+
+Every usable val contact frame of HO3D (303) and HOI4D (230), 300 of ARCTIC (21 sequences), from sequences M3 never
+trained on (keys s3://xray-hands/work/m3/eval_m3val_v2, GT s3://xray-hands/eval/m3_heldout_v2/<ds>/gt.npz). Ours = one
+model everywhere: m3r_pair + M3 stage 2 + v2b registration head, learned (monocular) depth, exchange on, MANO fit to
+the predicted hand; GT boxes + jitter and GT modal matte. HORT: GT boxes, its own WiLoR hand. mm; scored with the
+DexYCB scorer unchanged (launch: scripts/m3/jobs/launch_heldout_v2.sh).
+
+| | HO3D ours | HO3D HORT | HOI4D ours | HOI4D HORT | ARCTIC ours | ARCTIC HORT |
+|---|---|---|---|---|---|---|
+| hand MPJPE mean / median | 12.7 / 9.0 | **3.8 / 3.4** | **10.9 / 8.1** | 24.6 / 22.4 | 17.3 / **11.7** | **15.4** / 12.6 |
+| hand PA-MPJPE mean | 6.7 | **2.5** | **6.6** | 8.9 | 8.9 | **6.4** |
+| object CD mean / median | 12.1 / 8.7 | **8.6 / 6.9** | **10.6 / 6.5** | 20.9 / 17.6 | **16.3 / 9.9** | 30.1 / 23.1 |
+| object F@5 / F@10 | 0.41 / 0.63 | **0.42 / 0.70** | **0.49 / 0.71** | 0.23 / 0.40 | **0.38 / 0.60** | 0.16 / 0.32 |
+| contact F@5 hand / object | 0.53 / 0.43 | **0.90 / 0.55** | **0.52 / 0.46** | 0.23 / 0.16 | **0.40 / 0.33** | 0.35 / 0.19 |
+| ours better per frame (hand / object) | 4% / 43% | | 96% / 77% | | 55% / 79% | |
+| learned rho error median / mean / p90 % | 2.45 / 3.22 / 6.62 | | 1.49 / 2.07 / 4.25 | | 0.73 / 1.49 / 3.21 | |
+
+Reading it honestly:
+- HO3D favours HORT by contamination: our HO3D val sequences are carved from HO3D's official train split, which WiLoR
+  (HORT's hand) trained on; 3.4 mm median MPJPE is train-set accuracy. HO3D is also our worst depth set (rho 2.45%).
+- HOI4D: a clear win on every metric, but M3 trained on other HOI4D sequences and HORT never saw HOI4D, so part of the
+  gap is domain familiarity.
+- ARCTIC (neither method trained on these subjects' frames for HORT; M3 trained on other ARCTIC sequences): objects
+  are a large win (CD median 9.9 vs 23.1, F@10 0.60 vs 0.32), contact a win, hands split (median ours, mean and
+  PA-MPJPE HORT).
+- Open issue: our hand-object penetration on ARCTIC is high (max depth median 2.6 mm, > 5 mm on 37% of frames, vs
+  0.1-0.3 mm mean on HO3D / HOI4D). Unverified hypothesis: articulated objects (open boxes, laptops) reconstructed
+  closed. HORT's penetration is not scored, so no comparison.
