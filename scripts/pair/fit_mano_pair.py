@@ -48,7 +48,7 @@ def pa_mpjpe(P, G):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--run", action="append", required=True, help="row=dir (dir holds meshes/<key>__<part>__<row>.ply)")
+    ap.add_argument("--run", action="append", required=True, help="row=dir[@meshrow] (dir holds meshes/<key>__<part>__<row>.ply; @meshrow keeps only that row's files)")
     ap.add_argument("--meta", required=True, help="prep meta_val.parquet (side)")
     ap.add_argument("--data", default="/workspace/data")
     ap.add_argument("--prefix", default="train/b0_dexycb_s0_v1")
@@ -70,7 +70,8 @@ def main():
     runs = dict(r.split("=", 1) for r in a.run)
     preds = {}  # (key, row) -> {part: (V, F)}
     for row, d in runs.items():
-        for f in (Path(d) / "meshes").glob("*.ply"):
+        d, _, mrow = d.partition("@")  # row=dir@meshrow: only that row's meshes (dirs holding several rows)
+        for f in (Path(d) / "meshes").glob(f"*__{mrow}.ply" if mrow else "*.ply"):
             parts = f.stem.split("__")
             key, part = "__".join(parts[:-2]), parts[-2]
             preds.setdefault((key, row), {})[part] = f
