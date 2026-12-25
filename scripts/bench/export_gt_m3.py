@@ -28,7 +28,7 @@ BUCKET = "xray-hands"
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--dataset", required=True, choices=["ho3d", "hoi4d", "arctic"])
+    ap.add_argument("--dataset", required=True, choices=["ho3d", "hoi4d", "arctic", "oakink"])
     ap.add_argument("--keys", required=True)
     ap.add_argument("--lcd-gt", required=True, help="DexYCB lcd_v1 gt.npz (J_regressor, tips, perm, mano_f)")
     ap.add_argument("--out", required=True)
