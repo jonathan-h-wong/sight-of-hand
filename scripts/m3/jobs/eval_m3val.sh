@@ -21,11 +21,15 @@ for ds in ${SETS:-ho3d hoi4d arctic}; do
   aws s3 cp --quiet $E/keys_$ds.txt $W/$ds/keys.txt
   SD=""
   if [ -n "${SENSOR:-}" ]; then aws s3 sync --quiet $SENSOR/$ds $W/sensor/$ds; SD="--sensor-dir $W/sensor/$ds"; fi
+  HF=""  # HAND_FROM: S3 prefix with {ds} of <key>.npz predicted hands (hand_v_cam, the HORT run's WiLoR); mirror flags from GT
+  if [ -n "${HAND_FROM:-}" ]; then aws s3 sync --quiet ${HAND_FROM//\{ds\}/$ds} $W/wilor/$ds --exclude "*" --include "*.npz"
+    aws s3 cp --quiet s3://xray-hands/eval/m3_heldout_v2/$ds/gt.npz $W/$ds/gt.npz
+    HF="--hand-from $W/wilor/$ds --hand-mirror-gt $W/$ds/gt.npz"; fi
   for dm in ${OBJ_DEPTHS:-gt}; do
     if [ "$dm" = gt ]; then R=${ROW:-pair}; O=$OUT/eval_$ds; else R=${ROW:-pair}_$dm; O=$OUT/eval_${ds}_$dm; fi
     python3 /root/code/scripts/pair/eval_pair.py --meta $W/$ds/meta_val.parquet --obj-geo $W/$ds/obj_geo_val.parquet \
       --keys $W/$ds/keys.txt --prefix train/m3_${ds}_v1 --pair $W/lora/PAIR.pt \
       --lora-512-hand $W/lora/LORA_512_HAND.pt --lora-512-obj $W/lora/LORA_512_OBJ.pt \
-      --row $R --out $O --obj-depth $dm $RH $([ "$dm" = sensor ] && echo $SD) ${EVAL_ARGS:-}
+      --row $R --out $O --obj-depth $dm $RH $([ "$dm" = sensor ] && echo $SD) $HF ${EVAL_ARGS:-}
   done
 done

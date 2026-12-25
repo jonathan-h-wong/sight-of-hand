@@ -317,6 +317,13 @@ def main():
     ap.add_argument("--rho-head", help="--obj-depth learned: scripts/rho/train_rho.py checkpoint (rho_head.pt). Both "
                     "slots run stage 1 with the exchange off (r-free latents), the head reads them and the crops' "
                     "records, r_obj = exp(mu) * r_hand")
+    ap.add_argument("--hand-from", help="--obj-depth learned: a dir of <key>.npz with hand_v_cam (778,3), a predicted MANO "
+                    "hand in the image camera (sight-of-hand-eval hort/dump.py: WiLoR). It replaces the generated hand: "
+                    "moved along its ray to the hand crop's depth, voxelized and encoded into the hand slot's stage 1 "
+                    "latent for the registration head, and output as the hand mesh (also as <out>/fits/<key>__hand__"
+                    "<row>_mano.ply, so no MANO fit is needed)")
+    ap.add_argument("--hand-mirror-gt", help="--hand-from: gt.npz with keys + mirror (M3 held-out): mirrored frames' hands "
+                    "were predicted on the mirrored image, so x -> -x back to the original camera")
     ap.add_argument("--rho-head-extra", help="--obj-depth learned: a second head scored on the same first-pass latents "
                     "(rows: rho_extra); not used for placement")
     ap.add_argument("--out", required=True)
@@ -393,7 +400,15 @@ def main():
     fdt = next(fm.parameters()).dtype
     ddt = next(dec.parameters()).dtype
     ss_enc, dec_res = None, (64, 64, 64)
-    if a.first_k > 1:
+    wmir = {}
+    if a.hand_from:
+        if a.obj_depth != "learned":
+            raise SystemExit("--hand-from needs --obj-depth learned")
+        (out / "fits").mkdir(parents=True, exist_ok=True)
+        if a.hand_mirror_gt:
+            zg = np.load(a.hand_mirror_gt)
+            wmir = {str(k): int(v) for k, v in zip(zg["keys"], zg["mirror"])}
+    if a.first_k > 1 or a.hand_from:
         from sight_of_hand.pair.ss_decoder import SSEncoder
         ss_enc = SSEncoder.load("/workspace/ss_enc.safetensors").to("cuda").eval()
     meshes = Meshes(a.data)
@@ -431,6 +446,7 @@ def main():
             jpg = (Path(a.image_dir) / f"{key}.jpg").read_bytes() if a.image_dir else raw[key]["jpg"]
             rgba = full_rgba(jpg, raw[key]["png"])
             xl = None  # the first pass's latents (--obj-depth learned), for --refine-t0
+            wilor = None
             if a.obj_depth != "gt":
                 r_h, r_o = gh["r"], BC.part_distance(ov)
                 rr_ = {**base, "part": "rho", "mode": a.obj_depth, "rho_gt": r_o / r_h, "r_hand": r_h}
@@ -513,6 +529,18 @@ def main():
                             xl = ss_enc(vote.float()).float()
                     else:
                         xl = sample_free(fm, smp, sp, cs, [HAND, OBJ], a.seed).float()
+                    if a.hand_from:  # the predicted (WiLoR) hand replaces the generated one in the hand slot
+                        Wv = np.load(Path(a.hand_from) / f"{key}.npz")["hand_v_cam"].astype(np.float64)
+                        if wmir.get(key, 0):
+                            Wv[:, 0] *= -1.0
+                        c_ = (Wv.min(0) + Wv.max(0)) / 2
+                        dW = float(np.linalg.norm(c_))
+                        Wv = Wv + c_ / dW * (r_h - dW)
+                        wilor = (Wv, hf_gt)
+                        with torch.no_grad():
+                            occw = torch.as_tensor(gt_cells(Wv, hf_gt, gh), device="cuda")[None]
+                            xl = torch.cat([ss_enc(occw.float()).float(), xl[1:2]])
+                        rr_.update(wilor_depth_err_mm=(dW - r_h) * 1000.0)
                     tt_ = lambda v: torch.as_tensor(np.asarray(v), device="cuda").float()[None]  # noqa: E731
                     geo_args = (tt_(gh["R"]), tt_(gh["L_n"]).view(1), tt_(go0["R"]), tt_(go0["L_n"]).view(1))
                     pts = None
@@ -644,6 +672,8 @@ def main():
                     rc = {**base, "part": p, "mode": "cascade512"}
                     V, Fc = np.zeros((0, 3)), np.zeros((0, 3), np.int64)
                     try:
+                        if p == "hand" and wilor is not None:
+                            raise StopIteration
                         lora.load_lora(pipe.models["shape_slat_flow_model_512"], sd512[p])
                         d32 = torch.nn.functional.max_pool3d(occ[i:i + 1].float(), 2, 2, 0) > 0.5
                         coords = torch.argwhere(d32)[:, [0, 2, 3, 4]].int()
@@ -659,6 +689,13 @@ def main():
                             ps = surface(V, Fc, 40000, 2)[0] * 1000
                             rc.update(fs(ps, gt[p], TAUS_MM))
                             rc.update(contact_scores(ps, gt[p], cmask[p]))
+                    except StopIteration:
+                        V, Fc = wilor
+                        ps = surface(V, Fc, 40000, 2)[0] * 1000
+                        rc.update(fs(ps, gt[p], TAUS_MM))
+                        rc.update(contact_scores(ps, gt[p], cmask[p]))
+                        import trimesh
+                        trimesh.Trimesh(V, Fc, process=False).export(out / "fits" / f"{key}__hand__{row_name}_mano.ply")
                     except Exception as e:
                         rc["error"] = repr(e)[:300]
                         print(f"[error] {key} {p}: {e}", flush=True)
