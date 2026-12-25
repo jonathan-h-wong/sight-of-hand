@@ -1056,7 +1056,7 @@ Reading it honestly:
   (HORT's hand) trained on; 3.4 mm median MPJPE is train-set accuracy. HO3D is also our worst depth set (rho 2.45%).
 - HOI4D: a clear win on every metric, but M3 trained on other HOI4D sequences and HORT never saw HOI4D, so part of the
   gap is domain familiarity.
-- ARCTIC (neither method trained on these subjects' frames for HORT; M3 trained on other ARCTIC sequences): objects
+- ARCTIC (M3 trained on other ARCTIC sequences; HORT's ARCTIC exposure not checked): objects
   are a large win (CD median 9.9 vs 23.1, F@10 0.60 vs 0.32), contact a win, hands split (median ours, mean and
   PA-MPJPE HORT).
 - Open issue: our hand-object penetration on ARCTIC is high (max depth median 2.6 mm, > 5 mm on 37% of frames, vs
