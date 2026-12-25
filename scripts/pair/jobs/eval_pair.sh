@@ -24,6 +24,8 @@ if [ -n "${AMODAL:-}" ]; then mkdir -p $W/am; aws s3 cp --quiet $AMODAL/val.tar 
 if [ -n "${IMAGES_TAR:-}" ]; then mkdir -p $W/img; aws s3 cp --quiet $IMAGES_TAR - | tar -xf - -C $W/img
   WA="$WA --image-dir $W/img/$IMAGES_DIR"; fi
 if [ -n "${RHO_HEAD:-}" ]; then aws s3 cp --quiet $RHO_HEAD $W/rho_head.pt; WA="$WA --rho-head $W/rho_head.pt"; fi
+# SENSOR: S3 prefix of <key>.png aligned depth (mm) for --obj-depth sensor
+if [ -n "${SENSOR:-}" ]; then aws s3 sync --quiet $SENSOR $W/sensor; WA="$WA --sensor-dir $W/sensor"; fi
 if [ -n "${RHO_HEAD_EXTRA:-}" ]; then aws s3 cp --quiet $RHO_HEAD_EXTRA $W/rho_extra.pt; WA="$WA --rho-head-extra $W/rho_extra.pt"; fi
 if [ -n "${PAIR_REFINE:-}" ]; then aws s3 cp --quiet $PAIR_REFINE $W/lora/PAIR_REFINE.pt; WA="$WA --pair-refine $W/lora/PAIR_REFINE.pt"; fi  # stage 1.2 grounding LoRAs
 cd $PX
