@@ -280,6 +280,8 @@ def main():
     ap.add_argument("--xrank", type=int, default=128)
     ap.add_argument("--first-k", type=int, default=1, help="consensus first pass (--obj-depth learned): K stage 1 "
                     "samples per part, 50%% voxel vote, re-encoded (stage 1 encoder) as the head's and stage 1.2's input")
+    ap.add_argument("--rho-only", action="store_true", help="registration rows only: skip the refinement pass and "
+                    "stage 2 (no meshes)")
     ap.add_argument("--loop-rounds", type=int, default=1, help="--obj-depth learned with --pair-refine: rounds of "
                     "(stage 1.2 pass at rho -> stage 2) with the registration head re-run on each round's refined latents "
                     "to give the next round's rho; rows <row>_r<i>, one per round")
@@ -568,6 +570,12 @@ def main():
                     rho = float(torch.exp(mu)[0])
                     rr_.update(rho_learned=rho, log_sigma=float(ls[0]), seconds_learned=time.time() - tsec,
                                lat_mean=float(xl.mean()), lat_std=float(xl.std()))
+                    if a.first_k > 1 and rho_head is not None and not hasattr(rho_head, "pts_in"):
+                        # the head on each consensus seed alone: seed spread as a per-frame confidence
+                        with torch.no_grad(), torch.autocast("cuda", torch.bfloat16):
+                            for q in range(a.first_k):
+                                mq, lq = rho_head(xk[2 * q:2 * q + 1].float(), xk[2 * q + 1:2 * q + 2].float(), *geo_args)
+                                rr_.update({f"rho_seed{q}": float(torch.exp(mq)[0]), f"log_sigma_seed{q}": float(lq[0])})
                     if rho_extra is not None:
                         mu2, ls2 = run_head(rho_extra)
                         rr_.update(rho_extra=float(torch.exp(mu2)[0]), log_sigma_extra=float(ls2[0]))
@@ -577,7 +585,7 @@ def main():
                 print(f"[rho] gt {r_o / r_h:.3f} used {rho:.3f}", flush=True)
                 geos["obj"] = with_depth(geos["obj"], rho * r_h)
             loop_geo = None  # --loop-rounds: geometry args of the head, set in the learned branch
-            for rnd in range(a.loop_rounds):
+            for rnd in range(0 if a.rho_only else a.loop_rounds):
                 imgs, cams, conds = {}, {}, {}
                 for p in ("hand", "obj"):
                     im = C.crop_image(rgba, K, geos[p]).astype(np.float32)
