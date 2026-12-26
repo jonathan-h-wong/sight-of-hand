@@ -1138,6 +1138,26 @@ fit's wrist ("aligned") fixes that.
 Best monocular DexYCB row. On OakInk WiLoR's hand is worse than ours (14.1 vs 9.3) and the swap hurts the object too:
 WiLoR's edge is in-domain. Our generated hand is the better choice out of domain.
 
+Ablation: which hand to register with. ρ error, the head reading the encoded WiLoR hand vs our generated hand:
+
+| set | ρ err median WiLoR / generated | mean | > 4% | WiLoR ρ better |
+|---|---|---|---|---|
+| DexYCB (495) | **1.06** / 1.33 | **1.60** / 1.80 | 7% / 8% | 54% |
+| OakInk (297) | 1.99 / **1.67** | 2.62 / **2.34** | 21% / **16%** | 44% |
+
+What drives it is the hand's global pose, not its articulation:
+- Articulation barely matters: per-frame ρ-error difference vs PA-MPJPE difference, Spearman 0.06 (DexYCB) / 0.07
+  (OakInk). On OakInk the two hands' PA-MPJPE is nearly equal (5.98 vs 5.78) yet WiLoR's ρ is worse.
+- Global pose matters: vs MPJPE difference (wrist-aligned, no rotation / scale fit) Spearman 0.14 / 0.19. On OakInk,
+  frames where WiLoR's MPJPE is > 3 mm worse than ours (170 of 296) have WiLoR ρ better on only 38% (median 2.36 vs
+  1.67); where WiLoR is > 3 mm better (55), WiLoR wins 55% (1.41 vs 1.81). DexYCB shows the same pattern (59% / 43%).
+- Reading: the head places the object by how the two parts' surfaces sit relative to each other. A hand rotated or
+  scaled wrongly relative to the image puts the contact surfaces in the wrong place, and the head slides the object to
+  match. Our generated hand comes from the same image through the same model and crop geometry as the object, so the two
+  parts agree with the image and with each other. WiLoR is a separate network: in-domain (DexYCB, which it trained on)
+  its global pose is accurate and its clean mesh resembles the encoded GT shapes the head was trained on, so it
+  registers better; out of domain its global pose drifts (MPJPE 14.1 vs 9.3) and registration suffers.
+
 ### Exchange / bridge: what refinement does at learned depth
 
 Exchange on vs off at learned depth: object CD −0.00 mm median (50% of frames better); bridge5 +0.06 mm. The refinement
