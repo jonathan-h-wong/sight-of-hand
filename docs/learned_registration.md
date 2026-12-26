@@ -1081,3 +1081,131 @@ videos not in our copy) and ARCTIC (RGB only) have no sensor depth.
 With the sensor, our object reconstruction beats HORT on HO3D (mean and median CD, F@5, F@10; better on 62% of frames)
 even though HO3D favours HORT (its hand model trained on these sequences); sensor beats learned on 72% of frames for
 the object. The hand stays HORT's on HO3D. Sensor holes: 6-7% of part pixels at the median; 1% of frames fell back.
+
+## Dec 25–26: OakInk unseen objects, WiLoR hands, sensor / rendered depth, ghost loop, seed spread, depth averaging
+
+All rows are the single M3 model (stage 1 `m3r_pair` step 30k, stage 2 `m3r_hand_512` / `m3r_obj_512`, head
+`rho_m3_v2b`) unless stated. Score tables: `s3://xray-hands/work/bench/scores_dec26/` (rows.parquet per row set); analysis and launch scripts in `scripts/bench/analysis/` (scratch paths inside).
+
+### OakInk-Image v2, unseen objects (298 frames, 100 objects none in training; one random camera per sequence)
+
+Built with `scripts/m3/build_oakink.py` (multi-disk zip reader `scripts/m3/splitzip.py`), boxes and CPU obj_geo
+(`scripts/m3/obj_geo_cpu.py`), GT `s3://xray-hands/eval/m3_heldout_v2/oakink/gt.npz`. Rendered depth: GT hand + object
+ray-cast to a uint16 mm PNG (`scripts/m3/render_depth.py`), fed to the sensor path; it is noise-free, an upper bound for
+a real sensor.
+
+| row | hand MPJPE med | obj CD med / mean | F@5 / F@10 | contact F@5 obj / hand |
+|---|---|---|---|---|
+| ours, learned (monocular) | 9.28 | 9.45 / 15.31 | 0.38 / 0.59 | 0.37 / 0.54 |
+| ours, rendered depth | **8.70** | **5.89 / 10.25** | **0.53 / 0.76** | **0.49 / 0.56** |
+| WiLoR hand at our wrist | 14.12 | 10.15 / 15.80 | 0.37 / 0.57 | 0.36 / 0.36 |
+| HORT | 14.12 | 8.13 / 10.61 | 0.39 / 0.63 | 0.37 / 0.36 |
+
+- Monocular: better hand (better on 69% of frames) and hand contact; object CD worse (better on 45% of frames).
+  The object deficit is the ρ tail: frames with ρ error < 1% (n 87) beat HORT 5.7 vs 6.3 mm (62% of frames); > 4%
+  (n 49, 16%) 28.8 vs 9.3 (12%). corr(obj CD, ρ error) = 0.48.
+- With depth, every metric beats HORT, mean included (better on 64% of frames): the generated shapes are good on unseen
+  objects; the monocular gap is registration.
+
+### DexYCB with the real depth sensor (lcd_v1, 495 frames; aligned_depth_to_color from the raw tarballs)
+
+| row | hand MPJPE med | obj CD med / mean | F@5 / F@10 | contact F@5 obj |
+|---|---|---|---|---|
+| learned (monocular) | 8.75 | 6.90 / 10.64 | 0.47 / 0.70 | 0.46 |
+| sensor | 8.36 | **5.33** / 23.28 | 0.55 / 0.75 | 0.54 |
+| sensor, gated by agreement with learned (≤ 5%) | — | 5.33 / **9.19** | **0.56 / 0.77** | **0.55** |
+| HORT | 7.92 | 7.54 / 8.59 | 0.40 / 0.68 | 0.42 |
+
+- 42 frames have sensor ρ error > 5%, 38 of them from two of the eight cameras (841412060263: 27, 839512060362: 11);
+  the other six cameras are clean. A depth-quality problem at those viewpoints.
+- Gate: use the sensor ρ unless it differs from the learned ρ by > 5% (87% of frames use the sensor). 3–8% thresholds
+  behave alike, but the threshold was picked on these frames: confirm on validation.
+
+### WiLoR hand in place of the generated hand (`--hand-from`)
+
+WiLoR in-camera hands (from the HORT dumps) encoded with the TRELLIS ss encoder into the hand slot. WiLoR's absolute
+depth is off by a median ~50 mm, so its mesh is moved to the oracle hand distance like ours. Raw, its lateral wrist error
+(median 10.2 mm vs 5.1 for our MANO fit) drags the object at wrist alignment; translating it so its wrist sits on our
+fit's wrist ("aligned") fixes that.
+
+| DexYCB (495) | hand MPJPE med / PA mean | obj CD med / mean | F@5 / F@10 | contact obj |
+|---|---|---|---|---|
+| ours | 8.75 / 7.39 | 6.90 / 10.64 | 0.47 / 0.70 | 0.46 |
+| WiLoR raw | 7.93 / 4.63 | 8.03 / 10.82 | 0.37 / 0.65 | 0.38 |
+| WiLoR aligned | **7.93 / 4.63** | **6.31** / 9.65 | **0.50 / 0.73** | **0.49** |
+| HORT | 7.92 / 4.63 | 7.54 / **8.59** | 0.40 / 0.68 | 0.42 |
+
+Best monocular DexYCB row. On OakInk WiLoR's hand is worse than ours (14.1 vs 9.3) and the swap hurts the object too:
+WiLoR's edge is in-domain. Our generated hand is the better choice out of domain.
+
+### Exchange / bridge: what refinement does at learned depth
+
+Exchange on vs off at learned depth: object CD −0.00 mm median (50% of frames better); bridge5 +0.06 mm. The refinement
+moves the object toward the true depth by ~0.1 of the needed shift (placement slope 0.88 → 0.76–0.79) and the validation
+loss is equal on/off. It helps the hand (MPJPE 9.40 → 8.3–8.75). The contribution is neural registration (+ sensor),
+the generative prior fine-tuned on M3, and contact from meshes — not the joint lift.
+
+### Why a finer sweep does not help
+
+The v2 sweep (31 candidates over ±15%, soft-argmax) is already a fixed point: 151 candidates at 0.2%, a second fine pass,
+and re-centring all give the same error (0.69% contact median). The scorer is smooth in ρ and its peak is already found
+to well under 1%; the limit is what it sees (8^3 tokens per part, generated surfaces 2–5 mm off), not how it is
+searched. v4 (fine tokens) was worse than its coarse sweep; v5 (decoded surface points) helped only on clean shapes.
+
+### Ghost + registration loop (`--loop-rounds 2`, s0 DexYCB model, cons4 + ghost σ 2.9)
+
+Round 1 is the ghost eval (completes the partial run above); round 2 re-runs the head on round 1's refined latents and
+refines again at that ρ. ρ on 412 frames:
+
+| estimate | median | mean | > 4% |
+|---|---|---|---|
+| round 0 (first guess) | **1.06%** | **1.59%** | **9%** |
+| round 1 (head on refined shapes) | 1.59% | 1.99% | 11% |
+| round 2 | 1.66% | 2.08% | 13% |
+
+The head drifts on refined shapes (it was trained on first-pass stage 1 latents). The loop is a dead end with this
+head; it would need one trained on refined latents. Round 2 MANO fits were not completed (115 frames).
+Round 1 (ghost) object / hand scores: pending at time of writing (scoring ran locally, Dec 26).
+
+### Touch / hover vs depth error: two different predictions
+
+- Touch vs hover is a property of the scene (is the hand touching?). The head's σ detects it (AUROC 0.77; DexYCB 0.91):
+  contact pins the depth (one placement where the surfaces meet without passing through each other), so the head is
+  sharp; hovering leaves the gap open, so σ widens.
+- Depth error is a property of our estimate (is ρ̂ wrong?). Seed spread detects it: run the head on K independently
+  sampled stage 1 pairs; if they disagree the image does not pin the geometry and any single answer is unreliable.
+- They are complementary: σ is a weak error detector, seed spread a weak touch detector.
+
+DexYCB, head on each of 4 seeds (stage 1 only, `--first-k 4 --rho-only`; 400 of 495 frames, shards hit the 3 h limit):
+
+| signal | Spearman with ρ error | AUROC, error > 4% |
+|---|---|---|
+| head σ | 0.23 | 0.69 |
+| seed spread (std of log ρ over 4 seeds) | **0.34** | **0.80** |
+| σ + spread (rank sum) | 0.34 | 0.78 |
+
+Coverage by seed spread, ours vs HORT on the same frames (object CD mm, F@5):
+
+| kept | CD median | CD mean | F@5 |
+|---|---|---|---|
+| 100% | **7.24** vs 7.72 | 10.77 vs **8.79** | **0.46** vs 0.39 |
+| 80% | **6.62** vs 7.45 | 8.32 vs 8.23 | **0.49** vs 0.40 |
+| 60% | **5.93** vs 7.44 | **7.66** vs 8.01 | **0.51** vs 0.41 |
+| 50% | **5.65** vs 7.40 | **7.38** vs 7.88 | **0.52** vs 0.42 |
+
+Object contact stays ahead (~0.47 vs 0.42); hand MPJPE level. σ alone on OakInk: HORT keeps the object lead at every
+coverage (σ–error Spearman 0.34 there); seed spread on OakInk not yet run.
+
+### Depth averaging (`--rho-avg`: geometric mean of the head over 4 seeds)
+
+From the seed run: median ρ error 1.32% (one seed) → 1.18% (mean of 4), mean 1.83 → 1.72. Full evals with `--rho-avg`
+were cut off when the RunPod balance ran out (Dec 26); saved frames, ρ only (no MANO fits yet):
+
+| set | frames | single median / mean / > 4% | averaged median / mean / > 4% | averaged better |
+|---|---|---|---|---|
+| DexYCB | 376 | 1.38 / 1.92 / 9% | **1.26 / 1.80 / 8%** | 55% |
+| OakInk | 199 | 1.62 / 2.27 / 17% | 1.66 / **2.19 / 13%** | 53% |
+
+Saved: `avg_dex_0..5` (397 frames with meshes), `m3avg_oakink_0..2` (199). Not run: HO3D / HOI4D / ARCTIC. K = 16 test
+(`k16_dex_*`, 150 random frames, nested seeds 1/2/4/8/16; analysis `scripts/bench/analysis/kcov.py`) ~50 frames saved: too few.
+To finish: rerun the missing shards (the launcher skips existing jobs), MANO fits, score.
