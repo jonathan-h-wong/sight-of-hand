@@ -1165,7 +1165,17 @@ refines again at that ρ. ρ on 412 frames:
 
 The head drifts on refined shapes (it was trained on first-pass stage 1 latents). The loop is a dead end with this
 head; it would need one trained on refined latents. Round 2 MANO fits were not completed (115 frames).
-Round 1 (ghost) object / hand scores: pending at time of writing (scoring ran locally, Dec 26).
+Round 1 = the full ghost eval (488 common lcd_v1 frames, MANO fits, s0 DexYCB model; hand MPJPE is the mean):
+
+| row | hand MPJPE | obj CD med / mean | F@5 / F@10 | contact F@5 obj |
+|---|---|---|---|---|
+| ground5 | 12.04 | 6.13 / 9.19 | 0.51 / 0.74 | 0.50 |
+| cons4 | **11.29** | 5.84 / 9.50 | 0.52 / 0.74 | 0.51 |
+| ghost | 11.54 | **5.70** / 9.32 | 0.52 / **0.75** | 0.51 |
+| HORT | 9.14 | 7.54 / **8.59** | 0.40 / 0.68 | 0.42 |
+
+On the full set the ghost ties cons4: better on 49% of frames, median per-frame CD difference +0.04 mm. The partial
+run's tail gain (mean CD −0.41, F@10 +3 points on 310 frames) did not hold. The ghost is not worth its extra stage.
 
 ### Touch / hover vs depth error: two different predictions
 
