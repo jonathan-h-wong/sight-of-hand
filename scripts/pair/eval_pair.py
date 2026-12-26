@@ -280,6 +280,8 @@ def main():
     ap.add_argument("--xrank", type=int, default=128)
     ap.add_argument("--first-k", type=int, default=1, help="consensus first pass (--obj-depth learned): K stage 1 "
                     "samples per part, 50%% voxel vote, re-encoded (stage 1 encoder) as the head's and stage 1.2's input")
+    ap.add_argument("--rho-avg", action="store_true", help="with --first-k K: use the geometric mean of the head's "
+                    "estimates on the K seeds as rho")
     ap.add_argument("--rho-only", action="store_true", help="registration rows only: skip the refinement pass and "
                     "stage 2 (no meshes)")
     ap.add_argument("--loop-rounds", type=int, default=1, help="--obj-depth learned with --pair-refine: rounds of "
@@ -576,6 +578,10 @@ def main():
                             for q in range(a.first_k):
                                 mq, lq = rho_head(xk[2 * q:2 * q + 1].float(), xk[2 * q + 1:2 * q + 2].float(), *geo_args)
                                 rr_.update({f"rho_seed{q}": float(torch.exp(mq)[0]), f"log_sigma_seed{q}": float(lq[0])})
+                        ls_seeds = [math.log(rr_[f"rho_seed{q}"]) for q in range(a.first_k)]
+                        rr_["rho_seed_spread"] = float(np.std(ls_seeds))
+                        if a.rho_avg:  # the geometric mean over the seeds replaces the head's estimate on the vote
+                            rho = float(math.exp(np.mean(ls_seeds)))
                     if rho_extra is not None:
                         mu2, ls2 = run_head(rho_extra)
                         rr_.update(rho_extra=float(torch.exp(mu2)[0]), log_sigma_extra=float(ls2[0]))
