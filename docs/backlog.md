@@ -33,8 +33,12 @@ Open ideas and unfinished runs, roughly in priority order. Costs are rough RunPo
   training a few dollars. Target: beat seed spread's AUROC 0.80.
 - **Generated novel views as extra inputs (small orbit).** A camera-controlled novel-view model renders a few views
   on a small orbit around the hand-object look-at point (a few degrees of azimuth / elevation), fed as noisy extra
-  views to generation (stock Pixal3D takes multiple views) and to registration. Caveats: the views carry the
-  novel-view model's own monocular depth guess, not new evidence; small angles give little parallax (a 1% rho error
+  views to generation (stock Pixal3D takes multiple views) and to registration: a pseudo depth sensor. The views
+  add knowledge from a much larger prior (video models learn 3D from huge amounts of motion), so if that model's
+  implicit relative depth beats ours (~1.3% rho) they improve accuracy directly; even if not, its errors differ from
+  ours, so fusing helps and cross-model disagreement is another failure signal. Caveats: unlike a real sensor, its
+  errors are tied to the input image's ambiguity (systematic, not independent noise), so averaging generated views
+  does not cancel them; small angles give little parallax (a 1% rho error
   is ~8 mm, ~0.7 mm lateral shift at 5 deg) while fidelity drops past ~15-20 deg; hands are hard for these models.
   Value is most likely an independent second opinion (different prior, different errors). Cheap test on OakInk,
   which has real calibrated views: replace a real second view with a generated one at the same pose, compare rho
