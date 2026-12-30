@@ -73,15 +73,12 @@ class _ICtx:
 
 def install(model, every=4, first=None, d=256, heads=8, ctx=None):
     """Add model.pair_imgx (ModuleDict keyed by block index; blocks every-1, 2*every-1, ...) and forward hooks that
-    read each block's cond argument (projected image features). ctx: their width (default: proj_linear's input).
+    read each block's cond argument (projected image features). ctx: their width (default: proj_in_channels, else cond_channels).
     Returns the block indices."""
     if hasattr(model, "pair_imgx"):
         return [int(k) for k in model.pair_imgx]
-    if not ctx:  # the projected features' width: the input of the blocks' own proj_linear (Pixal3D ProjectAttention)
-        ins = {m.proj_linear.in_features for m in model.modules() if isinstance(getattr(m, "proj_linear", None), nn.Linear)}
-        if len(ins) != 1:
-            raise RuntimeError(f"img xattn: cannot infer the proj feature width (proj_linear inputs {ins}); pass ctx")
-        ctx = ins.pop()
+    # the projected features' width: Pixal3D's blocks take proj_in_channels, or cond_channels when it is unset
+    ctx = ctx or getattr(model, "proj_in_channels", None) or model.cond_channels
     ch = model.model_channels
     first = every - 1 if first is None else first
     idx = list(range(first, len(model.blocks), every))
