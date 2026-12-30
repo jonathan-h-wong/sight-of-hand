@@ -242,11 +242,23 @@ def parallax(r, n_min=5):
     expected displacement (exp - input pixel) of hand matches minus that of object matches; predicted p = the same
     with the matched location. gain = p.m / |m|^2 (1: the right parallax, 0: hand and object move together),
     par_err = |p - m| px, par_true = |m| px; err_rel = median match error after removing the view's median shift
-    (a global shift is a scale / pivot mismatch, not relative geometry)."""
-    out = dict(gain=np.nan, par_err=np.nan, par_true=np.nan, err_rel=np.nan)
+    (a global shift is a scale / pivot mismatch, not relative geometry). glob_gain / glob_cos: the overall shift's
+    size and direction against the true one; flow_gain / flow_r2: per-pixel motion beyond the shift."""
+    out = dict(gain=np.nan, par_err=np.nan, par_true=np.nan, err_rel=np.nan, glob_gain=np.nan, glob_cos=np.nan,
+               flow_gain=np.nan, flow_r2=np.nan)
     if len(r["err"]) >= n_min:
         d = r["k1"] - r["exp"]
         out["err_rel"] = float(np.median(np.linalg.norm(d - np.median(d, 0), axis=1)))
+        t, q = r["exp"] - r["k0"], r["k1"] - r["k0"]
+        mt, mq = np.median(t, 0), np.median(q, 0)
+        if np.linalg.norm(mt) > 0.5:  # the view's overall shift: the right direction and size? (1, 1 = yes)
+            out["glob_gain"] = float(mq @ mt / (mt @ mt))
+            out["glob_cos"] = float(mq @ mt / (np.linalg.norm(mq) * np.linalg.norm(mt) + 1e-9))
+        # every pixel's motion beyond the shift: slope of predicted on true, and the share of true motion explained
+        tc, qc = t - mt, q - mq
+        if (tc * tc).sum() > 0:
+            out["flow_gain"] = float((qc * tc).sum() / (tc * tc).sum())
+            out["flow_r2"] = float(1 - ((qc - tc) ** 2).sum() / (tc * tc).sum())
     h, o = r["part"] == 1, r["part"] == 2
     if h.sum() < n_min or o.sum() < n_min:
         return out
@@ -461,7 +473,7 @@ def main():
         pd.DataFrame(rows).to_csv(out / "rows.csv", index=False)
     df = pd.DataFrame(rows)
     df.to_csv(out / "rows.csv", index=False)
-    s = df.groupby(["variant", "ang"])[["err_all", "err0_all", "err_rel", "err_hand", "err_obj", "err90_all", "gain",
+    s = df.groupby(["variant", "ang"])[["err_all", "err0_all", "err_rel", "err_hand", "err_obj", "err90_all", "gain", "glob_gain", "glob_cos", "flow_gain", "flow_r2",
                                         "par_err", "par_true", "sil_iou", "sil_iou_vis", "n_match"]].median()
     s["sec_per_call"] = df.groupby(["variant", "ang"]).sec.median()
     print(s.round(3).to_string(), flush=True)
