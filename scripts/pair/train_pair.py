@@ -43,6 +43,7 @@ from sight_of_hand.b0 import crop as C  # noqa: E402
 from sight_of_hand.pair import HAND, OBJ  # noqa: E402
 from sight_of_hand.pair import exchange as X  # noqa: E402
 from sight_of_hand.pair import gated_lora as GL  # noqa: E402
+from sight_of_hand.pair import img_xattn as IX  # noqa: E402
 
 SS_ENC = "microsoft/TRELLIS-image-large/ckpts/ss_enc_conv3d_16l8_fp16"
 SS_DEC = "microsoft/TRELLIS-image-large/ckpts/ss_dec_conv3d_16l8_fp16"
@@ -347,6 +348,9 @@ def install_losses(trainer_cls, a, model_raw):
         drop_pair = torch.rand(P, device=dev) < self.p_uncond
         c = drop_cond(c, drop_pair.repeat_interleave(2))
         labels, gate = set_pair_inputs(model_raw, pr, drop_pair, a, train=True)
+        if a.img_xattn:  # depth-free partner-image attention: own pair dropout (p_xoff), CFG rows gate themselves off
+            on_ix = (torch.rand(P, device=dev) >= a.p_xoff).float().repeat_interleave(2)
+            IX.set_imgx(model_raw, IX.patch_rays(pr["R"].float(), pr["L"].float()), on_ix)
         pred = self.training_models["denoiser"](x_t, t * 1000, c)
         err = (pred.float() - target.float()).pow(2).flatten(1).mean(1)
         terms = edict()
@@ -416,6 +420,8 @@ def held_out(trainer, a, model_raw, val_ds, ts=(0.2, 0.5, 0.8), n=64):
                 b.no_exchange = mode == "off" or a.no_exchange
                 labels, _ = set_pair_inputs(model_raw, pr, torch.zeros(x0.shape[0] // 2, dtype=torch.bool,
                                                                        device="cuda"), b, train=False)
+                IX.set_imgx(model_raw, IX.patch_rays(pr["R"].float(), pr["L"].float())
+                            if a.img_xattn and mode == "on" else None)
                 with amp:
                     pred = model_raw(x_t, t * 1000, drop_cond(c, torch.zeros(x0.shape[0], dtype=torch.bool)))
                 e = (pred.float() - target.float()).pow(2).flatten(1).mean(1)
@@ -425,6 +431,7 @@ def held_out(trainer, a, model_raw, val_ds, ts=(0.2, 0.5, 0.8), n=64):
     X.set_exchange(model_raw, None, None, None, enabled=not a.no_exchange)
     X.set_estimate(model_raw, None)
     X.set_ghost(model_raw, None)
+    IX.set_imgx(model_raw, None)
     return {k: float(torch.cat(v).mean()) for k, v in out.items()}
 
 
@@ -493,6 +500,12 @@ def main():
     ap.add_argument("--box-dilate", type=float, default=1.1)
     ap.add_argument("--no-box-gate", action="store_true")
     ap.add_argument("--no-exchange", action="store_true", help="adapters only (control)")
+    ap.add_argument("--img-xattn", action="store_true", help="depth-free cross-attention to the partner crop's DINO "
+                    "tokens (sight_of_hand.pair.img_xattn), zero-init, after blocks imgx_every-1, 2 imgx_every-1, ...")
+    ap.add_argument("--imgx-every", type=int, default=4)
+    ap.add_argument("--imgx-dim", type=int, default=256)
+    ap.add_argument("--imgx-heads", type=int, default=8)
+    ap.add_argument("--imgx-ctx", type=int, default=1024, help="DINO token width of cond['global']")
     ap.add_argument("--init-pair", help="train_pair.py checkpoint to start from (trainable tensors), e.g. pair_s0")
     ap.add_argument("--rho-jitter", type=float, default=0.0, help="sd of the object's log-depth error (0: exact depth)")
     ap.add_argument("--rho-jitter-tail-p", type=float, default=0.05)
@@ -572,6 +585,9 @@ def main():
                    attn_heads=a.bridge_heads)
     if a.estimate:
         X.install_estimate(model, ghost=a.ghost_sigma > 0)
+    if a.img_xattn:
+        ib = IX.install(model, every=a.imgx_every, d=a.imgx_dim, heads=a.imgx_heads, ctx=a.imgx_ctx)
+        print(f"image cross-attention blocks {ib}", flush=True)
     print(f"slots: hand {nh} tensors from {a.init_hand_lora or 'scratch'}, obj {no} from {a.init_obj_lora or 'scratch'}; "
           f"exchange blocks {xb}",
           flush=True)
@@ -579,7 +595,8 @@ def main():
         sd = torch.load(a.init_pair, map_location="cuda")
         own = {k for k, p in model.named_parameters() if trainable(k)}
         miss = own - set(sd)
-        new_bridge = {k for k in miss if ".attn." in k or "pair_estimate" in k or "pair_ghost" in k}  # new zero-init modules (bridge, estimate)
+        new_bridge = {k for k in miss if ".attn." in k or "pair_estimate" in k or "pair_ghost" in k
+                     or "pair_imgx" in k}  # new zero-init modules (bridge, estimate)
         if miss - new_bridge:
             raise KeyError(f"--init-pair lacks {len(miss - new_bridge)} trainable tensors, e.g. "
                            f"{sorted(miss - new_bridge)[:5]}")

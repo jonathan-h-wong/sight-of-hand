@@ -46,6 +46,7 @@ from sight_of_hand.joint import boxcrop as BC  # noqa: E402
 from sight_of_hand.pair import HAND, OBJ  # noqa: E402
 from sight_of_hand.pair import exchange as X  # noqa: E402
 from sight_of_hand.pair import gated_lora as GL  # noqa: E402
+from sight_of_hand.pair import img_xattn as IX  # noqa: E402
 from sight_of_hand.pair.contact import contact_mask, contact_scores  # noqa: E402
 from encode_b0 import Meshes, full_rgba, surface  # noqa: E402
 from eval_b0 import BUCKET, TAUS_MM, build_pipeline, fs, load_sample_raw  # noqa: E402
@@ -104,6 +105,7 @@ def sample_free(fm, smp, sp, conds, labels, seed, noise=None):
     lab = torch.tensor(labels, device="cuda")
     n = len(labels)
     X.set_exchange(fm, lab, None, None, enabled=False)
+    IX.set_imgx(fm, None)  # first passes (and the rho head's inputs) stay as trained: image attention only when paired
     pos = {k: torch.cat([c["cond"][k] for c in conds]) for k in conds[0]["cond"]}
     neg = {k: torch.cat([c["neg_cond"][k] for c in conds]) for k in conds[0]["neg_cond"]}
     x = noise if noise is not None else torch.cat([torch.randn(1, fm.in_channels, *[fm.resolution] * 3, device="cuda",
@@ -274,6 +276,11 @@ def main():
     ap.add_argument("--amodal-dir")
     ap.add_argument("--hard-amodal", action="store_true")
     ap.add_argument("--no-exchange", action="store_true")
+    ap.add_argument("--img-xattn", action="store_true", help="the checkpoint has image cross-attention (train_pair)")
+    ap.add_argument("--imgx-every", type=int, default=4)
+    ap.add_argument("--imgx-dim", type=int, default=256)
+    ap.add_argument("--imgx-heads", type=int, default=8)
+    ap.add_argument("--imgx-ctx", type=int, default=1024)
     ap.add_argument("--no-box-gate", action="store_true")
     ap.add_argument("--box-dilate", type=float, default=1.1)
     ap.add_argument("--every", type=int, default=4)
@@ -368,6 +375,9 @@ def main():
     GL.inject(fm, a.rank, a.alpha)
     GL.add_part_embedding(fm)
     X.install(fm, every=a.every, rank=a.xrank, window=a.bridge_window, attn_dim=a.bridge_dim, attn_heads=a.bridge_heads)
+    if a.img_xattn:
+        print(f"image cross-attention blocks {IX.install(fm, every=a.imgx_every, d=a.imgx_dim, heads=a.imgx_heads, ctx=a.imgx_ctx)}",
+              flush=True)
     if a.pair:
         sd = torch.load(a.pair, map_location="cuda")
         own = {k for k in fm.state_dict() if "lora_A" in k or "lora_B" in k or "pair_" in k}
@@ -624,6 +634,7 @@ def main():
                 gate4 = torch.cat([gateK, torch.zeros_like(gateK)])
                 grid4 = torch.cat([gridK, gridK])
                 am4 = torch.cat([amK, amK]) if amK is not None else None
+                IX.set_imgx(fm, IX.patch_rays(R, Ln) if a.img_xattn else None)  # depth-free: the same at any depth
                 x = torch.cat([torch.randn(2, fm.in_channels, *[fm.resolution] * 3, device="cuda",
                                            generator=torch.Generator(device="cuda").manual_seed(s)) for s in seeds])
                 gi = sp["guidance_interval"]
@@ -667,6 +678,7 @@ def main():
                         v = fm(x.to(fdt), torch.full((2 * nS,), 1000 * t, device="cuda"), posK).float()
                     x = x - (t - tp) * v
                 X.set_estimate(fm, None)
+                IX.set_imgx(fm, None)
                 if a.ghost_sigma > 0:
                     X.set_ghost(fm, None)
                 torch.cuda.synchronize()
