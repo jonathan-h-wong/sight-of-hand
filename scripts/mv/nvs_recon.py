@@ -4,7 +4,7 @@ generated views (nvs_views.py), against monocular and real extra cameras. GPU; P
 Same frames, cube and metrics as mv_depth_test. Conditions (views given to the stock multi-view model, cameras exact):
   mono      camera A only
   true2/4   A + the 1 / 3 real cameras nearest 60 deg (mv_depth_test's multi-view rows)
-  nvs4_5    A + the 4 generated views at 5 deg;  nvs4_10: at 10 deg;  nvs8: all 8
+  nvs4_5    A + the 4 generated views at 5 deg;  nvs4_10: at 10 deg;  nvs8: all 8;  az4: the 4 azimuth-only views
 Variants: fused (one reconstruction of hand + object from the fused matte; relative depth = front_metric) and
 separate (hand from the hand-only matte, object from the object-only matte, both in the same cube; relative depth =
 object run's object offset - hand run's hand offset). Reconstruction error: symmetric Chamfer (mm, mean of the two
@@ -32,7 +32,7 @@ import mv_depth_test as M  # noqa: E402
 import nvs_common as NC  # noqa: E402
 import nvs_views as NV  # noqa: E402
 
-CONDS = {"mono": [], "nvs4_5": [0, 1, 2, 3], "nvs4_10": [4, 5, 6, 7], "nvs8": list(range(8))}
+CONDS = {"mono": [], "nvs4_5": [0, 1, 2, 3], "nvs4_10": [4, 5, 6, 7], "nvs8": list(range(8)), "az4": [0, 1, 4, 5]}
 
 
 def recon_err(P, G, gpart, want):
