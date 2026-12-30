@@ -21,7 +21,7 @@ fi
 if [ "${BACKEND:-seva}" = seva ]; then
   git clone -q https://github.com/Stability-AI/stable-virtual-camera $W/seva
   git -C $W/seva checkout -q fe19948e9b7bea261ab2db780a59656131404a83  # pinned
-  pip install -q -e $W/seva
+  pip install -q -U pip setuptools wheel && pip install -q -e $W/seva
 fi
 mkdir -p $W/weights && aws s3 sync --quiet s3://xray-hands/work/nvs_weights/${BACKEND:-seva} $W/weights  # gated: copied from the Hub
 pip install -q transformers==4.57.3 trimesh scipy pandas pyarrow opencv-python-headless "numpy<2"
