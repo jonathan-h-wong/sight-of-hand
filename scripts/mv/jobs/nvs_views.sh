@@ -25,7 +25,8 @@ if [ "${BACKEND:-seva}" = seva ]; then
 fi
 mkdir -p $W/weights && aws s3 sync --quiet s3://xray-hands/work/nvs_weights/${BACKEND:-seva} $W/weights  # gated: copied from the Hub
 pip install -q transformers==4.57.3 trimesh scipy pandas pyarrow opencv-python-headless "numpy<2"
-python3 -c "import transformers, numpy, torch; print(transformers.__version__, numpy.__version__, torch.__version__, torch.cuda.is_available())"
+[ "${BACKEND:-seva}" = seva ] && pip install -q diffusers==0.35.2  # works with transformers 4.57's huggingface_hub < 1
+python3 -c "import transformers, numpy, torch, huggingface_hub; print(huggingface_hub.__version__); print(transformers.__version__, numpy.__version__, torch.__version__, torch.cuda.is_available())"
 wait
 python3 scripts/mv/nvs_views.py --backend ${BACKEND:-seva} --shards $W/shards --index $W/index.parquet --lcd-gt $W/gt.npz \
   --mano-obj $W/MANO_UV_right.obj --n ${N:-80} --calib ${CALIB:-6} --scales ${SCALES:-1,2,3} \
