@@ -252,15 +252,18 @@ def frame_setup(vs, gt, HF):
     return dict(A=A, gA=gA, P=P, part=part, TA=vA["T"], cax=vA["cax"], rgba=vA["rgba"], labA=labA, lab576=lab576)
 
 
-def run_frame(gen, match, f, variant, offs, seed=0):
+def run_frame(gen, match, f, variant, offs, seed=0, signs=(1, 1)):
+    """signs: (az, el) multipliers applied to the cameras given to the model only (convention diagnostics); the
+    metrics always use the true cameras."""
     want = {"fused": {1, 2}, "hand": {1}, "obj": {2}}[variant]
     rgba = f["rgba"] if variant == "fused" else NC.part_rgba(f["rgba"], f["labA"], min(want))
     rgb = np.array(Image.fromarray(NC.on_white(rgba)).resize((NG, NG), Image.BICUBIC))
     fpx = NG / 2 / math.tan(f["cax"] / 2)
     K = np.array([[fpx, 0, NG / 2], [0, fpx, NG / 2], [0, 0, 1.0]])
     Ts = [NC.orbit_c2w(f["TA"], az, el) for az, el in offs]
+    Tm = Ts if signs == (1, 1) else [NC.orbit_c2w(f["TA"], signs[0] * az, signs[1] * el) for az, el in offs]
     t0 = time.time()
-    gens = gen(rgb, K, f["TA"], Ts, seed=seed)
+    gens = gen(rgb, K, f["TA"], Tm, seed=seed)
     dt = time.time() - t0
     sel = np.isin(f["part"], list(want))
     gt_masks = [NC.splat_mask(NC.project(f["P"][sel], f["gA"], T, f["cax"], NG)[0], NG) for T in [f["TA"]] + Ts]
@@ -292,6 +295,8 @@ def main():
     ap.add_argument("--calib", type=int, default=0, help="> 0: first pick camera_scale on this many frames that are "
                     "NOT in the n test frames (fused variant, median reprojection error), from --scales")
     ap.add_argument("--scales", default="1,2,3")
+    ap.add_argument("--diag", default="", help="comma list of scale:az_sign:el_sign configurations to score on the "
+                    "first n frames (fused) instead of the full run")
     ap.add_argument("--n-vis", type=int, default=12)
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
@@ -315,6 +320,23 @@ def main():
             vs = {r.serial: data[r.key] for r in d.itertuples() if r.key in data and "img" in data[r.key]}
             if len(vs) >= 4:
                 yield fi, seq, frame, frame_setup(vs, gt, HF)
+
+    if a.diag:  # convention / scale diagnostics on the first n frames (fused): one summary line per configuration
+        dg = []
+        for cfg in a.diag.split(","):
+            sc, sa, se = cfg.split(":")
+            gen.scale = float(sc)
+            for fi, seq, frame, f in frames(pick):
+                *_, rp, dt, _ = run_frame(gen, match, f, "fused", offs, signs=(int(sa), int(se)))
+                for (az, el), r in zip(offs, rp):
+                    dg.append(dict(cfg=cfg, fi=fi, az=az, el=el, err=float(np.median(r["err"])) if len(r["err"]) >= 5 else np.nan,
+                                   err0=float(np.median(r["err0"])) if len(r["err0"]) >= 5 else np.nan))
+            d_ = pd.DataFrame(dg)
+            d_ = d_[d_.cfg == cfg]
+            print(f"[diag] {cfg}: az views {d_[d_.el == 0].err.median():.2f}px (no-motion {d_[d_.el == 0].err0.median():.2f}), "
+                  f"el views {d_[d_.az == 0].err.median():.2f}px (no-motion {d_[d_.az == 0].err0.median():.2f})", flush=True)
+        pd.DataFrame(dg).to_csv(out / "diag.csv", index=False)
+        return
 
     if a.calib and hasattr(gen, "scale"):
         cal = []

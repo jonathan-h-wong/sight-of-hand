@@ -30,4 +30,4 @@ python3 -c "import transformers, numpy, torch, huggingface_hub; print(huggingfac
 wait
 python3 scripts/mv/nvs_views.py --backend ${BACKEND:-seva} --shards $W/shards --index $W/index.parquet --lcd-gt $W/gt.npz \
   --mano-obj $W/MANO_UV_right.obj --n ${N:-80} --calib ${CALIB:-6} --scales ${SCALES:-1,2,3} \
-  --variants ${VARIANTS:-fused,hand,obj} --cfg ${CFG:-3} --steps ${STEPS:-50} --lager-root $W/lagernvs --weights $W/weights --out $OUT/nvs
+  --variants ${VARIANTS:-fused,hand,obj} --cfg ${CFG:-3} --steps ${STEPS:-50} --lager-root $W/lagernvs --weights $W/weights ${DIAG:+--diag $DIAG} --out $OUT/nvs
