@@ -416,11 +416,13 @@ def main():
                 *_, rp, dt, _ = run_frame(gen, match, f, "fused", offs, signs=(int(sa), int(se)))
                 for (az, el), r in zip(offs, rp):
                     dg.append(dict(cfg=cfg, fi=fi, az=az, el=el, err=float(np.median(r["err"])) if len(r["err"]) >= 5 else np.nan,
-                                   err0=float(np.median(r["err0"])) if len(r["err0"]) >= 5 else np.nan))
+                                   err0=float(np.median(r["err0"])) if len(r["err0"]) >= 5 else np.nan, **parallax(r)))
             d_ = pd.DataFrame(dg)
             d_ = d_[d_.cfg == cfg]
             print(f"[diag] {cfg}: az views {d_[d_.el == 0].err.median():.2f}px (no-motion {d_[d_.el == 0].err0.median():.2f}), "
-                  f"el views {d_[d_.az == 0].err.median():.2f}px (no-motion {d_[d_.az == 0].err0.median():.2f})", flush=True)
+                  f"el views {d_[d_.az == 0].err.median():.2f}px (no-motion {d_[d_.az == 0].err0.median():.2f}); shift gain "
+                  f"{d_.glob_gain.median():.2f} cos {d_.glob_cos.median():.2f}, flow gain {d_.flow_gain.median():.2f} "
+                  f"R2 {d_.flow_r2.median():.2f}, hand-object gain {d_.gain.median():.2f}", flush=True)
         pd.DataFrame(dg).to_csv(out / "diag.csv", index=False)
         return
 
