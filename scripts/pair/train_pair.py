@@ -505,7 +505,7 @@ def main():
     ap.add_argument("--imgx-every", type=int, default=4)
     ap.add_argument("--imgx-dim", type=int, default=256)
     ap.add_argument("--imgx-heads", type=int, default=8)
-    ap.add_argument("--imgx-ctx", type=int, default=1024, help="DINO token width of cond['global']")
+    ap.add_argument("--imgx-ctx", type=int, default=0, help="width of cond['proj'] (0: model.proj_in_channels)")
     ap.add_argument("--init-pair", help="train_pair.py checkpoint to start from (trainable tensors), e.g. pair_s0")
     ap.add_argument("--rho-jitter", type=float, default=0.0, help="sd of the object's log-depth error (0: exact depth)")
     ap.add_argument("--rho-jitter-tail-p", type=float, default=0.05)
@@ -586,7 +586,7 @@ def main():
     if a.estimate:
         X.install_estimate(model, ghost=a.ghost_sigma > 0)
     if a.img_xattn:
-        ib = IX.install(model, every=a.imgx_every, d=a.imgx_dim, heads=a.imgx_heads, ctx=a.imgx_ctx)
+        ib = IX.install(model, every=a.imgx_every, d=a.imgx_dim, heads=a.imgx_heads, ctx=a.imgx_ctx or None)
         print(f"image cross-attention blocks {ib}", flush=True)
     print(f"slots: hand {nh} tensors from {a.init_hand_lora or 'scratch'}, obj {no} from {a.init_obj_lora or 'scratch'}; "
           f"exchange blocks {xb}",

@@ -280,7 +280,7 @@ def main():
     ap.add_argument("--imgx-every", type=int, default=4)
     ap.add_argument("--imgx-dim", type=int, default=256)
     ap.add_argument("--imgx-heads", type=int, default=8)
-    ap.add_argument("--imgx-ctx", type=int, default=1024)
+    ap.add_argument("--imgx-ctx", type=int, default=0)
     ap.add_argument("--no-box-gate", action="store_true")
     ap.add_argument("--box-dilate", type=float, default=1.1)
     ap.add_argument("--every", type=int, default=4)
@@ -376,7 +376,7 @@ def main():
     GL.add_part_embedding(fm)
     X.install(fm, every=a.every, rank=a.xrank, window=a.bridge_window, attn_dim=a.bridge_dim, attn_heads=a.bridge_heads)
     if a.img_xattn:
-        print(f"image cross-attention blocks {IX.install(fm, every=a.imgx_every, d=a.imgx_dim, heads=a.imgx_heads, ctx=a.imgx_ctx)}",
+        print(f"image cross-attention blocks {IX.install(fm, every=a.imgx_every, d=a.imgx_dim, heads=a.imgx_heads, ctx=a.imgx_ctx or None)}",
               flush=True)
     if a.pair:
         sd = torch.load(a.pair, map_location="cuda")
