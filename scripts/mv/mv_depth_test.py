@@ -145,7 +145,7 @@ def build_views(vs, gt, target_deg):
         o_A = -R_vA.T @ t_vA
         T = c2w(gA, g["R"] @ R_vA, o_A)
         views.append(dict(serial=s, rgba=Image.fromarray(rgba), T=T, cax=g["camera_angle_x"],
-                          lab=v["lab"], K=v["K"], R_vA=R_vA, t_vA=t_vA, ang=ang(s) if s != A else 0.0))
+                          lab=v["lab"], K=v["K"], R_vA=R_vA, t_vA=t_vA, ang=ang(s) if s != A else 0.0, geo=g))
     labs_all = [(v["lab"], v["K"], rel[s][0], rel[s][1]) for s, v in vs.items()]
     return A, gA, HA, OA, c, views, labs_all
 

@@ -1,0 +1,324 @@
+"""Novel-view test-time augmentation, part 1: generate small-orbit views of camera A's crop and check them against GT.
+
+Frames, main camera A, fused cube and mattes as mv_depth_test (DexYCB s0 test, 80 frames, one per sequence first).
+Per frame and input variant (fused = hand + object matte; hand / obj = that part's modal matte only), a novel-view
+model renders the 8 orbit views of nvs_common.OFFSETS (+-5 and +-10 deg about the cube centre, same intrinsics), with
+the cameras given exactly. Checks per generated view:
+
+  reprojection: dense matches input <-> generated view (EfficientLoFTR). For a match whose input pixel lies on the GT
+    hand / object surface (GT front depth at that pixel), the GT says where it must land in the generated view
+    (project the GT surface point with the target camera); error = |matched - expected| px at 576 px. Also the
+    "no-motion" error |input pixel - expected| (what a model that ignores the camera would score).
+  silhouette IoU: GT projection of the part(s) into the target camera vs the generated foreground (white background).
+
+Saves the generated views (gen_<frame>_<variant>.npz: images, masks, Blender c2w) for nvs_recon.py, rows.csv, a
+summary and figures (vis/). Backends: seva (Stable Virtual Camera), sv3d_p (SV3D, fixed 33.8 deg fov, orbit poses),
+more in BACKENDS.
+
+    python nvs_views.py --backend seva --shards DIR --index index.parquet --lcd-gt gt.npz --mano-obj MANO_UV_right.obj \
+        --n 80 --out OUT [--calib 6 --scales 1,2,3]
+"""
+import argparse
+import glob
+import json
+import math
+import os
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+from PIL import Image, ImageDraw
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+import mv_depth_test as M  # noqa: E402
+import nvs_common as NC  # noqa: E402
+
+NG = 576  # generated view size
+
+
+# ----------------------------------------------------------------------------------------------------------- backends
+class Seva:
+    """Stable Virtual Camera (img2img, 1 input + targets, cameras given). World recentred at the input camera and
+    scaled by camera_scale (our world unit = the crop distance, so camera_scale = the object distance in SEVA units;
+    its training normalization puts orbit-capture objects near 2)."""
+    name = "seva"
+
+    def __init__(self, a):
+        import torch
+        import diffusers
+        orig = diffusers.AutoencoderKL.from_pretrained.__func__
+        mirror = {"stabilityai/stable-diffusion-2-1-base": "sd2-community/stable-diffusion-2-1-base"}  # removed repo
+        diffusers.AutoencoderKL.from_pretrained = classmethod(lambda cls, n, *x, **k: orig(cls, mirror.get(n, n), *x, **k))
+        import seva.eval as SE
+        from seva.model import SGMWrapper
+        from seva.modules.autoencoder import AutoEncoder
+        from seva.modules.conditioner import CLIPConditioner
+        from seva.sampling import DiscreteDenoiser
+        from seva.utils import load_model
+        gvd = SE.get_value_dict
+
+        def get_value_dict(curr_imgs, curr_input_frame_indices, curr_c2ws, curr_Ks, curr_input_camera_indices,
+                           all_c2ws, camera_scale):  # centre on the input camera: translation scale = camera_scale
+            i0 = curr_input_frame_indices[0]
+            return gvd(curr_imgs, curr_input_frame_indices, curr_c2ws, curr_Ks, curr_input_camera_indices,
+                       all_c2ws=curr_c2ws[i0:i0 + 1].clone(), camera_scale=camera_scale)
+        SE.get_value_dict = get_value_dict
+        self.SE, self.torch = SE, torch
+        self.model = SGMWrapper(load_model(model_version=1.1, pretrained_model_name_or_path="stabilityai/stable-virtual-camera",
+                                           weight_name="modelv1.1.safetensors", device="cpu", verbose=False).eval()).to("cuda")
+        self.ae = AutoEncoder(chunk_size=1).to("cuda")
+        self.cond = CLIPConditioner().to("cuda")
+        self.den = DiscreteDenoiser(num_idx=1000, device="cuda")
+        self.scale = a.camera_scale
+        self.cfg, self.steps = a.cfg, a.steps
+
+    def __call__(self, rgb, K, T_in, T_out, seed=0):
+        torch = self.torch
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "in.png")
+            Image.fromarray(rgb).save(p)
+            c2w = np.stack([T_in] + list(T_out)) @ np.diag([1.0, -1.0, -1.0, 1.0])  # Blender -> OpenCV axes
+            n = len(c2w)
+            vd = {"H": NG, "W": NG, "T": 21, "C": 4, "f": 8,
+                  "options": {"chunk_strategy": "nearest-gt", "video_save_fps": 2.0, "beta_linear_start": 5e-6,
+                              "log_snr_shift": 2.4, "guider_types": 1, "cfg": self.cfg, "camera_scale": self.scale,
+                              "num_steps": self.steps, "cfg_min": 1.2, "encoding_t": 1, "decoding_t": 1,
+                              "save_input": False}}
+            gen = self.SE.run_one_scene("img2img", vd, model=self.model, ae=self.ae, conditioner=self.cond,
+                                        denoiser=self.den,
+                                        image_cond={"img": [p] + [None] * (n - 1), "input_indices": [0],
+                                                    "prior_indices": None},
+                                        camera_cond={"c2w": torch.tensor(c2w[:, :3]).float(),
+                                                     "K": torch.tensor(np.stack([K] * n)).float(),
+                                                     "input_indices": list(range(n))},
+                                        save_path=os.path.join(d, "out"), use_traj_prior=False, traj_prior_Ks=None,
+                                        traj_prior_c2ws=None, seed=seed)
+            for _ in gen:
+                pass
+            fs = sorted(glob.glob(os.path.join(d, "out", "samples-rgb", "*.png")))
+            if len(fs) != n - 1:
+                raise RuntimeError(f"seva wrote {len(fs)} views, expected {n - 1}")
+            return [np.array(Image.open(f).convert("RGB").resize((NG, NG), Image.BICUBIC)) for f in fs]
+
+
+BACKENDS = {"seva": Seva}
+
+
+# ---------------------------------------------------------------------------------------------------------- matching
+class Matcher:
+    def __init__(self):
+        import torch
+        from transformers import AutoImageProcessor, AutoModelForKeypointMatching
+        self.torch = torch
+        self.proc = AutoImageProcessor.from_pretrained("zju-community/efficientloftr")
+        self.model = AutoModelForKeypointMatching.from_pretrained("zju-community/efficientloftr").cuda().eval()
+
+    def __call__(self, im0, im1, thr=0.2):
+        a, b = Image.fromarray(im0), Image.fromarray(im1)
+        x = self.proc([[a, b]], return_tensors="pt").to("cuda")
+        with self.torch.no_grad():
+            o = self.model(**x)
+        r = self.proc.post_process_keypoint_matching(o, [[(a.height, a.width), (b.height, b.width)]], threshold=thr)[0]
+        return r["keypoints0"].cpu().numpy(), r["keypoints1"].cpu().numpy(), r["matching_scores"].cpu().numpy()
+
+
+def front_points(P, part, gA, TA, cax):
+    """Per pixel of camera A's NG-px crop: index of the nearest GT surface sample (-1 none) and its part."""
+    uv, z = NC.project(P, gA, TA, cax, NG)
+    u, v = np.round(uv[:, 0]).astype(int), np.round(uv[:, 1]).astype(int)
+    ok = (u >= 0) & (u < NG) & (v >= 0) & (v < NG) & (z > 0)
+    idx = np.full(NG * NG, -1)
+    i = v[ok] * NG + u[ok]
+    o = np.argsort(-z[ok])
+    idx[i[o]] = np.flatnonzero(ok)[o]
+    idx = idx.reshape(NG, NG)
+    return idx, np.where(idx >= 0, part[np.maximum(idx, 0)], 0)
+
+
+def reproj(match, rgb_in, gens, Ts, P, part, gA, TA, cax, lab_in, want):
+    """Per generated view: reprojection errors of matches on the wanted part(s) (want: set of part ids)."""
+    idx, pt = front_points(P, part, gA, TA, cax)
+    res = []
+    for g, T in zip(gens, Ts):
+        k0, k1, sc = match(rgb_in, g)
+        u0, v0 = np.clip(np.round(k0[:, 0]).astype(int), 0, NG - 1), np.clip(np.round(k0[:, 1]).astype(int), 0, NG - 1)
+        ii = idx[v0, u0]
+        keep = (ii >= 0) & np.isin(pt[v0, u0], list(want)) & np.isin(lab_in[v0, u0], list(want))
+        exp, _ = NC.project(P[ii[keep]], gA, T, cax, NG)
+        e = np.linalg.norm(k1[keep] - exp, axis=1)
+        e0 = np.linalg.norm(k0[keep] - exp, axis=1)
+        res.append(dict(k0=k0[keep], k1=k1[keep], exp=exp, err=e, err0=e0, part=pt[v0, u0][keep], n_all=len(k0)))
+    return res
+
+
+# -------------------------------------------------------------------------------------------------------- figures
+def contour(m):
+    import cv2
+    cs, _ = cv2.findContours(m.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    return cs
+
+
+def draw_strip(rgb_in, gens, gt_masks, gen_masks, offs, path, tile=224):
+    import cv2
+    tiles = []
+    for j, (im, gm, mm) in enumerate([(rgb_in, gt_masks[0], None)] + list(zip(gens, gt_masks[1:], gen_masks))):
+        x = im.copy()
+        cv2.drawContours(x, contour(gm), -1, (0, 200, 0), 2)
+        if mm is not None:
+            cv2.drawContours(x, contour(mm), -1, (230, 0, 0), 2)
+        x = np.array(Image.fromarray(x).resize((tile, tile), Image.BILINEAR))
+        lbl = "input A" if j == 0 else f"az {offs[j - 1][0]:+d} el {offs[j - 1][1]:+d}"
+        cv2.putText(x, lbl, (6, 18), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 0), 2)
+        cv2.putText(x, lbl, (6, 18), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
+        tiles.append(x)
+    Image.fromarray(np.concatenate(tiles, 1)).save(path)
+
+
+def draw_matches(g, r, path, n=120):
+    """Generated view; green = where the GT says the input pixel must land, red = where the match put it."""
+    im = Image.fromarray(g.copy())
+    d = ImageDraw.Draw(im)
+    sel = np.random.default_rng(0).permutation(len(r["err"]))[:n]
+    for i in sel:
+        (x1, y1), (x2, y2) = r["exp"][i], r["k1"][i]
+        d.line([x1, y1, x2, y2], fill=(255, 230, 0), width=1)
+        d.ellipse([x1 - 2, y1 - 2, x1 + 2, y1 + 2], fill=(0, 220, 0))
+        d.ellipse([x2 - 2, y2 - 2, x2 + 2, y2 + 2], fill=(230, 0, 0))
+    if len(r["err"]):
+        d.text((6, 6), f"median err {np.median(r['err']):.1f}px  (no-motion {np.median(r['err0']):.1f}px)",
+               fill=(0, 0, 0))
+    im.save(path)
+
+
+# ------------------------------------------------------------------------------------------------------------- main
+def frame_setup(vs, gt, HF):
+    import trimesh
+    A, gA, HA, OA, c, views, _ = M.build_views(vs, gt, 60.0)
+    Hs = np.asarray(trimesh.sample.sample_surface(trimesh.Trimesh(HA, HF, process=False), 30000, seed=0)[0])
+    P = np.concatenate([Hs, OA])
+    part = np.r_[np.ones(len(Hs), np.int8), np.full(len(OA), 2, np.int8)]
+    vA = views[0]
+    import cv2
+    labA = M.C.crop_image(vs[A]["lab"], vs[A]["K"], gA, order=0)
+    lab576 = cv2.resize(labA.astype(np.uint8), (NG, NG), interpolation=cv2.INTER_NEAREST)
+    return dict(A=A, gA=gA, P=P, part=part, TA=vA["T"], cax=vA["cax"], rgba=vA["rgba"], labA=labA, lab576=lab576)
+
+
+def run_frame(gen, match, f, variant, offs, seed=0):
+    want = {"fused": {1, 2}, "hand": {1}, "obj": {2}}[variant]
+    rgba = f["rgba"] if variant == "fused" else NC.part_rgba(f["rgba"], f["labA"], min(want))
+    rgb = np.array(Image.fromarray(NC.on_white(rgba)).resize((NG, NG), Image.BICUBIC))
+    fpx = NG / 2 / math.tan(f["cax"] / 2)
+    K = np.array([[fpx, 0, NG / 2], [0, fpx, NG / 2], [0, 0, 1.0]])
+    Ts = [NC.orbit_c2w(f["TA"], az, el) for az, el in offs]
+    t0 = time.time()
+    gens = gen(rgb, K, f["TA"], Ts, seed=seed)
+    dt = time.time() - t0
+    sel = np.isin(f["part"], list(want))
+    gt_masks = [NC.splat_mask(NC.project(f["P"][sel], f["gA"], T, f["cax"], NG)[0], NG) for T in [f["TA"]] + Ts]
+    idx, _ = front_points(f["P"], f["part"], f["gA"], f["TA"], f["cax"])  # the surface camera A sees (and the matte)
+    vis = np.zeros(len(f["P"]), bool)
+    ii = idx[(idx >= 0) & np.isin(f["lab576"], list(want))]
+    vis[ii] = True
+    vis_masks = [NC.splat_mask(NC.project(f["P"][vis & sel], f["gA"], T, f["cax"], NG)[0], NG, rad=4) for T in Ts]
+    gen_masks = [NC.white_mask(g) for g in gens]
+    rp = reproj(match, rgb, gens, Ts, f["P"], f["part"], f["gA"], f["TA"], f["cax"], f["lab576"], want)
+    return rgb, gens, Ts, gt_masks, gen_masks, rp, dt, vis_masks
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--backend", default="seva", choices=sorted(BACKENDS))
+    ap.add_argument("--shards", required=True)
+    ap.add_argument("--index", required=True)
+    ap.add_argument("--lcd-gt", required=True)
+    ap.add_argument("--mano-obj", required=True)
+    ap.add_argument("--n", type=int, default=80)
+    ap.add_argument("--variants", default="fused,hand,obj")
+    ap.add_argument("--camera-scale", type=float, default=2.0)
+    ap.add_argument("--cfg", type=float, default=3.0)
+    ap.add_argument("--steps", type=int, default=50)
+    ap.add_argument("--calib", type=int, default=0, help="> 0: first pick camera_scale on this many frames that are "
+                    "NOT in the n test frames (fused variant, median reprojection error), from --scales")
+    ap.add_argument("--scales", default="1,2,3")
+    ap.add_argument("--n-vis", type=int, default=12)
+    ap.add_argument("--out", required=True)
+    a = ap.parse_args()
+    out = Path(a.out)
+    (out / "vis").mkdir(parents=True, exist_ok=True)
+    (out / "gen").mkdir(exist_ok=True)
+    idx = pd.read_parquet(a.index)
+    sel, pick = M.pick_frames(idx, a.n + a.calib)
+    calib, pick = pick[a.n:], pick[:a.n]  # calibration frames come after the test frames: never the same frames
+    tars = sorted(glob.glob(f"{a.shards}/test_*.tar"))
+    data = M.load_frame_views(tars, list(sel.key))
+    gt = np.load(a.lcd_gt, allow_pickle=True)
+    HF = M.mano_faces(a.mano_obj)
+    gen = BACKENDS[a.backend](a)
+    match = Matcher()
+    offs = NC.OFFSETS
+
+    def frames(pk):
+        for fi, (seq, frame) in enumerate(pk):
+            d = sel[(sel.seq == seq) & (sel.frame == frame)]
+            vs = {r.serial: data[r.key] for r in d.itertuples() if r.key in data and "img" in data[r.key]}
+            if len(vs) >= 4:
+                yield fi, seq, frame, frame_setup(vs, gt, HF)
+
+    if a.calib and hasattr(gen, "scale"):
+        cal = []
+        for s in [float(x) for x in a.scales.split(",")]:
+            gen.scale = s
+            for fi, seq, frame, f in frames(calib):
+                *_, rp, dt, _ = run_frame(gen, match, f, "fused", offs)
+                e = np.concatenate([r["err"] for r in rp])
+                cal.append(dict(scale=s, seq=seq, frame=frame, med=float(np.median(e)) if len(e) else np.nan))
+                print(f"[calib] scale {s} {seq}/{frame}: median reprojection {cal[-1]['med']:.2f}px", flush=True)
+        cdf = pd.DataFrame(cal)
+        cdf.to_csv(out / "calib.csv", index=False)
+        best = float(cdf.groupby("scale").med.median().idxmin())
+        print(f"[calib] per-scale median: {cdf.groupby('scale').med.median().round(2).to_dict()} -> {best}", flush=True)
+        gen.scale = best
+
+    rows, t0 = [], time.time()
+    for fi, seq, frame, f in frames(pick):
+        for variant in a.variants.split(","):
+            rgb, gens, Ts, gtm, gm, rp, dt, vm = run_frame(gen, match, f, variant, offs)
+            np.savez_compressed(out / "gen" / f"gen_{fi:03d}_{variant}.npz", imgs=np.stack(gens),
+                                masks=np.stack(gm), c2w=np.stack(Ts), offs=np.array(offs), seq=seq, frame=frame,
+                                cax=f["cax"], input=rgb)
+            for j, ((az, el), r) in enumerate(zip(offs, rp)):
+                row = dict(fi=fi, seq=seq, frame=frame, variant=variant, az=az, el=el, ang=math.hypot(az, el),
+                           sec=dt, n_match=len(r["err"]), n_all=r["n_all"], sil_iou=NC.iou(gtm[j + 1], gm[j]), sil_iou_vis=NC.iou(vm[j], gm[j]))
+                for nm, k in (("all", None), ("hand", 1), ("obj", 2)):
+                    m = np.ones(len(r["err"]), bool) if k is None else r["part"] == k
+                    row[f"err_{nm}"] = float(np.median(r["err"][m])) if m.sum() >= 5 else np.nan
+                    row[f"err0_{nm}"] = float(np.median(r["err0"][m])) if m.sum() >= 5 else np.nan
+                    row[f"err90_{nm}"] = float(np.quantile(r["err"][m], 0.9)) if m.sum() >= 5 else np.nan
+                rows.append(row)
+            if fi < a.n_vis:
+                draw_strip(rgb, gens, gtm, gm, offs, out / "vis" / f"strip_{fi:03d}_{variant}.png")
+                if variant == "fused":
+                    for j in (4, 6):  # az +10, el +10
+                        draw_matches(gens[j], rp[j], out / "vis" / f"match_{fi:03d}_v{j}.png")
+                    np.save(out / "vis" / f"errs_{fi:03d}.npy", np.concatenate([r["err"] for r in rp]))
+            print(f"[{fi + 1}/{len(pick)}] {variant}: {dt:.1f}s, median err {np.nanmedian([r_['err_all'] for r_ in rows[-8:]]):.2f}px "
+                  f"(no-motion {np.nanmedian([r_['err0_all'] for r_ in rows[-8:]]):.2f}), sil IoU "
+                  f"{np.nanmean([r_['sil_iou'] for r_ in rows[-8:]]):.3f}  {time.time() - t0:.0f}s", flush=True)
+        pd.DataFrame(rows).to_csv(out / "rows.csv", index=False)
+    df = pd.DataFrame(rows)
+    df.to_csv(out / "rows.csv", index=False)
+    s = df.groupby(["variant", "ang"])[["err_all", "err0_all", "err_hand", "err_obj", "err90_all", "sil_iou", "sil_iou_vis", "n_match"]].median()
+    s["sec_per_call"] = df.groupby(["variant", "ang"]).sec.median()
+    print(s.round(3).to_string(), flush=True)
+    json.dump({"backend": a.backend, "camera_scale": getattr(gen, "scale", None),
+               "table": {f"{k[0]}@{k[1]:.1f}": v for k, v in s.round(4).to_dict("index").items()}},
+              open(out / "summary.json", "w"), indent=1)
+
+
+if __name__ == "__main__":
+    main()
