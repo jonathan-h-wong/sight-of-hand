@@ -12,8 +12,7 @@ the cameras given exactly. Checks per generated view:
   silhouette IoU: GT projection of the part(s) into the target camera vs the generated foreground (white background).
 
 Saves the generated views (gen_<frame>_<variant>.npz: images, masks, Blender c2w) for nvs_recon.py, rows.csv, a
-summary and figures (vis/). Backends: seva (Stable Virtual Camera), sv3d_p (SV3D, fixed 33.8 deg fov, orbit poses),
-more in BACKENDS.
+summary and figures (vis/). Backends: seva (Stable Virtual Camera, diffusion) and lager (LagerNVS, feed-forward).
 
     python nvs_views.py --backend seva --shards DIR --index index.parquet --lcd-gt gt.npz --mano-obj MANO_UV_right.obj \
         --n 80 --out OUT [--calib 6 --scales 1,2,3]
@@ -68,7 +67,7 @@ class Seva:
                        all_c2ws=curr_c2ws[i0:i0 + 1].clone(), camera_scale=camera_scale)
         SE.get_value_dict = get_value_dict
         self.SE, self.torch = SE, torch
-        self.model = SGMWrapper(load_model(model_version=1.1, pretrained_model_name_or_path="stabilityai/stable-virtual-camera",
+        self.model = SGMWrapper(load_model(model_version=1.1, pretrained_model_name_or_path=a.weights,  # local dir
                                            weight_name="modelv1.1.safetensors", device="cpu", verbose=False).eval()).to("cuda")
         self.ae = AutoEncoder(chunk_size=1).to("cuda")
         self.cond = CLIPConditioner().to("cuda")
@@ -105,7 +104,52 @@ class Seva:
             return [np.array(Image.open(f).convert("RGB").resize((NG, NG), Image.BICUBIC)) for f in fs]
 
 
-BACKENDS = {"seva": Seva}
+class Lager:
+    """LagerNVS general 512 (feed-forward, real time), posed single-view mode: the input camera at the origin with its
+    true intrinsics (cond rays and camera token kept, as in posed training), targets as Plucker rays. Single-view
+    scenes use world-based normalization, so the target translations are in the model's own unit: camera_scale =
+    the object distance in that unit (picked on calibration frames, as for SEVA). Runs at 512 px."""
+    name = "lager"
+    NL = 512
+
+    def __init__(self, a):
+        import torch
+        sys.path.insert(0, a.lager_root)
+        from huggingface_hub import hf_hub_download
+        from models.encoder_decoder import EncDec_VitB8
+        from data.normalization import build_cam_cond
+        from vggt.utils.load_fn import load_and_preprocess_images
+        self.torch, self.build_cam_cond, self.load = torch, build_cam_cond, load_and_preprocess_images
+        m = EncDec_VitB8(pretrained_vggt=False, attention_to_features_type="bidirectional_cross_attention")
+        wp = os.path.join(a.weights, "model.pt") if a.weights else hf_hub_download("facebook/lagernvs_general_512",
+                                                                                     filename="model.pt")
+        m.load_state_dict(torch.load(wp, map_location="cpu")["model"])
+        self.model = m.cuda().eval()
+        self.scale = a.camera_scale
+
+    def __call__(self, rgb, K, T_in, T_out, seed=0):
+        torch, NL = self.torch, self.NL
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "in.png")
+            Image.fromarray(rgb).resize((NL, NL), Image.BICUBIC).save(p)
+            img = self.load([p], mode="resize", target_size=NL, patch_size=8).cuda()  # (1, 3, NL, NL) in [0, 1]
+        assert tuple(img.shape[-2:]) == (NL, NL), img.shape
+        fl = np.diag([1.0, -1.0, -1.0, 1.0])
+        c2w = np.stack([T_in] + list(T_out)) @ fl  # OpenCV axes
+        c2w = np.linalg.inv(c2w[0])[None] @ c2w   # input camera at the origin
+        c2w[:, :3, 3] *= self.scale              # world unit = crop distance -> model unit
+        k = K * NL / NG
+        fx = torch.tensor([[k[0, 0], k[1, 1], k[0, 2], k[1, 2]]] * len(c2w), dtype=torch.float32)
+        enc, tok = self.build_cam_cond(torch.tensor(c2w, dtype=torch.float32), fx, 1, (NL, NL), 0.0, 0.0, "test")
+        V = len(c2w)
+        imgs = torch.cat([img[None], torch.zeros(1, V - 1, 3, NL, NL, device="cuda")], 1)
+        with torch.no_grad(), torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16):
+            out = self.model(imgs, enc[None].cuda(), tok[None].cuda(), num_cond_views=1)
+        o = out[0, 1:, :3].float().clamp(0, 1).permute(0, 2, 3, 1).cpu().numpy()
+        return [np.array(Image.fromarray((x * 255).round().astype(np.uint8)).resize((NG, NG), Image.BICUBIC)) for x in o]
+
+
+BACKENDS = {"seva": Seva, "lager": Lager}
 
 
 # ---------------------------------------------------------------------------------------------------------- matching
@@ -240,6 +284,9 @@ def main():
     ap.add_argument("--n", type=int, default=80)
     ap.add_argument("--variants", default="fused,hand,obj")
     ap.add_argument("--camera-scale", type=float, default=2.0)
+    ap.add_argument("--weights", default="", help="local dir with the backend's checkpoint (seva: "
+                    "modelv1.1.safetensors, lager: model.pt); pods get the gated weights from S3, not the Hub")
+    ap.add_argument("--lager-root", default="/workspace/lagernvs", help="LagerNVS checkout (lager backend)")
     ap.add_argument("--cfg", type=float, default=3.0)
     ap.add_argument("--steps", type=int, default=50)
     ap.add_argument("--calib", type=int, default=0, help="> 0: first pick camera_scale on this many frames that are "
