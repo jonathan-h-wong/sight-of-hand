@@ -171,6 +171,43 @@ class Matcher:
         return r["keypoints0"].cpu().numpy(), r["keypoints1"].cpu().numpy(), r["matching_scores"].cpu().numpy()
 
 
+class FlowMatcher:
+    """Dense RAFT flow (torchvision raft_large) from the input to a generated view, sampled on a pixel grid of the
+    input's foreground; points failing a forward-backward check (occluded / unreliable) are dropped. Sub-pixel, unlike
+    EfficientLoFTR, which snaps to its 8 px coarse grid and so cannot see shifts of a few pixels."""
+
+    def __init__(self, stride=3, fb_tol=1.5, iters=12):
+        import torch
+        from torchvision.models.optical_flow import raft_large, Raft_Large_Weights
+        self.torch, self.stride, self.fb_tol, self.iters = torch, stride, fb_tol, iters
+        self.dev = "cuda" if torch.cuda.is_available() else "cpu"
+        self.net = raft_large(weights=Raft_Large_Weights.C_T_SKHT_V2).to(self.dev).eval()
+
+    def _t(self, a):
+        return (self.torch.from_numpy(np.ascontiguousarray(a)).permute(2, 0, 1)[None].float() / 127.5 - 1).to(self.dev)
+
+    def __call__(self, im0, im1, thr=None):
+        torch = self.torch
+        H, W = im0.shape[:2]
+        with torch.no_grad():
+            a, b = self._t(im0), self._t(im1)
+            f = self.net(torch.cat([a, b]), torch.cat([b, a]), num_flow_updates=self.iters)[-1].cpu().numpy()
+        fw, bw = f[0], f[1]
+        fg = im0.astype(int).sum(-1) < 735          # non-white input pixels (backgrounds are composited on white)
+        v, u = np.mgrid[0:H:self.stride, 0:W:self.stride]
+        u, v = u.ravel(), v.ravel()
+        ok = fg[v, u]
+        u, v = u[ok], v[ok]
+        k0 = np.stack([u, v], 1).astype(np.float64)
+        k1 = k0 + fw[:, v, u].T
+        uu, vv = np.clip(np.round(k1[:, 0]).astype(int), 0, W - 1), np.clip(np.round(k1[:, 1]).astype(int), 0, H - 1)
+        back = k1 + bw[:, vv, uu].T
+        fb = np.linalg.norm(back - k0, axis=1)
+        inb = (k1[:, 0] >= 0) & (k1[:, 0] < W) & (k1[:, 1] >= 0) & (k1[:, 1] < H)
+        keep = (fb < self.fb_tol) & inb
+        return k0[keep], k1[keep], 1.0 / (1.0 + fb[keep])
+
+
 def front_points(P, part, gA, TA, cax):
     """Per pixel of camera A's NG-px crop: index of the nearest GT surface sample (-1 none) and its part."""
     uv, z = NC.project(P, gA, TA, cax, NG)
@@ -323,6 +360,7 @@ def main():
                     "first n frames (fused) instead of the full run")
     ap.add_argument("--n-vis", type=int, default=12)
     ap.add_argument("--rescore", default="", help="dir of saved gen_<fi>_<variant>.npz: recompute the metrics only")
+    ap.add_argument("--matcher", default="flow", choices=["flow", "loftr"], help="flow: dense RAFT (sub-pixel); loftr: EfficientLoFTR (8 px grid)")
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
     out = Path(a.out)
@@ -347,7 +385,7 @@ def main():
         gen = Saved()
     else:
         gen = BACKENDS[a.backend](a)
-    match = Matcher()
+    match = FlowMatcher() if a.matcher == "flow" else Matcher()
     offs = NC.OFFSETS
 
     def frames(pk):
