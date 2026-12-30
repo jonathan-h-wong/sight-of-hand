@@ -159,11 +159,12 @@ class Matcher:
         from transformers import AutoImageProcessor, AutoModelForKeypointMatching
         self.torch = torch
         self.proc = AutoImageProcessor.from_pretrained("zju-community/efficientloftr")
-        self.model = AutoModelForKeypointMatching.from_pretrained("zju-community/efficientloftr").cuda().eval()
+        self.dev = "cuda" if torch.cuda.is_available() else "cpu"
+        self.model = AutoModelForKeypointMatching.from_pretrained("zju-community/efficientloftr").to(self.dev).eval()
 
     def __call__(self, im0, im1, thr=0.2):
         a, b = Image.fromarray(im0), Image.fromarray(im1)
-        x = self.proc([[a, b]], return_tensors="pt").to("cuda")
+        x = self.proc([[a, b]], return_tensors="pt").to(self.dev)
         with self.torch.no_grad():
             o = self.model(**x)
         r = self.proc.post_process_keypoint_matching(o, [[(a.height, a.width), (b.height, b.width)]], threshold=thr)[0]
@@ -197,6 +198,29 @@ def reproj(match, rgb_in, gens, Ts, P, part, gA, TA, cax, lab_in, want):
         e0 = np.linalg.norm(k0[keep] - exp, axis=1)
         res.append(dict(k0=k0[keep], k1=k1[keep], exp=exp, err=e, err0=e0, part=pt[v0, u0][keep], n_all=len(k0)))
     return res
+
+
+def parallax(r, n_min=5):
+    """Relative hand-object motion, the depth signal, for one generated view. True relative motion m = median
+    expected displacement (exp - input pixel) of hand matches minus that of object matches; predicted p = the same
+    with the matched location. gain = p.m / |m|^2 (1: the right parallax, 0: hand and object move together),
+    par_err = |p - m| px, par_true = |m| px; err_rel = median match error after removing the view's median shift
+    (a global shift is a scale / pivot mismatch, not relative geometry)."""
+    out = dict(gain=np.nan, par_err=np.nan, par_true=np.nan, err_rel=np.nan)
+    if len(r["err"]) >= n_min:
+        d = r["k1"] - r["exp"]
+        out["err_rel"] = float(np.median(np.linalg.norm(d - np.median(d, 0), axis=1)))
+    h, o = r["part"] == 1, r["part"] == 2
+    if h.sum() < n_min or o.sum() < n_min:
+        return out
+    true_ = r["exp"] - r["k0"]
+    pred_ = r["k1"] - r["k0"]
+    m = np.median(true_[h], 0) - np.median(true_[o], 0)
+    p = np.median(pred_[h], 0) - np.median(pred_[o], 0)
+    out.update(par_err=float(np.linalg.norm(p - m)), par_true=float(np.linalg.norm(m)))
+    if np.linalg.norm(m) > 0.5:
+        out["gain"] = float(p @ m / (m @ m))
+    return out
 
 
 # -------------------------------------------------------------------------------------------------------- figures
@@ -298,6 +322,7 @@ def main():
     ap.add_argument("--diag", default="", help="comma list of scale:az_sign:el_sign configurations to score on the "
                     "first n frames (fused) instead of the full run")
     ap.add_argument("--n-vis", type=int, default=12)
+    ap.add_argument("--rescore", default="", help="dir of saved gen_<fi>_<variant>.npz: recompute the metrics only")
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
     out = Path(a.out)
@@ -310,7 +335,18 @@ def main():
     data = M.load_frame_views(tars, list(sel.key))
     gt = np.load(a.lcd_gt, allow_pickle=True)
     HF = M.mano_faces(a.mano_obj)
-    gen = BACKENDS[a.backend](a)
+    if a.rescore:  # metrics only, from the saved views of an earlier run (same frames, same cameras)
+        class Saved:
+            scale = None
+            def __init__(self):
+                self.cur = None
+            def __call__(self, rgb, K, T_in, T_out, seed=0):
+                z = np.load(self.cur)
+                assert np.allclose(z["c2w"], np.stack(T_out), atol=1e-6), "saved views were made for other cameras"
+                return list(z["imgs"])
+        gen = Saved()
+    else:
+        gen = BACKENDS[a.backend](a)
     match = Matcher()
     offs = NC.OFFSETS
 
@@ -338,7 +374,7 @@ def main():
         pd.DataFrame(dg).to_csv(out / "diag.csv", index=False)
         return
 
-    if a.calib and hasattr(gen, "scale"):
+    if a.calib and not a.rescore and hasattr(gen, "scale"):
         cal = []
         for s in [float(x) for x in a.scales.split(",")]:
             gen.scale = s
@@ -356,13 +392,19 @@ def main():
     rows, t0 = [], time.time()
     for fi, seq, frame, f in frames(pick):
         for variant in a.variants.split(","):
+            if a.rescore:
+                gen.cur = Path(a.rescore) / f"gen_{fi:03d}_{variant}.npz"
+                if not gen.cur.exists():
+                    continue
             rgb, gens, Ts, gtm, gm, rp, dt, vm = run_frame(gen, match, f, variant, offs)
-            np.savez_compressed(out / "gen" / f"gen_{fi:03d}_{variant}.npz", imgs=np.stack(gens),
-                                masks=np.stack(gm), c2w=np.stack(Ts), offs=np.array(offs), seq=seq, frame=frame,
-                                cax=f["cax"], input=rgb)
+            if not a.rescore:
+                np.savez_compressed(out / "gen" / f"gen_{fi:03d}_{variant}.npz", imgs=np.stack(gens),
+                                    masks=np.stack(gm), c2w=np.stack(Ts), offs=np.array(offs), seq=seq, frame=frame,
+                                    cax=f["cax"], input=rgb)
             for j, ((az, el), r) in enumerate(zip(offs, rp)):
                 row = dict(fi=fi, seq=seq, frame=frame, variant=variant, az=az, el=el, ang=math.hypot(az, el),
-                           sec=dt, n_match=len(r["err"]), n_all=r["n_all"], sil_iou=NC.iou(gtm[j + 1], gm[j]), sil_iou_vis=NC.iou(vm[j], gm[j]))
+                           sec=dt, n_match=len(r["err"]), n_all=r["n_all"], sil_iou=NC.iou(gtm[j + 1], gm[j]),
+                           sil_iou_vis=NC.iou(vm[j], gm[j]), **parallax(r))
                 for nm, k in (("all", None), ("hand", 1), ("obj", 2)):
                     m = np.ones(len(r["err"]), bool) if k is None else r["part"] == k
                     row[f"err_{nm}"] = float(np.median(r["err"][m])) if m.sum() >= 5 else np.nan
@@ -381,7 +423,8 @@ def main():
         pd.DataFrame(rows).to_csv(out / "rows.csv", index=False)
     df = pd.DataFrame(rows)
     df.to_csv(out / "rows.csv", index=False)
-    s = df.groupby(["variant", "ang"])[["err_all", "err0_all", "err_hand", "err_obj", "err90_all", "sil_iou", "sil_iou_vis", "n_match"]].median()
+    s = df.groupby(["variant", "ang"])[["err_all", "err0_all", "err_rel", "err_hand", "err_obj", "err90_all", "gain",
+                                        "par_err", "par_true", "sil_iou", "sil_iou_vis", "n_match"]].median()
     s["sec_per_call"] = df.groupby(["variant", "ang"]).sec.median()
     print(s.round(3).to_string(), flush=True)
     json.dump({"backend": a.backend, "camera_scale": getattr(gen, "scale", None),
