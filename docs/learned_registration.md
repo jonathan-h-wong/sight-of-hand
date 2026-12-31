@@ -1239,3 +1239,39 @@ were cut off when the RunPod balance ran out (Dec 26); saved frames, ρ only (no
 Saved: `avg_dex_0..5` (397 frames with meshes), `m3avg_oakink_0..2` (199). Not run: HO3D / HOI4D / ARCTIC. K = 16 test
 (`k16_dex_*`, 150 random frames, nested seeds 1/2/4/8/16; analysis `scripts/bench/analysis/kcov.py`) ~50 frames saved: too few.
 To finish: rerun the missing shards (the launcher skips existing jobs), MANO fits, score.
+
+## Is the head's wrong depth a penetrating placement? (Dec 31, CPU, `scripts/bench/analysis/pen/`)
+
+Saved stage 2 meshes of the 6000-step control (`ev_ix_ctrl2`, lcd_v1, 151 frames analysed; GT check on all 495).
+The object is swept along its camera ray (scaled about the camera centre, +-8% in 0.1% steps) with the hand fixed;
+penetration = hand surface points inside the object. Generated object meshes are usually open on one face (5 of 6
+checked; stock voxel fill finds no interior), so "inside" is a 5-of-6 axis-direction vote on the voxelized surface
+(1.5 mm). This over-fills real cavities (bowl, mug), so penetration is overstated on those objects.
+
+Max penetration depth (mm), median / p90 / share > 3 mm / > 8 mm:
+
+| shapes, placement | median | p90 | > 3 mm | > 8 mm |
+|---|---|---|---|---|
+| generated, head's depth | 4.5 | 12.4 | 60% | 30% |
+| generated, true depth | 5.0 | 13.9 | 67% | 39% |
+| GT (MANO + YCB), true depth | 3.0 | 9.6 | 45% | 18% |
+
+Share of hand surface inside the object (median %) vs object depth offset:
+
+| offset % | -6 | -4 | -2 | -1 | 0 | +1 | +2 | +4 | +6 |
+|---|---|---|---|---|---|---|---|---|---|
+| GT shapes, from truth | 3.34 | 3.98 | 4.11 | 3.34 | **1.29** | 2.31 | 3.21 | 2.19 | 0.13 |
+| generated, from truth | 1.88 | 1.88 | 2.24 | 1.77 | 1.23 | 1.36 | 1.13 | 0.98 | 0.31 |
+| generated, from head | 1.71 | 2.26 | 1.73 | 1.51 | **1.00** | 1.18 | 1.40 | 1.00 | 0.13 |
+
+- The wrong guesses are physically plausible: at the head's depth the generated pair penetrates no more than at the
+  true depth (less on 62-78% of frames, by error bin), in every error bin including > 4%.
+- Penetration is a weak depth signal even with perfect shapes: the least-penetrating depth within +-4% is a median
+  3.3% from the truth for GT shapes (31% within 1%), 2.7% for generated shapes; the head is 1.27% (40% within 1%).
+  The basin is broad (the hand wraps the object, so penetration rises slowly on both sides) and also falls off once the
+  object is pushed clear of the hand.
+- Snapping the head's answer to the nearest penetration-free depth (<= 3 mm) or to the least penetration within +-4%
+  makes rho worse: median 1.26 -> 1.90 / 1.88%, > 4% errors 8% -> 19-20%.
+- Generated shapes already overlap at the true depth (67% > 3 mm), so a hard non-penetration constraint on depth
+  would push the object away from the truth. Penetration is better removed from the shapes (MANO fit / stage 2) than
+  used to choose the depth.
