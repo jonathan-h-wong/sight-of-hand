@@ -40,6 +40,21 @@ Open ideas and unfinished runs, roughly in priority order. Costs are rough RunPo
   Image features + exchange is best on every metric, mostly the object, but no paired 95% CI excludes 0 at n=150
   (obj CD -0.46 mm mean, CI -1.20..+0.23). Exchange off is worse (hand CD +0.22 mm, CI +0.05..+0.44): image
   features add to the exchange, not replace it. Next if pursued: longer training / the full 495 keys.
+  **Dec 31, longer training:** control and image features + exchange each continued +3000 steps (6000 total),
+  full lcd_v1 (495 keys), learned depth. Medians (ref = pair_s0rhojit), paired mean diff image - control [95% CI]:
+
+  | metric | ref | control 6k | image 6k | image - control | frames better |
+  |---|---|---|---|---|---|
+  | obj CD mm | 5.86 | 5.62 | 5.84 | -0.01 [-0.42, +0.41] | 53% |
+  | hand CD mm | 2.56 | 2.50 | 2.50 | +0.04 [-0.02, +0.11] | 48% |
+  | obj IoU | 0.147 | 0.150 | 0.152 | +0.004 [-0.014, +0.024] | 53% |
+  | hand IoU | 0.431 | 0.433 | 0.428 | -0.003 [-0.010, +0.003] | 47% |
+  | contact err mm | 4.66 | 4.82 | 4.91 | +0.10 [-0.41, +0.64] | 54% |
+  | rho err % | 1.32 | 1.34 | 1.26 | **-0.12 [-0.23, -0.02]** | 54% |
+
+  The 150-key object gain does not hold on 495 keys. Only rho improves, slightly but significantly. The longer
+  control is no different from ref on any metric: DexYCB stage 1 has plateaued, so more steps do not help here.
+  Verdict: harmless, a small rho gain, not a headline. Only worth keeping if it is trained on M3 data anyway.
 - **Learned failure detector.** Small model predicting P(rho error > 4%) from the head's sigma, the per-seed rho
   estimates and the head's per-seed features. Train on generated samples of M3 *train* frames (the head's sigma never
   saw generator errors: it was trained on encoded GT shapes). Data ~3,000 frames x 4 seeds, stage 1 only, ~$35-45;
