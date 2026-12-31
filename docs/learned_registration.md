@@ -1242,36 +1242,44 @@ To finish: rerun the missing shards (the launcher skips existing jobs), MANO fit
 
 ## Is the head's wrong depth a penetrating placement? (Dec 31, CPU, `scripts/bench/analysis/pen/`)
 
-Saved stage 2 meshes of the 6000-step control (`ev_ix_ctrl2`, lcd_v1, 151 frames analysed; GT check on all 495).
-The object is swept along its camera ray (scaled about the camera centre, +-8% in 0.1% steps) with the hand fixed;
-penetration = hand surface points inside the object. Generated object meshes are usually open on one face (5 of 6
-checked; stock voxel fill finds no interior), so "inside" is a 5-of-6 axis-direction vote on the voxelized surface
-(1.5 mm). This over-fills real cavities (bowl, mug), so penetration is overstated on those objects.
+Saved stage 2 meshes of the 6000-step control (`ev_ix_ctrl2`, lcd_v1; 151 frames), and the GT MANO + YCB meshes of
+all 495 frames. The object is swept along its camera ray (scaled about the camera centre, +-8% in 0.25% steps) with
+the hand fixed. Penetration: a hand surface point is inside if 12 of its 16 nearest object surface samples' outward
+normals put it inside (generated meshes are open on one face, so ray parity and voxel fill fail); depth = distance to
+the surface; "max" = the deepest 0.2% of hand points (`sd_sweep.py`). Validated on GT at the true placement: median
+0.58 mm, never > 1 mm (exact signed distance: 0.46 mm), as the benchmark's `original_pen1_gap2` audit requires.
+(A first version used a voxel fill that treats the bowl's cavity as solid; its numbers were wrong and are replaced.)
 
-Max penetration depth (mm), median / p90 / share > 3 mm / > 8 mm:
+273 of the 495 frames are the YCB bowl. Its walls are thin, so a finger pushed through comes out the other side and
+the inside test cannot see it; bowl frames are reported apart. Non-bowl (solid objects):
 
-| shapes, placement | median | p90 | > 3 mm | > 8 mm |
-|---|---|---|---|---|
-| generated, head's depth | 4.5 | 12.4 | 60% | 30% |
-| generated, true depth | 5.0 | 13.9 | 67% | 39% |
-| GT (MANO + YCB), true depth | 3.0 | 9.6 | 45% | 18% |
-
-Share of hand surface inside the object (median %) vs object depth offset:
+GT shapes (222 frames), median max penetration (mm) vs object depth offset:
 
 | offset % | -6 | -4 | -2 | -1 | 0 | +1 | +2 | +4 | +6 |
 |---|---|---|---|---|---|---|---|---|---|
-| GT shapes, from truth | 3.34 | 3.98 | 4.11 | 3.34 | **1.29** | 2.31 | 3.21 | 2.19 | 0.13 |
-| generated, from truth | 1.88 | 1.88 | 2.24 | 1.77 | 1.23 | 1.36 | 1.13 | 0.98 | 0.31 |
-| generated, from head | 1.71 | 2.26 | 1.73 | 1.51 | **1.00** | 1.18 | 1.40 | 1.00 | 0.13 |
+| GT shapes | 4.9 | 5.8 | 4.4 | 1.9 | **0.0** | 0.9 | 2.4 | 1.7 | 0.0 |
 
-- The wrong guesses are physically plausible: at the head's depth the generated pair penetrates no more than at the
-  true depth (less on 62-78% of frames, by error bin), in every error bin including > 4%.
-- Penetration is a weak depth signal even with perfect shapes: the least-penetrating depth within +-4% is a median
-  3.3% from the truth for GT shapes (31% within 1%), 2.7% for generated shapes; the head is 1.27% (40% within 1%).
-  The basin is broad (the hand wraps the object, so penetration rises slowly on both sides) and also falls off once the
-  object is pushed clear of the hand.
-- Snapping the head's answer to the nearest penetration-free depth (<= 3 mm) or to the least penetration within +-4%
-  makes rho worse: median 1.26 -> 1.90 / 1.88%, > 4% errors 8% -> 19-20%.
-- Generated shapes already overlap at the true depth (67% > 3 mm), so a hard non-penetration constraint on depth
-  would push the object away from the truth. Penetration is better removed from the shapes (MANO fit / stage 2) than
-  used to choose the depth.
+With perfect shapes the least-penetrating depth within +-4% is the true depth to within 1% on 95% of frames:
+for solid objects, non-penetration pins the depth well.
+
+Generated shapes (62 non-bowl frames), max penetration > 2 mm, by the head's rho error:
+
+| rho error | n | at the head's depth | at the true depth | median at head / truth (mm) |
+|---|---|---|---|---|
+| 0-1% | 23 | 9% | 13% | 0.0 / 0.0 |
+| 1-2% | 15 | 20% | 27% | 0.0 / 0.0 |
+| 2-4% | 21 | 38% | 62% | 1.3 / 6.3 |
+| > 4% | 3 | 0% | 33% | 0.0 / 0.0 |
+
+- The head's wrong guesses are mostly not penetrating, and less so than the truth would be with these shapes. In the
+  2-4% bin the true depth would put the generated hand 6.3 mm (median) into the generated object: the generated shapes
+  collide at the truth, and the head settles where they do not. The error comes from the shapes, not from ignoring
+  penetration.
+- Least penetration within +-2% of the head's depth, non-bowl: median 1.29 -> 1.12%, mean -0.21 points
+  [-0.36, -0.09], better on 37% / worse on 24% of frames. Within +-1%: -0.15 [-0.25, -0.06]. Within +-4% the gain
+  disappears (-0.03 [-0.26, +0.22]): far from the head, the least-penetrating spot is often a wrong pose.
+- Bowl frames (89): head 1.26%; penetration is not measurable this way, and snapping is neutral or worse.
+
+So penetration is a strong depth cue with accurate shapes and a small one with ours: a local penetration snap gives
+about -0.2 points on solid objects. Better contact-region shapes would make it worth more; penetrating the bowl needs
+a crossing test (hand and object surfaces intersecting), not an inside test.
