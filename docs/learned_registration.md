@@ -1283,3 +1283,26 @@ Generated shapes (62 non-bowl frames), max penetration > 2 mm, by the head's rho
 So penetration is a strong depth cue with accurate shapes and a small one with ours: a local penetration snap gives
 about -0.2 points on solid objects. Better contact-region shapes would make it worth more; penetrating the bowl needs
 a crossing test (hand and object surfaces intersecting), not an inside test.
+
+## Does a DexYCB-only generator transfer? (Dec 31, `scripts/bench/analysis/xfer/`)
+
+The DexYCB-only generator (`pair_s0_rhojit4` + `s0_hand_512` / `s0_obj_512`) was run on 150 random held-out frames per
+dataset (seed 0, keys in the folder; `s3://xray-hands/work/m3/eval_transfer_v1`). The M3 multi-dataset generator was
+compared on the same frames (`m3hb2_*` rows). Both use the same ρ head (`rho_m3_v2b`) and learned depth, so only the
+generator differs. M3 trained on other HO3D / HOI4D / ARCTIC sequences. Neither model saw OakInk, its objects or its
+grasps. Medians; the differences are paired with 2000-sample bootstrap 95% CIs.
+
+| dataset | obj CD (DexYCB-only / M3) | hand CD | obj IoU | hand IoU | contact mm | ρ err % | M3 better on obj CD |
+|---|---|---|---|---|---|---|---|
+| HO3D (YCB objects) | 8.32 / 7.46, +1.5 [+0.1, +2.8] | 3.75 / 3.15 | 0.152 / 0.158 | 0.303 / 0.357 | 6.3 / 5.8 | 2.55 / 2.48 | 54% |
+| HOI4D | 15.9 / 6.2, +15.2 [+11.6, +19.1] | 5.52 / 2.25 | 0.075 / 0.222 | 0.162 / 0.410 | 7.9 / 4.9 | 3.42 / 1.51 | 82% |
+| ARCTIC | 20.5 / 8.5, +15.5 [+11.4, +19.8] | 6.61 / 3.66 | 0.096 / 0.221 | 0.171 / 0.320 | 12.5 / 6.1 | 1.25 / 0.76 | 85% |
+| OakInk (unseen by both) | 12.3 / 8.2, +3.6 [+1.5, +5.6] | 3.74 / 3.28 | 0.094 / 0.134 | 0.275 / 0.325 | 7.1 / 5.7 | 2.70 / 1.62 | 65% |
+
+- The DexYCB-only model does not generalise. It is near M3 only on HO3D, whose objects are the same YCB set.
+- On HOI4D and ARCTIC it is 2–2.5× worse. M3 saw other sequences of these datasets, so this is partly in-distribution
+  for M3.
+- OakInk is the clean test, since neither model saw it. Training on more datasets still lowers object CD by about a
+  third and ρ error by 40%. The diversity of the data transfers to new objects, not only to the datasets trained on.
+- ρ moves with the generator even with the head fixed: a worse generated shape gives a worse depth.
+- Cost: 4 H100 NVL pods, about $12.
