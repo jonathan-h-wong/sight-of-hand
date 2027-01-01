@@ -90,3 +90,24 @@ Box IoU with INSID3 prompts on DexYCB box-test val (hand / object), top-down cam
   `figs/stage1_twin_eval.txt`: Stage 1 on twin crops. `figs/domain_gap_probes_eval.txt`: appearance probes.
 - Image figures (panels, contact sheets, previews) are kept on branch `claude/determined-faraday-6zvqq2` under
   `scripts/m2/figs/`, not on the main line: they show DexYCB frames and MANO renders.
+
+## Grasps without RaiSim: GraspKit trial
+
+[GraspKit](https://github.com/openrobokit/graspkit) (MIT, pinned 0cdfce2) replaces the GraspXL policy. It runs a Warp grasp
+optimiser (force closure, contact, penetration against object and table, hand-up prior), plans approach -> grasp -> lift,
+and checks each grasp in ManiSkill/SAPIEN with a lift test and sideways pushes. The hand is robokit's 16-joint MANO URDF.
+- `graspkit_prep.py` (CPU): keeps the main object (drops second objects from multi-object images), scales it to real size,
+  keeps the upright pose when statically stable (else the most likely resting pose), and runs CoACD.
+- `graspkit_trial.py` + `jobs/graspkit_trial.sh` (GPU pod, `NVIDIA_DRIVER_CAPABILITIES=all` for Vulkan). Three changes
+  from GraspKit's MANO tabletop setup: add contact points (its config lacks them and its filter asserts), add a 15 cm
+  post-grasp lift (its planner has none, so nothing passes), and record per-link PhysX contact forces every step.
+- `graspkit_to_mano.py`: closed-form URDF -> MANO parameters (links are MANO joints). Keypoint error is 1 mm mean, 7 mm max.
+- `graspkit_viz.py`: contact sheets with the MANO mesh.
+
+Pilot, 19 TRELLIS objects x 64 grasps (apple skipped: CoACD stalled). Optimisation took 92 s on an A40; the whole run took about 25 min including setup.
+Grasps that pass the filter, the motion plan and the sim at real masses: 238/1216 with GraspKit's squeeze (2.0), 326/1216 with
+squeeze 0.5. The rate is 6-48% per object, and every object gets some. Approaches cover 4-8 of 8 azimuth sectors and 5-85 deg elevation for most objects.
+Contact forces: which links touch, and the force directions, come from the sim. Magnitudes do not reflect the load: the
+total hand force while held is about 39 N at squeeze 0.5 for both 10 g and real masses, and about 125-220 N at squeeze 2.0. They are set by
+how far the position-controlled fingers are driven into the object. Magnitude labels need a load-based solve (minimum
+friction-cone forces holding the object's weight) on the simulated contacts. Outputs: s3://xray-hands/work/m2/graspkit_trial/.

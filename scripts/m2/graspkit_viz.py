@@ -23,7 +23,13 @@ from graspkit.robot.grasp_robot import GraspRobot
 SKIN = (0.86, 0.66, 0.55, 1.0)
 
 
+MANO_CONV = None
+
+
 def hand_meshes(robot, q):
+    if MANO_CONV is not None:  # our MANO mesh, posed from the URDF joints (graspkit_to_mano.py)
+        v, _ = MANO_CONV.mano_verts(MANO_CONV.convert(np.asarray(q, np.float64)[None]))
+        return trimesh.Trimesh(v[0], MANO_CONV.mano.faces, process=False)
     T = robot.forward_kinematics_torch(torch.as_tensor(q, dtype=torch.float32)[None])[0].numpy()
     out = []
     for i, name in enumerate(robot.spec.link_names):
@@ -89,7 +95,12 @@ def main():
     ap.add_argument("--only-success", type=int, default=1)
     ap.add_argument("--objects", default="")
     ap.add_argument("--size", type=int, default=260)
+    ap.add_argument("--mano", default="", help="MANO model dir: draw the MANO mesh instead of the URDF links")
     a = ap.parse_args()
+    if a.mano:
+        global MANO_CONV
+        from graspkit_to_mano import UrdfToMano
+        MANO_CONV = UrdfToMano(a.mano)
     robot = GraspRobot.from_config(mano_right, load_meshes=True)
     R = Renderer(a.size)
     files = sorted(glob.glob(os.path.join(a.res, "*.npz"))) if os.path.isdir(a.res) else [a.res]
