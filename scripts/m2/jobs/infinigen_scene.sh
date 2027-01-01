@@ -6,7 +6,7 @@
 # Env: DEST (s3://xray-hands/train/m2_scene_ig1), SPLIT (train | val), PART (i/n), TAG, LIMIT, WORKERS (Blenders
 # sharing the GPU, 6), SAMPLES (64), NCLUTTER (GLBs per split, 300), PDUP (duplicate-object rate; 0 for ig2), PFAR / FARR (far-hand
 # frames: rate, pull-back range in m), ARGS; ig2: GRASPS=gxl SRC=<gxl_tabletop.py index>
-# KEEP=<its objv_filter scores>.
+# KEEP=<its objv_filter scores>; GraspKit: GRASPS=gk SRC=<graspkit_clips.py output> GK_PREP=<graspkit_prep.py output>.
 set -ex
 W=/workspace; SPLIT=${SPLIT:-train}
 for i in 1 2 3; do  # retried on other mirrors: archive.ubuntu.com served corrupt files (hash sum mismatch)
@@ -27,7 +27,11 @@ aws s3 sync --quiet s3://xray-hands/work/m2/infinigen/rooms_v1/$SPLIT/ $W/rooms/
 echo "$(ls $W/rooms/*.blend | wc -l) $SPLIT rooms"
 git clone -q --depth 1 https://github.com/jonathan-h-wong/sight-of-hand-eval $W/eval
 export PYTHONPATH=$PWD:$W/eval
-KEEP=${KEEP:-s3://xray-hands/work/m2/objv_filter/scores.parquet}  # clips / distractors kept
+[ "${GRASPS:-}" = gk ] || KEEP=${KEEP:-s3://xray-hands/work/m2/objv_filter/scores.parquet}  # clips / distractors kept
+if [ "${GRASPS:-}" = gk ]; then  # GraspKit clips on TRELLIS objects: their visual GLBs on disk (graspkit_prep.py)
+  aws s3 sync --quiet ${GK_PREP:-s3://xray-hands/work/m2/graspkit_trial/prep}/ $W/gkprep/ --exclude "*" --include "*/visual.glb" --include "*/meta.json"
+  echo "$(ls $W/gkprep | wc -l) GraspKit objects"
+fi
 aws s3 cp --quiet s3://xray-hands/work/m2/objv_filter/scores.parquet $W/scores.parquet  # clutter: ForeHOI pool
 python3 - <<'PY'
 import gzip, json, os, urllib.request
@@ -43,7 +47,7 @@ echo "$(ls $W/clutter/$SPLIT | wc -l) clutter GLBs"
 $BL -b --python-expr "import bpy; p=bpy.context.preferences.addons['cycles'].preferences; p.refresh_devices(); \
 print('DEVICES', [(d.name, d.type) for d in p.devices])" 2>&1 | grep DEVICES
 B="--hdri $W/hdri --mano-dir $D/mano/mano_v1_2/models --renderer infinigen --blender $BL --device GPU \
-  --hand-tex $W/hand_tex --uv-dir $W/hand_tex --glb-dir $W/glb --rooms $W/rooms --clutter-dir $W/clutter --keep $KEEP ${GRASPS:+--grasps $GRASPS} ${SRC:+--src $SRC}"
+  --hand-tex $W/hand_tex --uv-dir $W/hand_tex --glb-dir $W/glb --rooms $W/rooms --clutter-dir $W/clutter ${KEEP:+--keep $KEEP} ${GRASPS:+--grasps $GRASPS} --gk-prep $W/gkprep ${SRC:+--src $SRC}"
 # warm-up: one clip, one worker, to a local dir (OptiX / denoiser kernels compiled once before WORKERS Blenders start)
 python3 scripts/m2/synth_scene_build.py --out $W/warm --workers 1 --limit 1 --refs 1 --split $SPLIT --samples 16 $B \
   2>&1 | tail -3

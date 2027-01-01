@@ -73,6 +73,20 @@ class Assets:
             return self.c[uid]
         import trimesh
         gx = self.clip_of[uid]
+        if gx == "gk":  # GraspKit (--grasps gk): a TRELLIS object, graspkit_prep.py's visual.glb (z-up, metres, at rest)
+            p = Path(_W["cfg"]["gk_prep"]) / uid / "visual.glb"
+            data = p.read_bytes()
+            parts = SR.load_glb(data)
+            if not parts:
+                raise RuntimeError(f"empty glb {uid}")
+            V0 = np.concatenate([q[0] for q in parts])
+            F0 = np.concatenate([q[1] + o for q, o in zip(parts, np.cumsum([0] + [len(q[0]) for q in parts[:-1]]))])
+            if self.glb_dir:
+                self.align[uid] = (str(p), 1.0, np.zeros(3), np.zeros(3))
+            if len(self.c) >= self.cap:
+                self.c.pop(next(iter(self.c)))
+            self.c[uid] = (parts, V0, F0, 0.0)
+            return self.c[uid]
         if isinstance(gx, tuple):  # GraspXL tabletop (--grasps gxl): the mesh in the subset's npz of (split, size)
             import gxl_tabletop as GT
             z = np.load(io.BytesIO(GT.read_s3(GT.npz_key(*gx, uid))))
@@ -447,7 +461,7 @@ def build_scene(rng, hand_V, hand_F, joints, obj_parts, Ro, to, V0, F0, rest_R, 
         parts.append(SR.Part(hand_V, hand_F, "hand", "vcol", vcol=np.clip(tone[None] * vnoise(hand_V, rng)[:, None],
                                                                              0, 1), spec=0.08))
         rest_z = (V0 @ rest_R.T + rest_t)[:, 2].min()
-        for _ in range(8 if _W["cfg"].get("grasps") == "gxl" else 1):  # tabletop grasps: a forearm above the table
+        for _ in range(8 if _W["cfg"].get("grasps") in ("gxl", "gk") else 1):  # tabletop grasps: a forearm above the table
             ap, ac, fa, ua, sl = arm_meshes(rng, hand_V, hand_F, joints, tone)
             if fa[:, 2].min() >= rest_z - 0.003:
                 break
@@ -636,7 +650,16 @@ def work(job):
         if bw.clips % cfg["room_clips"] == 0:
             bw.restart()
     try:
-        if cfg.get("grasps") == "gxl":  # <size>_<uid>_t<grasp>: a GraspXL tabletop grasp (gxl_tabletop.py)
+        gk = None
+        if cfg.get("grasps") == "gk":  # gk_<name>_k<grasp>: a GraspKit grasp, sim rollout (graspkit_clips.py)
+            from scipy.spatial.transform import Rotation
+            src = cfg["src"]
+            gk = np.load(io.BytesIO(rd_s3(f"{src}/clips/{clip}.npz") if src.startswith("s3://")
+                                    else open(f"{src}/clips/{clip}.npz", "rb").read()))
+            h = {"rot": gk["rot"], "pose": gk["pose"], "trans": gk["trans"]}
+            o = {"rot": Rotation.from_matrix(gk["obj_R"].astype(np.float64)).as_rotvec(), "trans": gk["obj_t"]}
+            NF = len(gk["rot"])
+        elif cfg.get("grasps") == "gxl":  # <size>_<uid>_t<grasp>: a GraspXL tabletop grasp (gxl_tabletop.py)
             import gxl_tabletop as GT
             size, _, g = clip.rsplit("_", 2)
             g = int(g[1:])
@@ -678,7 +701,7 @@ def work(job):
             p, dv, _, dch = assets.get(dup_uid)
             if dch > cfg["max_chamfer"]:
                 raise ValueError("bad distractor")
-            return p, dv, None, 1.0, dup_uid
+            return p, dv, np.eye(3) if cfg.get("grasps") == "gk" else None, 1.0, dup_uid  # gk GLBs: z-up, at rest
 
         def distractors(aug):
             n = int(rng.choice([0, 1, 2, 3, 4], p=[0.1, 0.25, 0.3, 0.2, 0.15]))
@@ -770,11 +793,19 @@ def work(job):
             jb = io.BytesIO()
             Image.fromarray(img).save(jb, "JPEG", quality=int(rng.integers(80, 96)))
             nb = io.BytesIO()
+            extra = {}
+            if gk is not None:  # simulated contact forces on the object, camera frame, N (graspkit_clips.py LINKS order)
+                extra = {"contact_force": (gk["force"][f] @ R.T).astype(np.float32), "contact_links": gk["force_links"],
+                         "table_force": (gk["force_table"][f] @ R.T).astype(np.float32)}
             np.savez_compressed(nb, hand_v=hv.astype(np.float32), joints=jv.astype(np.float32),
                                 obj_pose=np.c_[R @ Ro[f], R @ to[f] + t].astype(np.float32), obj_v=V0.astype(np.float32),
-                                obj_f=F0.astype(np.int32), K=K, side="right", uid=uid)
+                                obj_f=F0.astype(np.int32), K=K, side="right", uid=uid, **extra)
             am = np.stack([ms["hand_amodal"], ms["obj_amodal"], ms["hand_modal"], ms["obj_modal"]], -1)
             row = {**make_row(key, uid, clip, f, split, r, hv, jv, ovc, K, am, img, ch), **flags}
+            if gk is not None:
+                fm = np.linalg.norm(gk["force"][f], axis=-1)
+                row.update(hand_force_n=float(fm.sum()), n_contact_links=int((fm > 0.05).sum()),
+                           lift_mm=float(getattr(r, "lift_mm", 0.0)))
             samples.append((row, {".jpg": jb.getvalue(), ".png": FB.png(lab), ".npz": nb.getvalue(),
                                   ".am.png": FB.png((am * 255).astype(np.uint8), "RGBA")}))
         refs = []
@@ -855,8 +886,10 @@ def main():
     ap.add_argument("--n-clutter", default="2,8")
     ap.add_argument("--luma", default="0.27,0.55", help="target mean luma (sRGB 0-1) of the visible hand, uniform")
     ap.add_argument("--place-tries", type=int, default=300)
-    ap.add_argument("--grasps", default="forehoi", choices=["forehoi", "gxl"],
-                    help="gxl: --src is a gxl_tabletop.py index (GraspXL tabletop grasps, contact-audited)")
+    ap.add_argument("--grasps", default="forehoi", choices=["forehoi", "gxl", "gk"],
+                    help="gxl: --src is a gxl_tabletop.py index (GraspXL tabletop grasps, contact-audited); gk: --src "
+                    "is a graspkit_clips.py output (GraspKit sim grasps on TRELLIS objects, --gk-prep)")
+    ap.add_argument("--gk-prep", default="/workspace/gkprep", help="graspkit_prep.py output: <name>/visual.glb")
     ap.add_argument("--keep", default="", help="objv_filter.py scores.parquet: only clips (and distractors) whose "
                     "object it keeps")
     ap.add_argument("--blender", default="blender", help="Blender executable (--renderer cycles)")
@@ -882,12 +915,15 @@ def main():
         n0 = idx["clip"].nunique()
         idx = idx[idx.uid.isin(set(sc_[sc_.keep].uid))]
         print(f"--keep: {idx['clip'].nunique()} of {n0} clips", flush=True)
-    if a.grasps == "gxl":  # uid -> (split, size) of its npz
+    if a.grasps == "gk":
+        clip_of = {u: "gk" for u in idx.uid.unique()}
+    elif a.grasps == "gxl":  # uid -> (split, size) of its npz
         clip_of = {u: (g.split.iloc[0], g["size"].iloc[0]) for u, g in idx.groupby("uid")}
     else:
         clip_of = idx.groupby("uid").clip.first().to_dict()
     pool = {s: sorted(g.uid.unique()) for s, g in idx.groupby("split")}
-    jobs = [(c, g.uid.iloc[0], g.split.iloc[0], g[["frame", "kind", "min_sd_mm", "pen_max_mm"]])
+    cols = ["frame", "kind", "min_sd_mm", "pen_max_mm"] + (["lift_mm"] if "lift_mm" in idx else [])
+    jobs = [(c, g.uid.iloc[0], g.split.iloc[0], g[cols])
             for c, g in idx.groupby("clip", sort=True)]
     pi, pn = map(int, a.part.split("/"))
     if a.split:
@@ -898,13 +934,13 @@ def main():
     if a.limit:
         jobs = jobs[:a.limit]
     print(f"part {a.part}: {len(jobs)} clips, {sum(len(j[3]) for j in jobs)} images", flush=True)
-    paths = obj_paths()
+    paths = {} if a.grasps == "gk" else obj_paths()
     cfg = {"p_far": a.p_far, "far_range": tuple(float(v) for v in a.far_range.split(",")), "p_dup": a.p_dup, "p_trunc": a.p_trunc, "p_occ": a.p_occ, "dpool": a.dpool, "refs": a.refs, "ss": a.ss, "max_chamfer": a.max_chamfer, "seed": a.seed, "hdri": a.hdri,
            "renderer": a.renderer, "blender": a.blender, "samples": a.samples, "device": a.device,
            "hand_tex": a.hand_tex, "uv_dir": a.uv_dir, "glb_dir": a.glb_dir, "rooms": a.rooms,
            "room_clips": a.room_clips, "clutter_dir": a.clutter_dir, "n_clutter": a.n_clutter,
            "luma": tuple(map(float, a.luma.split(","))), "place_tries": a.place_tries, "grasps": a.grasps,
-           "mano_dir": a.mano_dir}
+           "mano_dir": a.mano_dir, "src": src, "gk_prep": a.gk_prep}
     if a.renderer in ("cycles", "infinigen"):
         Path(a.glb_dir).mkdir(parents=True, exist_ok=True)
     tag = a.tag or f"p{pi}"
