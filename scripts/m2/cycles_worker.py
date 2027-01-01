@@ -354,8 +354,8 @@ builder's visible-hand mask) has the spec's target luma. No placement: "ERR NOPL
 
 
 class _A:  # infinigen_twin.scatter's args
-    def __init__(self, clutter, n_clutter):
-        self.clutter, self.n_clutter = clutter, n_clutter
+    def __init__(self, clutter, n_clutter, skip=()):
+        self.clutter, self.n_clutter, self.skip = clutter, n_clutter, set(skip)
 
 
 def setup_room(seed):
@@ -426,7 +426,8 @@ def render_room(S, spec_path):
         uv, dep = IGT.project(K, R2, t2, Pw)
         box = (*(uv.min(0) - 12), *(uv.max(0) + 12))
         arm = z["arm_P"] @ A.T + b if len(z["arm_P"]) else np.zeros((0, 3))
-        S["clutter"] = IGT.scatter(sc, _A(meta["clutter"], meta.get("n_clutter", "2,8")), loc, surf, rng,
+        S["clutter"] = IGT.scatter(sc, _A(meta["clutter"], meta.get("n_clutter", "2,8"),
+                                      [g.get("uid") for g in meta["glbs"]]), loc, surf, rng,
                                    [tuple(map(float, c)) for c in keep], arm, (K, R2, t2), box, float(dep.max()))
     ev = expose_mask(sc, S, z["expo_mask"], float(meta["luma"])) if "expo_mask" in z.files else 0.0
     sc.cycles.seed = int(meta.get("seed", 0))

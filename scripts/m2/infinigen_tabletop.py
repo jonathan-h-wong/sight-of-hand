@@ -94,8 +94,9 @@ def spots(sc, step=0.05, ring=0.08):
     return out
 
 
-def import_glb(path, size, rng):
-    """GLB as one object scaled so its longest side is `size` m, lowest point at z=0, random yaw."""
+def import_glb(path, size, rng, zup=False):
+    """GLB as one object scaled so its longest side is `size` m (None: as stored), random yaw. zup: the file's
+    coordinates are already z-up metres (graspkit_prep.py visual.glb), undo the importer's y-up conversion."""
     before = set(bpy.data.objects)
     bpy.ops.import_scene.gltf(filepath=str(path))
     new = [o for o in bpy.data.objects if o not in before]
@@ -114,9 +115,14 @@ def import_glb(path, size, rng):
     ob = bpy.context.view_layer.objects.active
     ob.parent = None
     bpy.ops.object.transform_apply(location=True, rotation=True, scale=True)
-    bb = [Vector(c) for c in ob.bound_box]
-    ext = max(max(p[k] for p in bb) - min(p[k] for p in bb) for k in range(3))
-    ob.scale = (size / max(ext, 1e-6),) * 3
+    if zup:
+        from mathutils import Matrix
+        ob.data.transform(Matrix(((1, 0, 0, 0), (0, 0, 1, 0), (0, -1, 0, 0), (0, 0, 0, 1))))  # (x, -z, y) -> (x, y, z)
+        ob.data.update()
+    if size is not None:
+        bb = [Vector(c) for c in ob.bound_box]
+        ext = max(max(p[k] for p in bb) - min(p[k] for p in bb) for k in range(3))
+        ob.scale = (size / max(ext, 1e-6),) * 3
     ob.rotation_euler = (0, 0, rng.uniform(0, 2 * math.pi))
     bpy.context.view_layer.update()
     return ob

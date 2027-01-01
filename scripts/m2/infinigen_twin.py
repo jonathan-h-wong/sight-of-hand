@@ -128,19 +128,23 @@ def project(K, R, t, X):
 def scatter(sc, a, loc, surf_ob, rng, keep, arm, cam, box, dmax):
     """Clutter on the same surface: footprints apart from keep (circles) and the arm, and not in front of the hand /
     object in the image (projected bbox overlapping the hand + object box while nearer than its far side)."""
-    glbs = sorted(Path(a.clutter).glob("*.glb"))
+    # a TRELLIS clutter dir (marker file "metric_zup"): graspkit_prep.py visual.glb files, real size, at rest, z-up;
+    # the scene's own objects (held + distractors, by name) are not used again
+    metric = (Path(a.clutter) / "metric_zup").exists()
+    glbs = [g for g in sorted(Path(a.clutter).glob("*.glb")) if g.stem not in getattr(a, "skip", set())]
     lo, hi = map(int, a.n_clutter.split(","))
     K, R, t = cam
     placed, out = list(keep), []
     dg = bpy.context.evaluated_depsgraph_get()
     for g in rng.sample(glbs, min(len(glbs), rng.randint(lo, hi))):
         try:
-            ob = IT.import_glb(g, rng.uniform(0.06, 0.28), rng)
+            ob = IT.import_glb(g, None if metric else rng.uniform(0.06, 0.28), rng, zup=metric)
         except Exception as e:  # noqa: BLE001 - a broken GLB is skipped
             print("skip", g.name, e)
             continue
         if ob is None:
             continue
+        bpy.context.view_layer.update()
         ws = [ob.matrix_world @ Vector(c) for c in ob.bound_box]
         rad = max(max(p.x for p in ws) - min(p.x for p in ws), max(p.y for p in ws) - min(p.y for p in ws)) / 2
         cx, cy = sum(p.x for p in ws) / 8, sum(p.y for p in ws) / 8

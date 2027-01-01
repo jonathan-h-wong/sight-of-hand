@@ -32,6 +32,18 @@ if [ "${GRASPS:-}" = gk ]; then  # GraspKit clips on TRELLIS objects: their visu
   aws s3 sync --quiet ${GK_PREP:-s3://xray-hands/work/m2/graspkit_trial/prep}/ $W/gkprep/ --exclude "*" --include "*/visual.glb" --include "*/meta.json"
   echo "$(ls $W/gkprep | wc -l) GraspKit objects"
 fi
+if [ "${GRASPS:-}" = gk ]; then  # clutter: the split's own TRELLIS objects (real size, at rest; marker for the scatter)
+  aws s3 cp --quiet $SRC/index.parquet $W/gk_index.parquet
+  python3 -c "
+import pandas as pd, os, shutil
+i = pd.read_parquet('$W/gk_index.parquet'); sp = '$SPLIT'
+for u in sorted(set(i.loc[i.split == sp, 'uid'])):
+    f = '$W/gkprep/%s/visual.glb' % u
+    if os.path.exists(f):
+        shutil.copy(f, '$W/clutter/%s/%s.glb' % (sp, u))
+"
+  touch $W/clutter/$SPLIT/metric_zup
+else
 aws s3 cp --quiet s3://xray-hands/work/m2/objv_filter/scores.parquet $W/scores.parquet  # clutter: ForeHOI pool
 python3 - <<'PY'
 import gzip, json, os, urllib.request
@@ -43,6 +55,7 @@ paths = json.loads(gzip.decompress(urllib.request.urlopen(f"{B}/object-paths.jso
 open("/workspace/clutter_urls.txt", "w").write("".join(f"{B}/{paths[u]} {u}\n" for u in k if u in paths))
 PY
 xargs -P 24 -L 1 bash -c 'curl -sfL --retry 4 -o $0/$2.glb "$1" || rm -f $0/$2.glb' $W/clutter/$SPLIT < $W/clutter_urls.txt || true
+fi
 echo "$(ls $W/clutter/$SPLIT | wc -l) clutter GLBs"
 $BL -b --python-expr "import bpy; p=bpy.context.preferences.addons['cycles'].preferences; p.refresh_devices(); \
 print('DEVICES', [(d.name, d.type) for d in p.devices])" 2>&1 | grep DEVICES

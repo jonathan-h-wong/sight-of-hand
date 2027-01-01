@@ -12,7 +12,8 @@ and is audited as gxl_tabletop.py (hoiaudit penetration metrics of the MANO hand
   contact frame   min signed distance <= --gap-mm (2) and penetration <= --pen-mm (3; the sim hand is URDF capsules,
                   MANO skin sits up to a few mm inside the object where the capsules touch it)
   approach frame  min signed distance in (gap, --approach-mm (60)], penetration <= pen
-A clip is kept if max penetration <= --pen-max-mm (8) and it has >= 3 contact frames. Frames: --per-clip (10), ~30 %
+A clip is kept if max penetration <= --pen-max-mm (8), it has >= 3 contact frames and the hand does not pass through
+the visual shell (median count of MANO edges crossing it over contact frames <= --max-cross (60)). Frames: --per-clip (10), ~30 %
 approach, the rest contact frames spread over the hold and the lift.
 
 Split by object (--val: comma-separated names, or the look-alike groups of trellis_catalog.py whose name is in
@@ -61,6 +62,8 @@ def _winit(mano_dir, cfg):
         _W["hs"] = M.HandSurface(np.asarray(mref.faces))
     except ImportError:
         pass
+    f = np.asarray(mref.faces)
+    _W["edges"] = np.unique(np.sort(np.concatenate([f[:, [0, 1]], f[:, [1, 2]], f[:, [2, 0]]]), 1), axis=0)
     _W.update(conv=conv, mano=mref, cfg=cfg, GM=GM)
 
 
@@ -80,6 +83,21 @@ def audit(Vh, Ro, to, V0, F0):
     return min_sd, pen
 
 
+def crossings(Vh, Ro, to, intersector, frames):
+    """Per frame: MANO edges that cross the visual surface (a hand passing through a thin shell, which signed distance
+    on an open mesh misses). Touching contact gives a few; the fused grasps of the truncated banana hulls gave ~100."""
+    E = _W["edges"]
+    out = []
+    for f in frames:
+        P = (Vh[f] - to[f]) @ Ro[f]
+        a, b = P[E[:, 0]], P[E[:, 1]]
+        d = b - a
+        L = np.linalg.norm(d, axis=1)
+        loc, ri, _ = intersector.intersects_location(a, d / np.maximum(L, 1e-12)[:, None], multiple_hits=False)
+        out.append(int((np.linalg.norm(loc - a[ri], axis=1) < L[ri]).sum()))
+    return np.array(out)
+
+
 def work(job):
     name, split, npz, prep, out = job
     cfg, conv, GM = _W["cfg"], _W["conv"], _W["GM"]
@@ -87,6 +105,9 @@ def work(job):
     try:
         d = np.load(npz, allow_pickle=False)
         V0, F0 = visual_mesh(Path(prep) / name / "visual.glb")
+        import trimesh
+        tm = trimesh.Trimesh(V0, F0, process=False)
+        isect = tm.ray  # embree when embreex is installed
         ok = np.nonzero(d["filter_ok"] & d["mp_ok"] & d["sim_success"])[0]
         ln = [str(x) for x in d["link_names"]]
         li = [ln.index(n) for n in GM.LINKS]
@@ -111,13 +132,16 @@ def work(job):
             hand_low = (Vh[:, :, 2].min(1) - ob[0]) * 1000.0
             contact = np.nonzero((min_sd <= cfg["gap_mm"]) & (pen <= cfg["pen_mm"]))[0]
             approach = np.nonzero((min_sd > cfg["gap_mm"]) & (min_sd <= cfg["approach_mm"]) & (pen <= cfg["pen_mm"]))[0]
+            cr = crossings(Vh, Ro, to, isect, contact[::3]) if len(contact) else np.zeros(1, int)
             why = ("pen" if pen.max() > cfg["pen_max_mm"] else "table" if hand_low.min() < -5.0 else
-                   "nocontact" if len(contact) < 3 else "")
+                   "nocontact" if len(contact) < 3 else
+                   "fused" if np.median(cr) > cfg["max_cross"] else "")
             clip = f"gk_{name}_k{int(k):03d}"
             stats.append({"clip": clip, "uid": name, "split": split, "grasp": int(k), "T": len(fr),
                           "pen_max": float(pen.max()), "pen_med": float(np.median(pen)), "hand_low_min": float(hand_low.min()),
                           "lift_max": float(lift.max()), "n_contact": int(len(contact)), "n_approach": int(len(approach)),
                           "force_med": float(np.median(hand_f[contact])) if len(contact) else 0.0,
+                          "cross_med": float(np.median(cr)), "cross_max": int(cr.max()),
                           "why": why, "keep": why == "", "t": time.time() - t0})
             if why:
                 continue
@@ -158,6 +182,8 @@ def main():
     ap.add_argument("--pen-mm", type=float, default=3.0)
     ap.add_argument("--approach-mm", type=float, default=60.0)
     ap.add_argument("--pen-max-mm", type=float, default=8.0)
+    ap.add_argument("--max-cross", type=float, default=60, help="reject a clip whose median contact-frame count of MANO "
+                    "edges crossing the visual surface is above this")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--workers", type=int, default=8)
     ap.add_argument("--objects", default="")
@@ -173,7 +199,8 @@ def main():
     if a.objects:
         names = [n for n in names if n in set(a.objects.split(","))]
     jobs = [(n, "val" if n in val else "train", str(Path(a.trial) / f"{n}.npz"), a.prep, str(out)) for n in names]
-    cfg = {k: getattr(a, k) for k in ("stride", "per_clip", "gap_mm", "pen_mm", "approach_mm", "pen_max_mm", "seed")}
+    cfg = {k: getattr(a, k) for k in ("stride", "per_clip", "gap_mm", "pen_mm", "approach_mm", "pen_max_mm", "seed",
+                                      "max_cross")}
     rows, stats = [], []
     t0 = time.time()
     with get_context("spawn").Pool(min(a.workers, len(jobs)), initializer=_winit, initargs=(a.mano, cfg)) as P:

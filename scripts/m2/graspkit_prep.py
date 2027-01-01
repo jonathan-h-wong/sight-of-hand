@@ -100,13 +100,28 @@ def prep_one(glb, size_m, coacd_threshold, max_faces, max_parts):
     b = simp.bounds
     T2 = trimesh.transformations.translation_matrix([-(b[0, 0] + b[1, 0]) / 2, -(b[0, 1] + b[1, 1]) / 2, -b[0, 2]])
     simp.apply_transform(T2)
-    parts = coacd.run_coacd(coacd.Mesh(simp.vertices, simp.faces), threshold=coacd_threshold, decimate=True)
+    # max_convex_hull: CoACD merges hulls down to the budget (dropping the smallest ones instead lost whole pieces:
+    # a third of the banana bunch, the drill's battery, most of the bowl)
+    parts = coacd.run_coacd(coacd.Mesh(simp.vertices, simp.faces), threshold=coacd_threshold, decimate=True,
+                            max_convex_hull=max_parts)
     parts = [trimesh.Trimesh(v, f) for v, f in parts]
     parts = [p for p in parts if abs(p.volume) > 1e-10]
-    parts = sorted(parts, key=lambda p: abs(p.volume), reverse=True)[:max_parts]
     T = T2 @ T1 @ T0 @ Y_UP_TO_Z_UP
     mesh.apply_transform(T2 @ T1)
     return parts, T, pose, prob, simp.extents, mesh, kept
+
+
+def coverage(visual, parts, n=20000, seed=0):
+    """Distance (m) from visual-surface samples to the union of the convex parts (0 inside one)."""
+    import igl
+    P = visual.sample(n, seed=seed) if "seed" in visual.sample.__code__.co_varnames else visual.sample(n)
+    d = np.full(len(P), np.inf)
+    for g in parts:
+        h = g.convex_hull
+        dd = np.sqrt(igl.point_mesh_squared_distance(P, np.asarray(h.vertices), np.asarray(h.faces))[0])
+        dd[h.contains(P)] = 0.0
+        d = np.minimum(d, dd)
+    return d
 
 
 def main():
@@ -115,7 +130,9 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--coacd-threshold", type=float, default=0.04)
     ap.add_argument("--max-faces", type=int, default=20000)
-    ap.add_argument("--max-parts", type=int, default=48)
+    ap.add_argument("--max-parts", type=int, default=64)
+    ap.add_argument("--max-miss", type=float, default=0.01, help="reject an object if more than this fraction of its "
+                    "visual surface is > 5 mm outside the collision parts")
     ap.add_argument("--workers", type=int, default=os.cpu_count())
     a = ap.parse_args()
     jobs = [(a, name, size_m) for name, _g, _p, size_m in PILOT
@@ -133,12 +150,19 @@ def run_one(job):
     os.makedirs(d, exist_ok=True)
     parts, T, pose, prob, ext, visual, kept = prep_one(os.path.join(a.glb_dir, f"{name}.glb"), size_m,
                                                        a.coacd_threshold, a.max_faces, a.max_parts)
+    cov = coverage(visual, parts)
+    miss5, miss_max = float((cov > 0.005).mean()), float(cov.max())
+    if miss5 > a.max_miss:
+        json.dump({"name": name, "rejected": "collision coverage", "miss5": miss5, "miss_max_m": miss_max},
+                  open(os.path.join(d, "rejected.json"), "w"))
+        return f"{name:16s} REJECTED collision misses {100 * miss5:.1f}% of the surface by > 5 mm (max {1e3 * miss_max:.0f} mm)"
     trimesh.Scene({f"part_{i}": p for i, p in enumerate(parts)}).export(os.path.join(d, "collision.glb"))
     visual.export(os.path.join(d, "visual.glb"))  # textured main object, already in the resting pose
     meta = dict(name=name, size_m=size_m, mass_kg=MASS.get(name, 0.2), transform=T.tolist(), pose=pose,
-                pose_prob=prob, extents_m=ext.round(4).tolist(), n_parts=len(parts), kept_area_frac=kept)
+                pose_prob=prob, extents_m=ext.round(4).tolist(), n_parts=len(parts), kept_area_frac=kept,
+                coll_miss5_frac=miss5, coll_miss_max_m=miss_max)
     json.dump(meta, open(os.path.join(d, "meta.json"), "w"), indent=1)
-    return f"{name:16s} {pose:7s} p={prob:.2f} ext={np.round(ext, 3)} parts={len(parts)} kept={kept:.3f}"
+    return f"{name:16s} {pose:7s} p={prob:.2f} ext={np.round(ext, 3)} parts={len(parts)} kept={kept:.3f} miss5={100 * miss5:.1f}%"
 
 
 if __name__ == "__main__":
