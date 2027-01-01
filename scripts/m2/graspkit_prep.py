@@ -1,0 +1,145 @@
+"""Prepare generated (TRELLIS) GLBs for GraspKit: real size, resting pose on a table, CoACD collision parts.
+
+TRELLIS GLBs are Y-up and fit a unit cube. For each object this writes <out>/<name>/:
+  collision.glb   convex parts (CoACD), metres, Z-up, resting on z=0, centred in xy
+  visual.glb      the textured mesh in the same frame (main object only)
+  meta.json       size_m, mass_kg, the 4x4 transform from the raw GLB to that pose, pose choice, part count
+
+Only the main object is kept: the largest connected piece and pieces touching it. Runs on CPU.
+
+  python scripts/m2/graspkit_prep.py --glb-dir glb/ --out prep/
+"""
+
+import argparse
+import json
+import multiprocessing
+import os
+
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+
+import coacd
+import numpy as np
+import scipy.spatial
+import trimesh
+from shapely.geometry import Point, Polygon
+
+from trellis_catalog import PILOT
+
+# Rough real masses (kg) for the pilot objects; default 0.2 kg.
+MASS = {
+    "mug_white": 0.30, "mug_blue": 0.30, "can_soup": 0.35, "can_soda": 0.37, "box_cereal": 0.45,
+    "box_cracker": 0.25, "bottle_soap": 0.50, "bottle_spray": 0.60, "bottle_ketchup": 0.45, "banana": 0.12,
+    "apple": 0.15, "bowl_plastic": 0.15, "jar_jam": 0.40, "remote": 0.15, "drill": 1.30, "toothpaste": 0.12,
+    "water_bottle": 0.50, "coffee_tin": 0.40, "sponge": 0.02, "pitcher": 0.40,
+}
+Y_UP_TO_Z_UP = trimesh.transformations.rotation_matrix(np.pi / 2, [1, 0, 0])
+
+
+def upright_is_stable(mesh, tol=0.004, margin=0.1):
+    """The generated (upright) pose is kept if the centre of mass lies over the base footprint, with a margin."""
+    hull = mesh.convex_hull
+    v = hull.vertices
+    base = v[v[:, 2] < v[:, 2].min() + tol * mesh.extents.max()][:, :2]
+    if len(base) < 3:
+        return False
+    try:
+        poly = Polygon(base[scipy.spatial.ConvexHull(base).vertices])
+    except Exception:
+        return False
+    com = mesh.center_mass if mesh.is_volume else hull.center_mass
+    r = np.sqrt(poly.area / np.pi)
+    return poly.buffer(-margin * r).contains(Point(com[:2]))
+
+
+def rest_transform(mesh):
+    """Keep the generated upright pose when it is statically stable, else the most probable resting pose."""
+    if upright_is_stable(mesh):
+        return np.eye(4), "upright", 1.0
+    poses, probs = trimesh.poses.compute_stable_poses(mesh, n_samples=1)
+    i = int(np.argmax(probs))
+    return poses[i], "stable", float(probs[i])
+
+
+def main_object(mesh, gap=0.02, min_frac=0.002):
+    """Keep the largest connected piece plus pieces whose box touches it (handles, caps, labels); drop separate
+    objects that came from multi-object input images (the soap's brush, the drill's spare batteries).
+    Connectivity is computed on an untextured copy with seam vertices merged; the textured mesh is masked by face."""
+    g = trimesh.Trimesh(mesh.vertices.copy(), mesh.faces.copy(), process=False)
+    g.merge_vertices(merge_tex=True, merge_norm=True)
+    lab = trimesh.graph.connected_component_labels(g.face_adjacency, node_count=len(g.faces))
+    n = lab.max() + 1
+    if n <= 1:
+        return mesh, 1.0
+    area = np.bincount(lab, weights=g.area_faces, minlength=n)
+    tri = g.triangles.reshape(-1, 9)
+    lo = np.full((n, 3), np.inf); hi = np.full((n, 3), -np.inf)
+    for k in range(3):
+        np.minimum.at(lo, lab, tri[:, 3 * k:3 * k + 3]); np.maximum.at(hi, lab, tri[:, 3 * k:3 * k + 3])
+    m = int(np.argmax(area))
+    ok = (area >= min_frac * area.sum()) & np.all(lo <= hi[m] + gap, 1) & np.all(hi >= lo[m] - gap, 1)
+    keep_faces = ok[lab]
+    if keep_faces.all():
+        return mesh, 1.0
+    out = mesh.copy()
+    out.update_faces(keep_faces)
+    out.remove_unreferenced_vertices()
+    return out, float(area[ok].sum() / area.sum())
+
+
+def prep_one(glb, size_m, coacd_threshold, max_faces, max_parts):
+    mesh = trimesh.load(glb, force="mesh")
+    mesh, kept = main_object(mesh)
+    mesh.apply_transform(Y_UP_TO_Z_UP)
+    c = mesh.bounds.mean(0)
+    s = size_m / float(mesh.extents.max())
+    T0 = np.diag([s, s, s, 1.0]) @ trimesh.transformations.translation_matrix(-c)
+    mesh.apply_transform(T0)
+    simp = mesh.simplify_quadric_decimation(face_count=max_faces) if len(mesh.faces) > max_faces else mesh
+    T1, pose, prob = rest_transform(simp)
+    simp.apply_transform(T1)
+    b = simp.bounds
+    T2 = trimesh.transformations.translation_matrix([-(b[0, 0] + b[1, 0]) / 2, -(b[0, 1] + b[1, 1]) / 2, -b[0, 2]])
+    simp.apply_transform(T2)
+    parts = coacd.run_coacd(coacd.Mesh(simp.vertices, simp.faces), threshold=coacd_threshold, decimate=True)
+    parts = [trimesh.Trimesh(v, f) for v, f in parts]
+    parts = [p for p in parts if abs(p.volume) > 1e-10]
+    parts = sorted(parts, key=lambda p: abs(p.volume), reverse=True)[:max_parts]
+    T = T2 @ T1 @ T0 @ Y_UP_TO_Z_UP
+    mesh.apply_transform(T2 @ T1)
+    return parts, T, pose, prob, simp.extents, mesh, kept
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--glb-dir", required=True)
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--coacd-threshold", type=float, default=0.04)
+    ap.add_argument("--max-faces", type=int, default=20000)
+    ap.add_argument("--max-parts", type=int, default=48)
+    ap.add_argument("--workers", type=int, default=os.cpu_count())
+    a = ap.parse_args()
+    jobs = [(a, name, size_m) for name, _g, _p, size_m in PILOT
+            if os.path.exists(os.path.join(a.glb_dir, f"{name}.glb"))
+            and not os.path.exists(os.path.join(a.out, name, "meta.json"))]
+    with multiprocessing.Pool(a.workers) as pool:
+        for line in pool.imap_unordered(run_one, jobs):
+            print(line, flush=True)
+
+
+def run_one(job):
+    a, name, size_m = job
+    coacd.set_log_level("error")
+    d = os.path.join(a.out, name)
+    os.makedirs(d, exist_ok=True)
+    parts, T, pose, prob, ext, visual, kept = prep_one(os.path.join(a.glb_dir, f"{name}.glb"), size_m,
+                                                       a.coacd_threshold, a.max_faces, a.max_parts)
+    trimesh.Scene({f"part_{i}": p for i, p in enumerate(parts)}).export(os.path.join(d, "collision.glb"))
+    visual.export(os.path.join(d, "visual.glb"))  # textured main object, already in the resting pose
+    meta = dict(name=name, size_m=size_m, mass_kg=MASS.get(name, 0.2), transform=T.tolist(), pose=pose,
+                pose_prob=prob, extents_m=ext.round(4).tolist(), n_parts=len(parts), kept_area_frac=kept)
+    json.dump(meta, open(os.path.join(d, "meta.json"), "w"), indent=1)
+    return f"{name:16s} {pose:7s} p={prob:.2f} ext={np.round(ext, 3)} parts={len(parts)} kept={kept:.3f}"
+
+
+if __name__ == "__main__":
+    main()
