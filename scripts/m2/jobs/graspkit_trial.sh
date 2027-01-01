@@ -27,6 +27,7 @@ python3 -c "import sapien; sapien.render.RenderSystem(); print('sapien render ok
 echo "RENDER=$RENDER"
 nvidia-smi --query-gpu=name,memory.total --format=csv
 P=${PREP:-s3://xray-hands/work/m2/graspkit_trial/prep}; D=${DST:-s3://xray-hands/work/m2/graspkit_trial/out}
+for i in $(seq 240); do aws s3 ls $P/READY > /dev/null && break; sleep 30; done  # prep may still be uploading
 aws s3 sync --quiet $P $W/prep
 cd $W/graspkit
 python3 /root/code/scripts/m2/graspkit_trial.py --prep $W/prep --out $OUT --samples ${SAMPLES:-64} \
