@@ -18,6 +18,8 @@ git -C $W/graspkit checkout -q 0cdfce2fde4da4b6c5676e539834adf83c8c2716
 python3 -m pip install -q -e "$W/graspkit[maniskill]" robokit==1.0.0rc1 warp-lang==1.18.0 pytorch_kinematics==0.7.6 \
   mujoco==3.16.0 sapien==3.0.3 mani-skill==3.0.0b22 trimesh boto3 coacd shapely fast_simplification libigl embreex \
   rtree pandas pyarrow scipy
+# warp-lang 1.18 needs a CUDA 13 host driver (pods pick hosts via CUDA_VERSIONS); stop here instead of after prep
+python3 -c "import warp as wp; wp.init(); assert wp.is_cuda_available(), \"warp sees no CUDA device\""
 if [ ! -f /usr/share/vulkan/icd.d/nvidia_icd.json ] && [ ! -f /etc/vulkan/icd.d/nvidia_icd.json ]; then
   mkdir -p /usr/share/vulkan/icd.d
   echo '{"file_format_version":"1.0.0","ICD":{"library_path":"libGLX_nvidia.so.0","api_version":"1.3.0"}}' \

@@ -50,7 +50,7 @@ while true; do
   TR=1; for s in 0 1 2 3; do done_ m2_trellis_v1_s$s || TR=""; done
   if [ -n "$TR" ]; then
     for i in $(seq 0 $((GSHARDS - 1))); do
-      MIN_VCPU=${GK_VCPU:-16} MIN_MEM=${GK_MEM:-60} LIGHT=1 submit m2gk_grasps_$i scripts/m2/jobs/graspkit_grasps.sh "$RENDER|NVIDIA GeForce RTX 5090|NVIDIA GeForce RTX 4090|NVIDIA RTX A5000" 36000 150 \
+      CUDA_VERSIONS=${GK_CUDA:-13.0,13.1,13.2} MIN_VCPU=${GK_VCPU:-16} MIN_MEM=${GK_MEM:-60} LIGHT=1 submit m2gk_grasps_$i scripts/m2/jobs/graspkit_grasps.sh "$RENDER|NVIDIA GeForce RTX 5090|NVIDIA GeForce RTX 4090|NVIDIA RTX A5000" 36000 150 \
         TRELLIS=$T DST=$G SHARD=$i NSHARDS=$GSHARDS NVIDIA_DRIVER_CAPABILITIES=all
     done
   fi

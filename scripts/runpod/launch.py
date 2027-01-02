@@ -61,6 +61,7 @@ def main():
     ap.add_argument("--min-mem", type=int, default=60)
     ap.add_argument("--env", action="append", default=[], help="KEY=VALUE, repeatable")
     ap.add_argument("--pod-id")
+    ap.add_argument("--cuda", default="", help="comma list of allowed host CUDA driver versions, e.g. 13.0,13.1")
     a = ap.parse_args()
     extra = dict(e.split("=", 1) for e in a.env)
 
@@ -89,6 +90,8 @@ def main():
                "dockerArgs": start_cmd(a.bootstrap, "apt-get -qq update >/dev/null && apt-get -qq install -y "
                                                     "python3-pip curl git >/dev/null && "),
                "env": pod_env(extra)}
+        if a.cuda:
+            inp["allowedCudaVersions"] = a.cuda.split(",")
         d = gql("mutation($i: PodFindAndDeployOnDemandInput) { podFindAndDeployOnDemand(input: $i) "
                 "{ id costPerHr machineId machine { gpuDisplayName } } }", {"i": inp})
         print(json.dumps(d, indent=1))
