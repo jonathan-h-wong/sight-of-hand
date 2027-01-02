@@ -24,7 +24,11 @@ if [ ! -f /usr/share/vulkan/icd.d/nvidia_icd.json ] && [ ! -f /etc/vulkan/icd.d/
     > /usr/share/vulkan/icd.d/nvidia_icd.json
 fi
 RENDER=1; python3 -c "import sapien; sapien.render.RenderSystem(); print('sapien render ok')" || RENDER=0
-echo "RENDER=$RENDER vCPU $(nproc)"
+# nproc shows the host's CPUs; the pod's share is the cgroup quota (128 prep processes aborted in thread creation)
+Q=$(awk '{if ($1 == "max") print 0; else print int($1 / $2)}' /sys/fs/cgroup/cpu.max 2>/dev/null || echo 0)
+NP=$(( Q > 0 ? Q : $(nproc) )); NP=$(( NP > 32 ? 32 : NP ))
+export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 NUMBA_NUM_THREADS=1
+echo "RENDER=$RENDER vCPU $(nproc) quota $Q -> $NP workers"
 git clone -q --depth 1 https://github.com/jonathan-h-wong/sight-of-hand-eval $W/eval
 mkdir -p $W/mano && aws s3 cp --quiet s3://xray-hands/raw/mano/mano_v1_2.zip $W/mano/ && (cd $W/mano && python3 -m zipfile -e mano_v1_2.zip .)
 T=${TRELLIS:-s3://xray-hands/work/m2/trellis_v1}; D=${DST:-s3://xray-hands/work/m2/gk_v1}; SH=${SHARD:-0}; NS=${NSHARDS:-1}
@@ -42,7 +46,10 @@ while read n; do echo "$T/glb/$n.glb"; done < $W/names.txt | xargs -P 16 -I{} aw
 aws s3 sync --quiet $D/prep $W/prep || true  # resume
 # 1. prep: one process per object, time-limited
 CAT=$(ls $W/objects_*.parquet | paste -sd,)
-xargs -P $(nproc) -I{} timeout ${PREP_TIMEOUT:-1500} python3 $C/scripts/m2/graspkit_prep.py --glb-dir $W/glb --out $W/prep \
+mkdir -p $W/preplog; export W PREP_TIMEOUT=${PREP_TIMEOUT:-1500}
+echo "prep smoke:"; timeout 900 python3 $C/scripts/m2/graspkit_prep.py --glb-dir $W/glb --out $W/prep --catalog $CAT \
+  --only $(head -1 $W/names.txt) --workers 1 2>&1 | tail -20 || true
+xargs -P $NP -I{} sh -c 'timeout $PREP_TIMEOUT python3 "$@" > $W/preplog/{}.log 2>&1 || { echo "prep {} failed:"; tail -5 $W/preplog/{}.log; }' _ $C/scripts/m2/graspkit_prep.py --glb-dir $W/glb --out $W/prep \
   --catalog $CAT --only {} --workers 1 < $W/names.txt || true
 echo "prepped $(ls $W/prep/*/meta.json | wc -l), rejected $(ls $W/prep/*/rejected.json 2>/dev/null | wc -l)"
 aws s3 sync --quiet $W/prep $D/prep
@@ -62,6 +69,6 @@ mkdir -p $W/all && cp $W/trial/chunk_*/squeeze_0.5/mass_real/*.npz $W/all/
 # 3. clips
 cd $C/scripts/m2
 PYTHONPATH=$W/eval:$W/graspkit python3 graspkit_clips.py --trial $W/all --prep $W/prep --out $W/clips --mano $W/mano/mano_v1_2/models \
-  --workers $(( $(nproc) > 32 ? 32 : $(nproc) )) --val-groups ${VAL_GROUPS:-candle,padlock,stapler,tape_measure,teapot,computer_mouse,yogurt_cup,marker}
+  --workers $NP --val-groups ${VAL_GROUPS:-candle,padlock,stapler,tape_measure,teapot,computer_mouse,yogurt_cup,marker}
 aws s3 sync --quiet $W/clips $D/clips_$SH
 cp -r $W/clips/summary.json $OUT/ 2>/dev/null || true
