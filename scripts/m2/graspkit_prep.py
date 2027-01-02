@@ -55,9 +55,34 @@ def rest_transform(mesh):
     """Keep the generated upright pose when it is statically stable, else the most probable resting pose."""
     if upright_is_stable(mesh):
         return np.eye(4), "upright", 1.0
-    poses, probs = trimesh.poses.compute_stable_poses(mesh, n_samples=1)
-    i = int(np.argmax(probs))
-    return poses[i], "stable", float(probs[i])
+    return stable_facet_pose(mesh)
+
+
+def stable_facet_pose(mesh):
+    """Rest on the largest convex-hull facet that holds the centre of mass (trimesh's compute_stable_poses hung
+    for > 25 min on some boxes). Returns (T, "stable", facet area / hull area)."""
+    from shapely.geometry import Point, Polygon
+    hull = mesh.convex_hull
+    com = mesh.center_mass if mesh.is_volume else mesh.centroid
+    groups = [list(f) for f in hull.facets] + [[i] for i in set(range(len(hull.faces))) - set(np.concatenate(
+        hull.facets).tolist() if len(hull.facets) else [])]
+    best = None
+    for g in groups:
+        n = hull.face_normals[g[0]]
+        area = float(hull.area_faces[g].sum())
+        if best is not None and area <= best[1]:
+            continue
+        u = np.cross(n, [1.0, 0, 0] if abs(n[0]) < 0.9 else [0, 1.0, 0]); u /= np.linalg.norm(u)
+        v = np.cross(n, u)
+        pts = hull.vertices[np.unique(hull.faces[g])]
+        poly = Polygon(np.c_[pts @ u, pts @ v]).convex_hull
+        if poly.buffer(-1e-4).contains(Point(com @ u, com @ v)):
+            best = (n, area)
+    if best is None:  # no facet holds the COM (should not happen): largest facet
+        g = max(groups, key=lambda g: hull.area_faces[g].sum())
+        best = (hull.face_normals[g[0]], float(hull.area_faces[g].sum()))
+    R = trimesh.geometry.align_vectors(best[0], [0, 0, -1.0])
+    return R, "stable", best[1] / float(hull.area)
 
 
 def main_object(mesh, gap=0.01, min_frac=0.002):
@@ -106,7 +131,7 @@ def main_object(mesh, gap=0.01, min_frac=0.002):
     return out, float(area[ok].sum() / area.sum())
 
 
-def prep_one(glb, size_m, coacd_threshold, max_faces, max_parts):
+def prep_one(glb, size_m, coacd_threshold, max_faces, max_parts, hull_tol=0.003):
     mesh = trimesh.load(glb, force="mesh")
     mesh, kept = main_object(mesh)
     mesh.apply_transform(Y_UP_TO_Z_UP)
@@ -122,8 +147,17 @@ def prep_one(glb, size_m, coacd_threshold, max_faces, max_parts):
     simp.apply_transform(T2)
     # max_convex_hull: CoACD merges hulls down to the budget (dropping the smallest ones instead lost whole pieces:
     # a third of the banana bunch, the drill's battery, most of the bowl)
-    parts = coacd.run_coacd(coacd.Mesh(simp.vertices, simp.faces), threshold=coacd_threshold, decimate=True,
-                            max_convex_hull=max_parts)
+    # near-convex objects (boxes, cans, most bottles): the convex hull itself, when its surface hugs the visual
+    # surface (99% of hull samples within hull_tol). CoACD took > 25 min on some boxes.
+    hull = simp.convex_hull
+    import igl
+    Q = hull.sample(5000)
+    dq = np.sqrt(igl.point_mesh_squared_distance(Q, np.asarray(simp.vertices), np.asarray(simp.faces))[0])
+    if np.quantile(dq, 0.99) <= hull_tol:
+        parts = [(np.asarray(hull.vertices), np.asarray(hull.faces))]
+    else:
+        parts = coacd.run_coacd(coacd.Mesh(simp.vertices, simp.faces), threshold=coacd_threshold, decimate=True,
+                                max_convex_hull=max_parts)
     parts = [trimesh.Trimesh(v, f) for v, f in parts]
     parts = [p for p in parts if abs(p.volume) > 1e-10]
     T = T2 @ T1 @ T0 @ Y_UP_TO_Z_UP
