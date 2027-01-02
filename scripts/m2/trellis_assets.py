@@ -85,14 +85,26 @@ def keep_main(img, min_part):
 
 
 def mesh_parts(glb_path, min_part):
-    """Connected pieces of the exported mesh holding >= min_part of the largest piece's surface area."""
+    """Connected pieces of the exported mesh holding >= min_part of the largest piece's surface area.
+
+    Vertices are merged by position first (the GLB splits them along UV seams), and pieces are counted from face
+    adjacency: trimesh's split() on the raw GLB built one mesh per UV chart and got pods OOM-killed.
+    """
     import numpy as np
+    import scipy.sparse as sp
+    import scipy.sparse.csgraph  # noqa: F401
     import trimesh
-    m = trimesh.load(glb_path, force="mesh")
-    parts = m.split(only_watertight=False)
-    if len(parts) <= 1:
-        return 1
-    areas = np.array([p.area for p in parts])
+    m = trimesh.load(glb_path, force="mesh", process=False)
+    v, f = np.asarray(m.vertices), np.asarray(m.faces)
+    _, inv = np.unique(np.round(v / 1e-6).astype(np.int64), axis=0, return_inverse=True)
+    f = inv.reshape(-1)[f]
+    nv = int(f.max()) + 1
+    e = np.concatenate([f[:, [0, 1]], f[:, [1, 2]]])
+    g = sp.coo_matrix((np.ones(len(e)), (e[:, 0], e[:, 1])), shape=(nv, nv))
+    _, lab = sp.csgraph.connected_components(g, directed=False)
+    area = np.linalg.norm(np.cross(v[m.faces[:, 1]] - v[m.faces[:, 0]], v[m.faces[:, 2]] - v[m.faces[:, 0]]), axis=1)
+    areas = np.bincount(lab[f[:, 0]], weights=area)
+    areas = areas[areas > 0]
     return int((areas >= min_part * areas.max()).sum())
 
 
