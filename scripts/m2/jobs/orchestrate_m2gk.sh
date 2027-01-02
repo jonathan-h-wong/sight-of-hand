@@ -16,7 +16,7 @@ cd "$(dirname "$0")/../../.."
 W=s3://xray-hands/work/b0/jobs; T=s3://xray-hands/work/m2/trellis_v1; G=s3://xray-hands/work/m2/gk_v1
 D=s3://xray-hands/train/m2_scene_gk1; BX=s3://xray-hands/work/m2/boxes_gk1; PREP=s3://xray-hands/work/m2/prep_gk1
 E=s3://xray-hands/work/m2/eval_dexycb_v2; EH=$D/encoded_box_hand_p15; EO=$D/encoded_box_obj_p15
-GSHARDS=${GSHARDS:-2}; NB=${NB:-6}; ESHARDS=${ESHARDS:-4}; M=${M:-/tmp/m2orch}; mkdir -p $M
+GSHARDS=${GSHARDS:-4}; NB=${NB:-6}; ESHARDS=${ESHARDS:-4}; M=${M:-/tmp/m2orch}; mkdir -p $M
 JIT=$W/m2ig2_prompted/out/jitter.json
 state() { aws s3 cp --quiet $W/$1/status/STATE - 2>/dev/null; }
 done_() { [ "$(state $1)" = DONE ]; }
