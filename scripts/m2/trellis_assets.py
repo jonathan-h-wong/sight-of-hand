@@ -110,6 +110,8 @@ def main():
     ap.add_argument("--done", help="file of object names to skip (resume)")
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--remesh", type=int, default=0, help="o_voxel remesh in to_glb (1: TRELLIS' default; its "
+                    "cumesh remesher took > 120 GB host memory on some objects and got pods killed)")
     ap.add_argument("--max-faces", type=int, default=1000000, help="mesh cap before rendering / GLB post-processing "
                     "(TRELLIS' own example uses 16M; the CPU remesh of such meshes got pods OOM-killed)")
     ap.add_argument("--out", required=True)
@@ -215,7 +217,7 @@ def main():
                 glb = o_voxel.postprocess.to_glb(
                     vertices=mesh.vertices, faces=mesh.faces, attr_volume=mesh.attrs, coords=mesh.coords,
                     attr_layout=mesh.layout, voxel_size=mesh.voxel_size, aabb=[[-0.5, -0.5, -0.5], [0.5, 0.5, 0.5]],
-                    decimation_target=200000, texture_size=2048, remesh=True, remesh_band=1, remesh_project=0,
+                    decimation_target=200000, texture_size=2048, remesh=bool(a.remesh), remesh_band=1, remesh_project=0,
                     verbose=False)
                 glb.export(out / "glb" / f"{r.name}.glb", extension_webp=False)
                 n = mesh_parts(out / "glb" / f"{r.name}.glb", a.min_part)
