@@ -37,6 +37,7 @@ git clone -q -b renderutils https://github.com/JeffreyXiang/nvdiffrec.git /tmp/e
 git clone -q --recursive https://github.com/JeffreyXiang/CuMesh.git /tmp/ext/CuMesh && python3 -m pip install -q /tmp/ext/CuMesh --no-build-isolation
 git clone -q --recursive https://github.com/JeffreyXiang/FlexGEMM.git /tmp/ext/FlexGEMM && python3 -m pip install -q /tmp/ext/FlexGEMM --no-build-isolation
 cp -r $W/TRELLIS.2/o-voxel /tmp/ext/o-voxel && python3 -m pip install -q /tmp/ext/o-voxel --no-build-isolation
+pip install -q psutil
 python3 -c 'import nvdiffrast.torch, o_voxel; print("extensions ok")'
 python3 -c "import sys; sys.path.insert(0, '$W/TRELLIS.2'); from trellis2.pipelines import Trellis2ImageTo3DPipeline as P; P.from_pretrained('$W/tr2_4b'); print('pipeline loads')"
 nvidia-smi --query-gpu=name,memory.total --format=csv

@@ -22,6 +22,7 @@ cube; real size = size_m in the parquet), <out>/views/<name>.jpg (four PBR-lit v
 """
 import argparse
 import os
+import gc
 import sys
 import time
 import zlib
@@ -95,6 +96,36 @@ def mesh_parts(glb_path, min_part):
     return int((areas >= min_part * areas.max()).sum())
 
 
+def export_guarded(src, dst, remesh, max_gb, timeout):
+    """run trellis_export.py in a child; kill it above max_gb resident memory or after timeout. Returns "" if ok."""
+    import subprocess
+    import psutil
+    p = subprocess.Popen([sys.executable, str(Path(__file__).with_name("trellis_export.py")), str(src), str(dst),
+                          str(int(remesh))], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    proc, t0, peak, lines = psutil.Process(p.pid), time.time(), 0.0, []
+    import threading
+    th = threading.Thread(target=lambda: lines.extend(p.stdout), daemon=True)
+    th.start()
+    why = ""
+    while p.poll() is None:
+        try:
+            peak = max(peak, proc.memory_info().rss / 2 ** 30)
+        except psutil.Error:
+            pass
+        if peak > max_gb or time.time() - t0 > timeout:
+            why = f"export killed: {peak:.0f} GB, {time.time() - t0:.0f}s"
+            p.kill()
+        time.sleep(0.5)
+    th.join(5)
+    steps = [x.strip() for x in lines if x.strip() and "%|" not in x][-3:]
+    if not why and (p.returncode or not Path(dst).exists()):
+        why = f"export exited {p.returncode}"
+    if why:
+        why += " after: " + " | ".join(steps)[-200:]
+    print(f"  export peak {peak:.1f} GB {time.time() - t0:.0f}s {why}", flush=True)
+    return why
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--catalog", help="trellis_catalog.py CSV (default: the 20-object pilot list)")
@@ -112,6 +143,8 @@ def main():
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--remesh", type=int, default=0, help="o_voxel remesh in to_glb (1: TRELLIS' default; its "
                     "cumesh remesher took > 120 GB host memory on some objects and got pods killed)")
+    ap.add_argument("--export-gb", type=float, default=60, help="kill a GLB export child above this RSS")
+    ap.add_argument("--export-timeout", type=float, default=900)
     ap.add_argument("--max-faces", type=int, default=1000000, help="mesh cap before rendering / GLB post-processing "
                     "(TRELLIS' own example uses 16M; the CPU remesh of such meshes got pods OOM-killed)")
     ap.add_argument("--out", required=True)
@@ -183,7 +216,6 @@ def main():
             rows.append({"name": nm, "status": "killed", "error": "process killed twice on this object"})
             seen.add(nm)
             pd.DataFrame(rows).to_parquet(pq)
-    import gc
     for r in cat.itertuples():
         if r.name in seen:
             continue
@@ -214,12 +246,16 @@ def main():
                 fr = render_utils.make_pbr_vis_frames(res, resolution=512)
                 Image.fromarray(np.concatenate([fr[j][:512, :512] for j in (0, 2, 4, 6)], 1)).save(
                     out / "views" / f"{r.name}.jpg", quality=88)
-                glb = o_voxel.postprocess.to_glb(
-                    vertices=mesh.vertices, faces=mesh.faces, attr_volume=mesh.attrs, coords=mesh.coords,
-                    attr_layout=mesh.layout, voxel_size=mesh.voxel_size, aabb=[[-0.5, -0.5, -0.5], [0.5, 0.5, 0.5]],
-                    decimation_target=200000, texture_size=2048, remesh=bool(a.remesh), remesh_band=1, remesh_project=0,
-                    verbose=False)
-                glb.export(out / "glb" / f"{r.name}.glb", extension_webp=False)
+                tmp = out / "glb" / f"{r.name}.pt"
+                torch.save({"vertices": mesh.vertices.cpu(), "faces": mesh.faces.cpu(), "attrs": mesh.attrs.cpu(),
+                            "coords": mesh.coords.cpu(), "layout": mesh.layout, "voxel_size": mesh.voxel_size}, tmp)
+                del mesh, res, fr
+                gc.collect()
+                torch.cuda.empty_cache()
+                why = export_guarded(tmp, out / "glb" / f"{r.name}.glb", a.remesh, a.export_gb, a.export_timeout)
+                tmp.unlink(missing_ok=True)
+                if why:
+                    raise RuntimeError(why)
                 n = mesh_parts(out / "glb" / f"{r.name}.glb", a.min_part)
                 row.update({"status": "ok" if n == 1 else "multi_part", "mesh_parts": n, "error": ""})
         except Exception as e:  # noqa: BLE001 - one bad object must not stop the shard
