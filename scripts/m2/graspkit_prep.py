@@ -60,9 +60,10 @@ def rest_transform(mesh):
     return poses[i], "stable", float(probs[i])
 
 
-def main_object(mesh, gap=0.02, min_frac=0.002):
-    """Keep the largest connected piece plus pieces whose box touches it (handles, caps, labels); drop separate
-    objects that came from multi-object input images (the soap's brush, the drill's spare batteries).
+def main_object(mesh, gap=0.01, min_frac=0.002):
+    """Keep the largest connected piece plus pieces within `gap` (unit-cube scale) of its surface, grown transitively
+    (handles, caps, labels); drop separate objects that came from multi-object input images (the soap's brush, the
+    drill's spare battery: a box-overlap rule kept that one, and it rode along welded to the drill).
     Connectivity is computed on an untextured copy with seam vertices merged; the textured mesh is masked by face."""
     g = trimesh.Trimesh(mesh.vertices.copy(), mesh.faces.copy(), process=False)
     g.merge_vertices(merge_tex=True, merge_norm=True)
@@ -76,7 +77,26 @@ def main_object(mesh, gap=0.02, min_frac=0.002):
     for k in range(3):
         np.minimum.at(lo, lab, tri[:, 3 * k:3 * k + 3]); np.maximum.at(hi, lab, tri[:, 3 * k:3 * k + 3])
     m = int(np.argmax(area))
-    ok = (area >= min_frac * area.sum()) & np.all(lo <= hi[m] + gap, 1) & np.all(hi >= lo[m] - gap, 1)
+    rng = np.random.default_rng(0)
+    pts = []
+    for c in range(n):  # surface samples per piece (face centroids, capped)
+        f = np.nonzero(lab == c)[0]
+        f = f if len(f) <= 4000 else rng.choice(f, 4000, replace=False)
+        pts.append(g.triangles_center[f])
+    ok = np.zeros(n, bool)
+    ok[m] = True
+    cand = set(np.nonzero(area >= min_frac * area.sum())[0]) - {m}
+    frontier = [m]
+    while frontier and cand:
+        tree = scipy.spatial.cKDTree(np.concatenate([pts[c] for c in frontier]))
+        frontier = []
+        for c in sorted(cand):
+            box_near = np.all(lo[c] <= hi[ok].max(0) + gap) and np.all(hi[c] >= lo[ok].min(0) - gap)
+            if box_near and tree.query(pts[c], k=1, distance_upper_bound=gap)[0].min() <= gap:
+                frontier.append(c)
+        for c in frontier:
+            ok[c] = True
+            cand.discard(c)
     keep_faces = ok[lab]
     if keep_faces.all():
         return mesh, 1.0
@@ -134,10 +154,23 @@ def main():
     ap.add_argument("--max-miss", type=float, default=0.01, help="reject an object if more than this fraction of its "
                     "visual surface is > 5 mm outside the collision parts")
     ap.add_argument("--workers", type=int, default=os.cpu_count())
+    ap.add_argument("--catalog", default="", help="trellis_assets.py objects parquet(s), comma-separated: objects with "
+                    "status ok and their size_m (default: the pilot list)")
+    ap.add_argument("--only", default="", help="prep just these names (comma-separated)")
     a = ap.parse_args()
-    jobs = [(a, name, size_m) for name, _g, _p, size_m in PILOT
+    if a.catalog:
+        import pandas as pd
+        cat = pd.concat([pd.read_parquet(f) for f in a.catalog.split(",")])
+        cat = cat[cat.status == "ok"] if "status" in cat else cat
+        objs = list(zip(cat["name"], cat["size_m"].astype(float)))
+    else:
+        objs = [(name, size_m) for name, _g, _p, size_m in PILOT]
+    if a.only:
+        objs = [o for o in objs if o[0] in set(a.only.split(","))]
+    jobs = [(a, name, size_m) for name, size_m in objs
             if os.path.exists(os.path.join(a.glb_dir, f"{name}.glb"))
-            and not os.path.exists(os.path.join(a.out, name, "meta.json"))]
+            and not os.path.exists(os.path.join(a.out, name, "meta.json"))
+            and not os.path.exists(os.path.join(a.out, name, "rejected.json"))]
     with multiprocessing.Pool(a.workers) as pool:
         for line in pool.imap_unordered(run_one, jobs):
             print(line, flush=True)
@@ -158,7 +191,10 @@ def run_one(job):
         return f"{name:16s} REJECTED collision misses {100 * miss5:.1f}% of the surface by > 5 mm (max {1e3 * miss_max:.0f} mm)"
     trimesh.Scene({f"part_{i}": p for i, p in enumerate(parts)}).export(os.path.join(d, "collision.glb"))
     visual.export(os.path.join(d, "visual.glb"))  # textured main object, already in the resting pose
-    meta = dict(name=name, size_m=size_m, mass_kg=MASS.get(name, 0.2), transform=T.tolist(), pose=pose,
+    # mass: the pilot's table, else a light-household density (400 kg/m^3) on the collision volume
+    vol = float(sum(abs(p.volume) for p in parts))
+    mass = MASS.get(name, float(np.clip(400.0 * vol, 0.03, 1.5)))
+    meta = dict(name=name, size_m=size_m, mass_kg=round(mass, 3), volume_m3=vol, transform=T.tolist(), pose=pose,
                 pose_prob=prob, extents_m=ext.round(4).tolist(), n_parts=len(parts), kept_area_frac=kept,
                 coll_miss5_frac=miss5, coll_miss_max_m=miss_max)
     json.dump(meta, open(os.path.join(d, "meta.json"), "w"), indent=1)

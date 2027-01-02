@@ -595,7 +595,8 @@ def cycles_spec(sc, env, K, R, t, rng, tmp_prefix, with_hand=True, transparent=F
 def pick_camera(rng, sc, hand_V, ov, K, with_hand=True, tries=40, trunc=False):
     """Camera (R, t) with the pair in frame at DexYCB-like size; None if no try passes.
     trunc: aim off-centre so the hand runs out of the frame (30-90 % of its vertices inside)."""
-    tgt = sc["centre"]
+    ctr = _W["cfg"].get("center", 0.0) if with_hand and not trunc else 0.0
+    tgt = hand_V.mean(0) if ctr else sc["centre"]
     for _ in range(tries):
         D = rng.uniform(0.55, 1.25)
         el, az = np.deg2rad(rng.uniform(15, 70)), rng.uniform(0, 2 * np.pi)
@@ -617,6 +618,13 @@ def pick_camera(rng, sc, hand_V, ov, K, with_hand=True, tries=40, trunc=False):
         pts = np.concatenate([hand_V, ov]) if with_hand else ov
         if FB_inside(pts @ R.T + t, K) < 0.97:
             continue
+        if ctr:  # the hand near the image centre (downstream crops assume a centred hand)
+            if FB_inside(hand_V @ R.T + t, K) < 1.0:
+                continue
+            hc = hand_V.mean(0) @ R.T + t
+            u, v = (K @ hc)[:2] / hc[2]
+            if abs(u - W / 2) > ctr * W / 2 or abs(v - H / 2) > ctr * H / 2:
+                continue
         return R, t
     return None
 
@@ -871,6 +879,8 @@ def main():
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--p-dup", type=float, default=0.3, help="frames with a copy of the held object as a distractor")
     ap.add_argument("--p-trunc", type=float, default=0.15, help="frames with the hand running out of the image")
+    ap.add_argument("--center", type=float, default=0.0, help="> 0: aim at the hand, keep it whole and its centre "
+                    "within this fraction of the half-image from the centre (no truncated hands)")
     ap.add_argument("--p-far", type=float, default=0.0, help="frames with the hand pulled --far-range back from the "
                     "object, in the motion's first-frame (open) pose: the head must find an object the hand is not touching")
     ap.add_argument("--far-range", default="0.15,0.4", help="far pull-back, metres (lo,hi)")
@@ -935,7 +945,7 @@ def main():
         jobs = jobs[:a.limit]
     print(f"part {a.part}: {len(jobs)} clips, {sum(len(j[3]) for j in jobs)} images", flush=True)
     paths = {} if a.grasps == "gk" else obj_paths()
-    cfg = {"p_far": a.p_far, "far_range": tuple(float(v) for v in a.far_range.split(",")), "p_dup": a.p_dup, "p_trunc": a.p_trunc, "p_occ": a.p_occ, "dpool": a.dpool, "refs": a.refs, "ss": a.ss, "max_chamfer": a.max_chamfer, "seed": a.seed, "hdri": a.hdri,
+    cfg = {"center": a.center, "p_far": a.p_far, "far_range": tuple(float(v) for v in a.far_range.split(",")), "p_dup": a.p_dup, "p_trunc": a.p_trunc, "p_occ": a.p_occ, "dpool": a.dpool, "refs": a.refs, "ss": a.ss, "max_chamfer": a.max_chamfer, "seed": a.seed, "hdri": a.hdri,
            "renderer": a.renderer, "blender": a.blender, "samples": a.samples, "device": a.device,
            "hand_tex": a.hand_tex, "uv_dir": a.uv_dir, "glb_dir": a.glb_dir, "rooms": a.rooms,
            "room_clips": a.room_clips, "clutter_dir": a.clutter_dir, "n_clutter": a.n_clutter,

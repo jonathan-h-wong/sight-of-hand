@@ -27,10 +27,12 @@ def main():
     ap.add_argument("--index", required=True)
     ap.add_argument("--jitter", required=True)
     ap.add_argument("--out", required=True)
-    ap.add_argument("--size", type=int, default=512)
+    ap.add_argument("--size", type=int, default=512, help="square frames (ForeHOI)")
+    ap.add_argument("--wh", default="", help="W,H of the frames if not square (scene renders: 640,480)")
     a = ap.parse_args()
     idx = pd.read_parquet(a.index)
     err = json.load(open(a.jitter))
+    FW, FH = map(int, a.wh.split(",")) if a.wh else (a.size, a.size)
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     for split, g in idx.groupby("split"):
@@ -40,7 +42,7 @@ def main():
             bs = []
             for k, b in zip(g.key, g[f"gt_box_{part}"]):
                 rng = np.random.default_rng([zlib.crc32(f"{k}/{part}".encode()), 7])
-                bs.append([float(x) for x in BC.jitter_box_empirical(b, rng, err[part], W=a.size, H=a.size)])
+                bs.append([float(x) for x in BC.jitter_box_empirical(b, rng, err[part], W=FW, H=FH)])
             pd.DataFrame({"key": g.key.values, "box": bs, "box_src": "jitter_m2"}).to_parquet(
                 out / f"boxes_{part}_{split}.parquet")
             meta[f"box_{part}"] = bs
