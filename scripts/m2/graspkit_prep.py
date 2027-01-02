@@ -161,7 +161,7 @@ def main():
     if a.catalog:
         import pandas as pd
         cat = pd.concat([pd.read_parquet(f) for f in a.catalog.split(",")])
-        cat = cat[cat.status == "ok"] if "status" in cat else cat
+        cat = cat[cat.status.isin(["ok", "multi_part"])] if "status" in cat else cat
         objs = list(zip(cat["name"], cat["size_m"].astype(float)))
     else:
         objs = [(name, size_m) for name, _g, _p, size_m in PILOT]

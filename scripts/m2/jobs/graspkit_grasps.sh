@@ -33,7 +33,7 @@ for f in $(aws s3 ls $T/ | awk '/objects_.*\.parquet/{print $4}'); do aws s3 cp 
 python3 - <<PY
 import glob, pandas as pd
 c = pd.concat([pd.read_parquet(f) for f in sorted(glob.glob("$W/objects_*.parquet"))])
-c = c[c.status == "ok"].sort_values("name")
+c = c[c.status.isin(["ok", "multi_part"])].sort_values("name")  # prep filters pieces itself
 names = c["name"].tolist()[$SH::$NS]
 open("$W/names.txt", "w").write("\n".join(names) + "\n")
 print(len(c), "ok objects;", len(names), "in shard $SH/$NS")
