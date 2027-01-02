@@ -47,7 +47,10 @@ aws s3 sync --quiet $D/prep $W/prep || true  # resume
 # 1. prep: one process per object, time-limited
 CAT=$(ls $W/objects_*.parquet | paste -sd,)
 mkdir -p $W/preplog; export W PREP_TIMEOUT=${PREP_TIMEOUT:-1500}
-echo "prep smoke:"; timeout 900 python3 $C/scripts/m2/graspkit_prep.py --glb-dir $W/glb --out $W/prep --catalog $CAT \
+for m in numpy trimesh igl coacd fast_simplification embreex scipy.spatial shapely rtree; do  # which import segfaults
+  python3 -X faulthandler -c "import $m; print('import $m ok', getattr($m, '__version__', ''))" 2>&1 | tail -3; done
+python3 -c "import numpy, sys; print(sys.version, numpy.__version__)"
+echo "prep smoke:"; timeout 900 python3 -X faulthandler $C/scripts/m2/graspkit_prep.py --glb-dir $W/glb --out $W/prep --catalog $CAT \
   --only $(head -1 $W/names.txt) --workers 1 2>&1 | tail -20 || true
 xargs -P $NP -I{} sh -c 'timeout $PREP_TIMEOUT python3 "$@" > $W/preplog/{}.log 2>&1 || { echo "prep {} failed:"; tail -5 $W/preplog/{}.log; }' _ $C/scripts/m2/graspkit_prep.py --glb-dir $W/glb --out $W/prep \
   --catalog $CAT --only {} --workers 1 < $W/names.txt || true
