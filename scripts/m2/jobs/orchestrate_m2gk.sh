@@ -50,7 +50,7 @@ while true; do
   TR=1; for s in 0 1 2 3; do done_ m2_trellis_v1_s$s || TR=""; done
   if [ -n "$TR" ]; then
     for i in $(seq 0 $((GSHARDS - 1))); do
-      MIN_VCPU=64 MIN_MEM=120 LIGHT=1 submit m2gk_grasps_$i scripts/m2/jobs/graspkit_grasps.sh "$RENDER" 36000 150 \
+      MIN_VCPU=${GK_VCPU:-32} MIN_MEM=${GK_MEM:-60} LIGHT=1 submit m2gk_grasps_$i scripts/m2/jobs/graspkit_grasps.sh "$RENDER" 36000 150 \
         TRELLIS=$T DST=$G SHARD=$i NSHARDS=$GSHARDS NVIDIA_DRIVER_CAPABILITIES=all
     done
   fi
