@@ -287,6 +287,8 @@ def main():
     # 3. contact sheet: chosen image | four PBR views (rows with a view only)
     lines = []
     for r in df[df.status.isin(["ok", "multi_part"])].itertuples():
+        if not (out / "images" / f"{r.name}.png").exists() or not (out / "views" / f"{r.name}.jpg").exists():
+            continue  # built by an earlier pod (resume): its files are on S3, not here
         im = np.asarray(Image.open(out / "images" / f"{r.name}.png").convert("RGB").resize((256, 256)))
         vv = np.asarray(Image.open(out / "views" / f"{r.name}.jpg").convert("RGB"))
         vv = cv2.resize(vv, (vv.shape[1] * 256 // vv.shape[0], 256))
