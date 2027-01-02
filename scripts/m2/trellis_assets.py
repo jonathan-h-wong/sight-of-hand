@@ -110,6 +110,8 @@ def main():
     ap.add_argument("--done", help="file of object names to skip (resume)")
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--max-faces", type=int, default=1000000, help="mesh cap before rendering / GLB post-processing "
+                    "(TRELLIS' own example uses 16M; the CPU remesh of such meshes got pods OOM-killed)")
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
     import cv2
@@ -166,9 +168,24 @@ def main():
     pipe = Trellis2ImageTo3DPipeline.from_pretrained(a.pipeline)
     pipe.cuda()
     rembg = pipe.rembg_model
-    rows = []
+    # resume after a kill: keep earlier rows; an object that was in progress at two kills is skipped as "killed"
     pq = out / f"objects_{tag}.parquet"
+    rows = pd.read_parquet(pq).to_dict("records") if pq.exists() else []
+    seen = {x["name"] for x in rows}
+    prog, kills = out / f"inprogress_{tag}.txt", out / f"kills_{tag}.txt"
+    if prog.exists():
+        nm = prog.read_text().strip()
+        ks = (kills.read_text().split() if kills.exists() else []) + [nm]
+        kills.write_text("\n".join(ks))
+        if ks.count(nm) >= 2 and nm not in seen:
+            rows.append({"name": nm, "status": "killed", "error": "process killed twice on this object"})
+            seen.add(nm)
+            pd.DataFrame(rows).to_parquet(pq)
+    import gc
     for r in cat.itertuples():
+        if r.name in seen:
+            continue
+        prog.write_text(r.name)
         ts = time.time()
         row = {"name": r.name, "group": r.group, "prompt": r.prompt, "size_m": r.size_m}
         try:
@@ -189,7 +206,7 @@ def main():
                 img = keep_main(cands[k], a.min_part)
                 img.save(out / "images" / f"{r.name}.png")
                 mesh = pipe.run(img, seed=a.seed, pipeline_type=a.pipeline_type, preprocess_image=True)[0]
-                mesh.simplify(16777216)
+                mesh.simplify(a.max_faces)
                 res = render_utils.render_video(mesh, envmap=env, resolution=512, num_frames=8, r=2, fov=40,
                                                 verbose=False)
                 fr = render_utils.make_pbr_vis_frames(res, resolution=512)
@@ -211,6 +228,9 @@ def main():
         print(f"{r.name}: {row['status']} ({row.get('n_single_cands', '?')}/{a.candidates} single) "
               f"{row['seconds']:.0f}s", flush=True)
         pd.DataFrame(rows).to_parquet(pq)
+        gc.collect()
+        torch.cuda.empty_cache()
+    prog.unlink(missing_ok=True)
     df = pd.DataFrame(rows)
     print(df.status.value_counts().to_string(), flush=True)
 

@@ -44,7 +44,17 @@ D=${DST:-s3://xray-hands/work/m2/trellis_v1}; SH=${SHARD:-0}; NS=${NSHARDS:-1}
 CA=""; if [ "${CATALOG:-full}" = full ]; then python3 scripts/m2/trellis_catalog.py --out $W/catalog.csv; CA="--catalog $W/catalog.csv"; fi
 aws s3 ls $D/glb/ | awk '{print $4}' | sed 's/\.glb$//' > $W/done.txt || true  # resume: skip objects already built
 aws s3 sync --quiet $D/cands $OUT/cands --exclude '*.jpg' || true                # and reuse their SDXL candidates
-python3 scripts/m2/trellis_assets.py $CA --trellis $W/TRELLIS.2 --pipeline $W/tr2_4b --pipeline-type ${PTYPE:-1024_cascade} \
-  --candidates ${CANDS:-4} --shard $SH --n-shards $NS --done $W/done.txt ${LIMIT:+--limit $LIMIT} --out $OUT \
-  2> >(grep -v '%|' >&2)
+TAG=$(printf %02d $SH)
+for f in objects_$TAG.parquet inprogress_$TAG.txt kills_$TAG.txt; do aws s3 cp --quiet $D/$f $OUT/$f 2>/dev/null || true; done
+echo "cgroup memory limit: $(cat /sys/fs/cgroup/memory.max 2>/dev/null || cat /sys/fs/cgroup/memory/memory.limit_in_bytes)"
+( while true; do sleep 300; aws s3 sync --quiet $OUT $D --exclude '*.tmp' || true
+  echo "[mem] $(date -u +%T) used $(free -g | awk '/Mem/{print $3}') GB; cgroup $(( $(cat /sys/fs/cgroup/memory.current 2>/dev/null || cat /sys/fs/cgroup/memory/memory.usage_in_bytes) / 1073741824 )) GB, peak $(( $(cat /sys/fs/cgroup/memory.peak 2>/dev/null || cat /sys/fs/cgroup/memory/memory.max_usage_in_bytes 2>/dev/null || echo 0) / 1073741824 )) GB"
+done ) &
+for attempt in $(seq 1 ${ATTEMPTS:-15}); do  # a killed process resumes (objects_*.parquet, inprogress / kills files)
+  python3 scripts/m2/trellis_assets.py $CA --trellis $W/TRELLIS.2 --pipeline $W/tr2_4b --pipeline-type ${PTYPE:-1024_cascade} \
+    --candidates ${CANDS:-4} --shard $SH --n-shards $NS --done $W/done.txt ${LIMIT:+--limit $LIMIT} --out $OUT \
+    --max-faces ${MAX_FACES:-1000000} 2> >(grep -v '%|' >&2) && break
+  echo "attempt $attempt exited $?; resuming"
+  aws s3 sync --quiet $OUT $D || true
+done
 aws s3 sync --quiet $OUT $D
